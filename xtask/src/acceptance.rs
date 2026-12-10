@@ -83,6 +83,10 @@ fn boot_two_machines(root: &Path, logs: &Path) -> Result<()> {
                 format!("bi.name={name}"),
                 format!("bi.net={mac},{USER_NET_PREFIX},{USER_NET_GATEWAY}"),
                 "bi.found".to_owned(),
+                // A founder must name its first operator. Nobody connects as an operator in this
+                // scenario, so this is a fingerprint no key has; the next task replaces it with
+                // a real operator key.
+                format!("bi.operator=acceptance:{}", "0".repeat(64)),
             ],
             host_forwards: vec![HostForward {
                 host_port,

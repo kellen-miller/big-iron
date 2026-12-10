@@ -4,7 +4,10 @@
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use big_iron_identity::{JoinAddress, KeyDigest, is_operator_name};
+use big_iron_mainframe::{InvalidInfo, OperatorGrant};
 use clap::Parser;
+use clap::error::ErrorKind;
 
 /// The port every machine listens on.
 pub const MACHINE_PORT: u16 = 7443;
@@ -27,7 +30,9 @@ pub struct MachineConfig {
     pub listen: SocketAddr,
     pub advertise: Option<SocketAddr>,
     pub found: bool,
-    pub join: Option<String>,
+    pub join: Option<JoinAddress>,
+    /// The first operator, named only by the machine that founds the mainframe.
+    pub operator: Option<OperatorGrant>,
     pub interfaces: Vec<InterfaceConfig>,
 }
 
@@ -39,13 +44,22 @@ pub enum ConfigError {
     #[error("setting `{word}` is given more than once")]
     Repeated { word: String },
     #[error("malformed setting `{word}`: {reason}")]
-    Malformed { word: String, reason: &'static str },
+    Malformed { word: String, reason: String },
     #[error("setting `{word}` uses an IPv6 address; only IPv4 is supported")]
     Ipv6Unsupported { word: String },
     #[error("the kernel command line has no `bi.net` setting")]
     MissingNetwork,
-    #[error("`bi.found` and `bi.join` cannot both be given")]
+    #[error("`found` and `join` cannot both be given: a machine founds a mainframe or joins one")]
     FoundAndJoin,
+    #[error(
+        "`found` is given without `operator`: a mainframe founded without an operator key could never be managed"
+    )]
+    FoundWithoutOperator,
+    #[error("`operator` is given without `found`: only the founder names the first operator")]
+    OperatorWithoutFound,
+    /// This machine's own details, such as its name, break the rule the mainframe applies.
+    #[error("the mainframe would refuse this machine's details: {0}")]
+    Details(InvalidInfo),
 }
 
 /// Program arguments for running a machine outside a virtual machine.
@@ -61,12 +75,15 @@ struct Arguments {
     /// The address other machines use to reach this one.
     #[arg(long)]
     advertise: Option<SocketAddr>,
-    /// Start a new mainframe.
-    #[arg(long, conflicts_with = "join")]
-    found: bool,
-    /// Join an existing mainframe.
+    /// Start a new mainframe. Requires `--operator`.
     #[arg(long)]
-    join: Option<String>,
+    found: bool,
+    /// The first operator of a new mainframe: `<name>:<key fingerprint>`.
+    #[arg(long, value_parser = parse_operator)]
+    operator: Option<OperatorGrant>,
+    /// Join an existing mainframe: `<authority fingerprint>@<ip:port>[,<ip:port>...]`.
+    #[arg(long)]
+    join: Option<JoinAddress>,
 }
 
 impl MachineConfig {
@@ -76,12 +93,13 @@ impl MachineConfig {
     ///
     /// Returns an error naming the offending word for an unknown `bi.` setting, a repeated
     /// single-valued setting, a malformed value or an IPv6 address. Also returns an error when
-    /// no `bi.net` is given or when both `bi.found` and `bi.join` are given.
+    /// no `bi.net` is given, and for the combinations [`MachineConfig::check`] refuses.
     pub fn from_kernel_command_line(text: &str) -> Result<MachineConfig, ConfigError> {
         let mut name: Option<String> = None;
         let mut advertise: Option<SocketAddr> = None;
         let mut found = false;
-        let mut join: Option<String> = None;
+        let mut join: Option<JoinAddress> = None;
+        let mut operator: Option<OperatorGrant> = None;
         let mut interfaces = Vec::new();
 
         for word in text
@@ -95,10 +113,11 @@ impl MachineConfig {
             let repeated = || ConfigError::Repeated {
                 word: word.to_owned(),
             };
-            let missing_value = || ConfigError::Malformed {
+            let malformed = |reason: String| ConfigError::Malformed {
                 word: word.to_owned(),
-                reason: "a value is required",
+                reason,
             };
+            let missing_value = || malformed("a value is required".to_owned());
             match key {
                 "bi.name" => {
                     let value = value
@@ -124,10 +143,7 @@ impl MachineConfig {
 
                 "bi.found" => {
                     if value.is_some() {
-                        return Err(ConfigError::Malformed {
-                            word: word.to_owned(),
-                            reason: "`bi.found` takes no value",
-                        });
+                        return Err(malformed("`bi.found` takes no value".to_owned()));
                     }
 
                     if found {
@@ -138,10 +154,19 @@ impl MachineConfig {
                 }
 
                 "bi.join" => {
-                    let value = value
-                        .filter(|value| !value.is_empty())
-                        .ok_or_else(missing_value)?;
-                    if join.replace(value.to_owned()).is_some() {
+                    let address = value
+                        .ok_or_else(missing_value)?
+                        .parse::<JoinAddress>()
+                        .map_err(|error| malformed(error.to_string()))?;
+                    if join.replace(address).is_some() {
+                        return Err(repeated());
+                    }
+                }
+
+                "bi.operator" => {
+                    let grant =
+                        parse_operator(value.ok_or_else(missing_value)?).map_err(malformed)?;
+                    if operator.replace(grant).is_some() {
                         return Err(repeated());
                     }
                 }
@@ -158,18 +183,17 @@ impl MachineConfig {
             return Err(ConfigError::MissingNetwork);
         }
 
-        if found && join.is_some() {
-            return Err(ConfigError::FoundAndJoin);
-        }
-
-        Ok(MachineConfig {
+        let config = MachineConfig {
             name: name.unwrap_or_else(|| DEFAULT_NAME.to_owned()),
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), MACHINE_PORT),
             advertise,
             found,
             join,
+            operator,
             interfaces,
-        })
+        };
+        config.check()?;
+        Ok(config)
     }
 
     /// Reads settings from program arguments, for running outside a virtual machine. The first
@@ -177,22 +201,44 @@ impl MachineConfig {
     ///
     /// # Errors
     ///
-    /// Returns clap's error for unknown, malformed or conflicting arguments, and for `--help`
-    /// and `--version`; `clap::Error::exit` prints it and exits with the right status.
+    /// Returns clap's error for unknown, malformed or conflicting arguments, for the
+    /// combinations [`MachineConfig::check`] refuses, and for `--help` and `--version`;
+    /// `clap::Error::exit` prints it and exits with the right status.
     pub fn from_program_arguments<I, T>(arguments: I) -> Result<MachineConfig, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
         let arguments = Arguments::try_parse_from(arguments)?;
-        Ok(MachineConfig {
+        let config = MachineConfig {
             name: arguments.name,
             listen: arguments.listen,
             advertise: arguments.advertise,
             found: arguments.found,
             join: arguments.join,
+            operator: arguments.operator,
             interfaces: Vec::new(),
-        })
+        };
+        config
+            .check()
+            .map_err(|error| clap::Error::raw(ErrorKind::ArgumentConflict, format!("{error}\n")))?;
+        Ok(config)
+    }
+
+    /// The rule for how a machine comes into a mainframe, the same whichever way it was
+    /// configured: founding and joining exclude each other, a founder names its first operator,
+    /// and only a founder does.
+    ///
+    /// # Errors
+    ///
+    /// Names the pair of settings that breaks the rule.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        match (self.found, &self.join, &self.operator) {
+            (true, Some(_), _) => Err(ConfigError::FoundAndJoin),
+            (true, None, None) => Err(ConfigError::FoundWithoutOperator),
+            (false, _, Some(_)) => Err(ConfigError::OperatorWithoutFound),
+            _ => Ok(()),
+        }
     }
 
     /// The address other machines should use to reach this one: the advertised address, else
@@ -212,9 +258,9 @@ impl MachineConfig {
 
 /// Parses `<hardware address>,<address>/<prefix length>[,<gateway>]` from one `bi.net` word.
 fn parse_interface(word: &str, value: &str) -> Result<InterfaceConfig, ConfigError> {
-    let malformed = |reason| ConfigError::Malformed {
+    let malformed = |reason: &str| ConfigError::Malformed {
         word: word.to_owned(),
-        reason,
+        reason: reason.to_owned(),
     };
     let parts: Vec<&str> = value.split(',').collect();
     let (hardware_text, network_text, gateway_text) = match parts.as_slice() {
@@ -276,18 +322,44 @@ fn parse_ipv4(word: &str, text: &str) -> Result<IpAddr, ConfigError> {
         }),
         Err(_) => Err(ConfigError::Malformed {
             word: word.to_owned(),
-            reason: "not an IP address",
+            reason: "not an IP address".to_owned(),
         }),
     }
+}
+
+/// Parses `<operator name>:<key fingerprint>`, the value of `bi.operator` and `--operator`. The
+/// error is the reason, for the caller to attach to the setting it came from.
+fn parse_operator(text: &str) -> Result<OperatorGrant, String> {
+    let (name, key) = text
+        .split_once(':')
+        .ok_or("expected <operator name>:<key fingerprint>")?;
+    if !is_operator_name(name) {
+        return Err(
+            "an operator name must be 1 to 64 ASCII letters, digits, '-' or '_'".to_owned(),
+        );
+    }
+
+    let key = key
+        .parse::<KeyDigest>()
+        .map_err(|error| error.to_string())?;
+    Ok(OperatorGrant {
+        name: name.to_owned(),
+        key,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    use big_iron_mainframe::OperatorGrant;
+
     use super::{ConfigError, InterfaceConfig, MachineConfig};
 
     const NET_1: &str = "bi.net=52:54:00:00:01:01,10.0.2.15/24,10.0.2.2";
+    const FINGERPRINT: &str = "3f9a000000000000000000000000000000000000000000000000000000000000";
+    const OPERATOR: &str =
+        "bi.operator=ada:00000000000000000000000000000000000000000000000000000000000000aa";
 
     fn ipv4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -296,7 +368,7 @@ mod tests {
     #[test]
     fn reads_a_full_line_mixed_with_kernel_words() {
         let line = format!(
-            "console=ttyAMA0 quiet bi.name=machine-1 {NET_1} root=/dev/ram0 bi.advertise=10.10.0.1 bi.found panic=-1\n"
+            "console=ttyAMA0 quiet bi.name=machine-1 {NET_1} root=/dev/ram0 bi.advertise=10.10.0.1 bi.found {OPERATOR} panic=-1\n"
         );
         let config = MachineConfig::from_kernel_command_line(&line).unwrap();
         assert_eq!(
@@ -307,6 +379,12 @@ mod tests {
                 advertise: Some(SocketAddr::new(ipv4(10, 10, 0, 1), 7443)),
                 found: true,
                 join: None,
+                operator: Some(OperatorGrant {
+                    name: "ada".to_owned(),
+                    key: "00000000000000000000000000000000000000000000000000000000000000aa"
+                        .parse()
+                        .unwrap(),
+                }),
                 interfaces: vec![InterfaceConfig {
                     hardware_address: [0x52, 0x54, 0x00, 0x00, 0x01, 0x01],
                     address: ipv4(10, 0, 2, 15),
@@ -323,11 +401,15 @@ mod tests {
 
     #[test]
     fn reads_two_interfaces_in_order() {
-        let line =
-            format!("{NET_1} bi.net=52:54:00:00:02:0a,192.168.7.3/16 bi.join=some-opaque-text");
+        let line = format!(
+            "{NET_1} bi.net=52:54:00:00:02:0a,192.168.7.3/16 bi.join={FINGERPRINT}@10.10.0.1:7443"
+        );
         let config = MachineConfig::from_kernel_command_line(&line).unwrap();
         assert_eq!(config.name, "machine");
-        assert_eq!(config.join.as_deref(), Some("some-opaque-text"));
+        assert_eq!(
+            config.join.as_ref().map(ToString::to_string),
+            Some(format!("{FINGERPRINT}@10.10.0.1:7443"))
+        );
         assert_eq!(config.interfaces.len(), 2);
         assert_eq!(
             config.interfaces[1].hardware_address,
@@ -403,17 +485,76 @@ mod tests {
     }
 
     #[test]
-    fn accepts_found_alone() {
-        let config = MachineConfig::from_kernel_command_line(&format!("{NET_1} bi.found")).unwrap();
+    fn accepts_found_with_an_operator() {
+        let config =
+            MachineConfig::from_kernel_command_line(&format!("{NET_1} bi.found {OPERATOR}"))
+                .unwrap();
         assert!(config.found);
         assert_eq!(config.join, None);
+        assert_eq!(
+            config.operator.map(|grant| grant.name),
+            Some("ada".to_owned())
+        );
     }
 
     #[test]
-    fn rejects_found_with_join() {
-        let result =
-            MachineConfig::from_kernel_command_line(&format!("{NET_1} bi.found bi.join=abc"));
-        assert_eq!(result, Err(ConfigError::FoundAndJoin));
+    fn refuses_founding_and_joining_together_and_an_operator_without_founding() {
+        let join = format!("bi.join={FINGERPRINT}@10.10.0.1:7443");
+        let check =
+            |words: &str| MachineConfig::from_kernel_command_line(&format!("{NET_1} {words}"));
+
+        let error = check(&format!("bi.found {OPERATOR} {join}")).unwrap_err();
+        assert_eq!(error, ConfigError::FoundAndJoin);
+        assert!(error.to_string().contains("`found` and `join`"), "{error}");
+
+        let error = check("bi.found").unwrap_err();
+        assert_eq!(error, ConfigError::FoundWithoutOperator);
+        assert!(
+            error
+                .to_string()
+                .contains("a mainframe founded without an operator key could never be managed"),
+            "{error}"
+        );
+
+        let error = check(&format!("{join} {OPERATOR}")).unwrap_err();
+        assert_eq!(error, ConfigError::OperatorWithoutFound);
+        assert!(
+            error
+                .to_string()
+                .contains("`operator` is given without `found`"),
+            "{error}"
+        );
+
+        let error = check(&format!("bi.found {OPERATOR} {OPERATOR}")).unwrap_err();
+        assert_eq!(
+            error,
+            ConfigError::Repeated {
+                word: OPERATOR.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn refuses_a_malformed_join_address_or_operator() {
+        for word in [
+            "bi.join=10.10.0.1:7443".to_owned(),
+            format!("bi.join={FINGERPRINT}@"),
+            "bi.join=abc@10.10.0.1:7443".to_owned(),
+            "bi.operator=ada".to_owned(),
+            format!("bi.operator=ada lovelace:{FINGERPRINT}"),
+            format!("bi.operator=:{FINGERPRINT}"),
+            "bi.operator=ada:1234".to_owned(),
+        ] {
+            let error =
+                MachineConfig::from_kernel_command_line(&format!("{NET_1} bi.found {word}"))
+                    .unwrap_err();
+            let named = word.split_whitespace().next().unwrap();
+            assert!(
+                matches!(&error, ConfigError::Malformed { word: found, .. } if found == named),
+                "{word}: {error:?}"
+            );
+            assert!(error.to_string().contains(named), "{error}");
+        }
     }
 
     #[test]
@@ -431,8 +572,39 @@ mod tests {
             config.reachable_address(),
             SocketAddr::new(ipv4(10, 1, 2, 3), 9000)
         );
+        let operator = format!("ada:{FINGERPRINT}");
+        let join = format!("{FINGERPRINT}@10.10.0.1:7443");
+        let config =
+            MachineConfig::from_program_arguments(["big-iron", "--found", "--operator", &operator])
+                .unwrap();
+        assert!(config.found && config.operator.is_some());
+        let config = MachineConfig::from_program_arguments(["big-iron", "--join", &join]).unwrap();
+        assert_eq!(config.join.map(|address| address.endpoints.len()), Some(1));
+
+        let refused = |arguments: &[&str]| {
+            MachineConfig::from_program_arguments(arguments)
+                .unwrap_err()
+                .to_string()
+        };
+        let text = refused(&[
+            "big-iron",
+            "--found",
+            "--operator",
+            &operator,
+            "--join",
+            &join,
+        ]);
+        assert!(text.contains("`found` and `join`"), "{text}");
+        let text = refused(&["big-iron", "--found"]);
+        assert!(text.contains("without an operator key"), "{text}");
+        let text = refused(&["big-iron", "--join", &join, "--operator", &operator]);
         assert!(
-            MachineConfig::from_program_arguments(["big-iron", "--found", "--join", "x"]).is_err()
+            text.contains("`operator` is given without `found`"),
+            "{text}"
         );
+        let text = refused(&["big-iron", "--join", "nonsense"]);
+        assert!(text.contains("join address"), "{text}");
+        let text = refused(&["big-iron", "--found", "--operator", "ada:12"]);
+        assert!(text.contains("fingerprint"), "{text}");
     }
 }

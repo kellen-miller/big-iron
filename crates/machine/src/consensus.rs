@@ -428,8 +428,9 @@ impl Consensus {
         }
     }
 
-    /// Stops Raft on this machine.
-    pub async fn stop(self) {
+    /// Stops Raft on this machine. Takes `&self` because the routes share the consensus; every
+    /// call after the first changes nothing.
+    pub async fn stop(&self) {
         self.tracking.abort();
         if let Err(error) = self.raft.shutdown().await {
             tracing::warn!(%error, "consensus did not shut down cleanly");

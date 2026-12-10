@@ -1,0 +1,323 @@
+//! The life of a machine, in two stages. [`Machine::prepare`] does everything that needs nobody
+//! else. [`Prepared::start`] does the rest, which for a joining machine lasts until an operator
+//! has commissioned it, so the machine has its join code to show a person in between.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use big_iron_identity::{
+    AuthorityFingerprint, IdentityError, JoinAddress, JoinCode, PendingIdentity,
+};
+use big_iron_mainframe::{Command, MachineInfo, NodeId, OperatorGrant, Outcome};
+use tokio::task::JoinHandle;
+
+use crate::config::{ConfigError, MachineConfig};
+use crate::consensus::{Consensus, ConsensusError};
+pub use crate::join::JoinError;
+use crate::transport::{BoundListener, Listener, Peers, Routes, TransportError};
+use crate::{join, leader, operator};
+
+/// Why a machine could not start or can no longer run.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MachineError {
+    /// Told neither to found a mainframe nor to join one. Founding is never a default.
+    #[error("nothing to do: neither found nor join is given")]
+    NothingToDo,
+    #[error("configuration: {0}")]
+    Config(#[from] ConfigError),
+    #[error("choose a node id: {0}")]
+    NodeId(getrandom::Error),
+    #[error("make this machine's key: {0}")]
+    Key(#[from] IdentityError),
+    #[error("transport: {0}")]
+    Transport(#[from] TransportError),
+    #[error("get an identity: {0}")]
+    Join(#[from] JoinError),
+    #[error("consensus: {0}")]
+    Consensus(#[from] ConsensusError),
+    #[error("the new mainframe refused to be founded: {0}")]
+    FoundRejected(String),
+}
+
+/// How this machine comes into a mainframe.
+enum Entry {
+    /// Found a new mainframe with this first operator.
+    Found { operator: OperatorGrant },
+    /// Ask the mainframe at `address` to admit the key made for this start.
+    Join {
+        address: JoinAddress,
+        /// Boxed: the public key in it is almost 2 KiB.
+        key: Box<PendingIdentity>,
+    },
+}
+
+/// A machine that has done everything that needs nobody else: it has a node id, a bound socket
+/// that accepts nothing yet, its details and, for a joiner, its new key.
+pub struct Prepared {
+    bound: BoundListener,
+    node: NodeId,
+    info: MachineInfo,
+    entry: Entry,
+}
+
+/// A running machine: the handles of everything it started.
+pub struct Machine {
+    node: NodeId,
+    address: SocketAddr,
+    authority: AuthorityFingerprint,
+    consensus: Arc<Consensus>,
+    listener: Listener,
+    duties: JoinHandle<()>,
+}
+
+impl Machine {
+    /// Chooses a fresh node id, checks this machine's details, binds the socket and, for a
+    /// joiner, makes its key.
+    ///
+    /// # Errors
+    ///
+    /// `NothingToDo` when the configuration neither founds nor joins, before anything happens; a
+    /// configuration error for settings that do not go together or details the mainframe would
+    /// refuse, before anything is bound; otherwise the bind or the key generation that failed.
+    pub async fn prepare(config: MachineConfig) -> Result<Prepared, MachineError> {
+        // 1. Told neither to found nor to join: stop before anything happens.
+        if !config.found && config.join.is_none() {
+            return Err(MachineError::NothingToDo);
+        }
+
+        config.check()?;
+
+        // 2. A fresh random node id on every start: nothing survives a restart, and a node id
+        //    is never used twice.
+        let node = getrandom::u64().map_err(MachineError::NodeId)?;
+
+        // 3. This machine's details, checked against the mainframe's rule now rather than after
+        //    a person has commissioned the machine, and before anything is bound.
+        let mut info = MachineInfo {
+            name: config.name.clone(),
+            address: config.reachable_address(),
+            arch: std::env::consts::ARCH.to_owned(),
+        };
+        info.validate().map_err(ConfigError::Details)?;
+
+        // 4. The socket, accepting nothing yet. With port 0 the system picked the port, and the
+        //    advertised address takes it: from here on the address others dial is known.
+        let bound = BoundListener::bind(config.listen).await?;
+        if info.address.port() == 0 {
+            info.address.set_port(bound.address().port());
+        }
+
+        // 5. A joiner makes its key now, so its join code can be shown before it asks.
+        let entry = match (config.join, config.operator) {
+            (Some(address), _) => Entry::Join {
+                address,
+                key: Box::new(PendingIdentity::generate()?),
+            },
+            (None, Some(operator)) => Entry::Found { operator },
+            (None, None) => return Err(ConfigError::FoundWithoutOperator.into()),
+        };
+
+        Ok(Prepared {
+            bound,
+            node,
+            info,
+            entry,
+        })
+    }
+
+    /// The address other machines dial.
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    #[must_use]
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// This mainframe's authority fingerprint and this machine's advertised address.
+    #[must_use]
+    pub fn join_address(&self) -> JoinAddress {
+        JoinAddress {
+            authority: self.authority,
+            endpoints: vec![self.address],
+        }
+    }
+
+    /// Resolves when the machine can no longer run, with the reason.
+    ///
+    /// # Errors
+    ///
+    /// Always: it resolves only with the fatal consensus error that stopped the machine.
+    pub async fn stopped(&mut self) -> Result<(), MachineError> {
+        Err(self.consensus.failed().await.into())
+    }
+
+    /// Stops the leader duties, closes the listener with every connection, and stops consensus.
+    pub async fn stop(self) {
+        self.duties.abort();
+        if let Err(error) = self.duties.await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, "the leader duties task failed");
+        }
+
+        self.listener.stop().await;
+        self.consensus.stop().await;
+    }
+}
+
+impl Prepared {
+    /// What an operator must commission: `Some` for a machine that will ask to join.
+    #[must_use]
+    pub fn join_code(&self) -> Option<JoinCode> {
+        match &self.entry {
+            Entry::Join { key, .. } => Some(key.public_key().digest().code()),
+            Entry::Found { .. } => None,
+        }
+    }
+
+    /// Gets an identity, starts consensus, serves every route, founds the mainframe when told
+    /// to, and starts the leader duties. A joiner returns only once an operator has
+    /// commissioned it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the identity, consensus or listener cannot be set up, a joiner's request is
+    /// unreadable to the mainframe, or founding fails.
+    pub async fn start(self) -> Result<Machine, MachineError> {
+        let Prepared {
+            bound,
+            node,
+            info,
+            entry,
+        } = self;
+
+        // 1. An identity. A joiner is registered with the mainframe here, and the leader's
+        //    attempts to reach it fail until step 3, which is expected: they are retried.
+        let (identity, founding) = match entry {
+            Entry::Found { operator } => {
+                let founding = join::found(node)?;
+                (founding.identity, Some((founding.authority, operator)))
+            }
+
+            Entry::Join { address, key } => {
+                (join::request(*key, &address, node, &info).await?, None)
+            }
+        };
+
+        // 2. Consensus, empty until it is initialized or the leader adds this machine.
+        let peers = Peers::new(&identity)?;
+        let consensus = Arc::new(Consensus::start(node, info.clone(), peers).await?);
+
+        // 3. Accepting connections, with the complete route table.
+        let listener = bound.serve(&identity, routes(&consensus))?;
+
+        // 4. A founder makes a group of one and records the authority, itself and the first
+        //    operator. As the only member it leads as soon as it has voted for itself, and
+        //    `propose_through_leader` waits for that.
+        if let Some((authority, operator)) = founding {
+            let found = Command::Found {
+                authority,
+                founder: node,
+                info: info.clone(),
+                operator,
+            };
+            let founded = match consensus.initialize_alone().await {
+                Ok(()) => consensus.propose_through_leader(found).await,
+                Err(error) => Err(error),
+            };
+            let failure = match founded {
+                Ok(Outcome::Applied) => None,
+                Ok(Outcome::Rejected { reason }) => Some(MachineError::FoundRejected(reason)),
+                Err(error) => Some(error.into()),
+            };
+            if let Some(failure) = failure {
+                listener.stop().await;
+                consensus.stop().await;
+                return Err(failure);
+            }
+        }
+
+        // 5. The leader duties, which act only while this machine leads.
+        let duties = tokio::spawn(leader::run(Arc::clone(&consensus), node));
+
+        Ok(Machine {
+            node,
+            address: info.address,
+            authority: identity.authority().fingerprint(),
+            consensus,
+            listener,
+            duties,
+        })
+    }
+}
+
+/// Everything a machine serves: the consensus routes for machines, `/join` for anyone, and the
+/// operator's routes.
+fn routes(consensus: &Arc<Consensus>) -> Routes {
+    let mut routes = consensus.routes();
+    routes.push(join::route(consensus));
+    routes.extend(operator::routes(consensus));
+    routes
+}
+
+#[cfg(test)]
+mod tests {
+    use big_iron_identity::{Authority, PendingIdentity, Role};
+    use big_iron_mainframe::MachineInfo;
+
+    use super::routes;
+    use crate::consensus::Consensus;
+    use crate::transport::{Access, Peers};
+
+    /// The security rule, on the real table: `/join` is the only route open to anyone, every
+    /// route under `/api/` is for operators, and every other route is for machines.
+    #[tokio::test]
+    async fn only_join_is_open_and_only_api_routes_are_for_operators() {
+        let authority = Authority::create().expect("authority");
+        let key = PendingIdentity::generate().expect("key");
+        let certificate = authority
+            .issue(&key.public_key(), &Role::Machine { node: 1 })
+            .expect("certificate");
+        let identity = key
+            .complete(
+                certificate,
+                authority.certificate().clone(),
+                &authority.certificate().fingerprint(),
+            )
+            .expect("identity");
+        let info = MachineInfo {
+            name: "one".to_owned(),
+            address: "127.0.0.1:7443".parse().expect("address"),
+            arch: "test".to_owned(),
+        };
+        let consensus = std::sync::Arc::new(
+            Consensus::start(1, info, Peers::new(&identity).expect("peers"))
+                .await
+                .expect("consensus"),
+        );
+
+        let table = routes(&consensus);
+        assert!(table.iter().any(|route| route.prefix() == "/join"));
+        assert!(
+            table
+                .iter()
+                .any(|route| route.prefix().starts_with("/api/"))
+        );
+        for route in &table {
+            let expected = if route.prefix() == "/join" {
+                Access::Anyone
+            } else if route.prefix().starts_with("/api/") {
+                Access::OperatorOnly
+            } else {
+                Access::MachineOnly
+            };
+            assert_eq!(route.access(), expected, "{}", route.prefix());
+        }
+
+        consensus.stop().await;
+    }
+}

@@ -23,6 +23,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1.1"
 futures = "0.3"
+getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
