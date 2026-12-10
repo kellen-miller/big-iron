@@ -246,10 +246,10 @@ Spec == Init /\ [][Next]_vars
 \* environment (Crash, Suspect) or the operator (Deploy), and not on Grow,
 \* which the implementation may decline to do forever.
 \*
-\* Weak fairness is enough for each of them, unlike HomeStart in
-\* PageCoherence.  Once CanCommit is false it stays false, because machines
-\* never come back, so no duty that needs it can be enabled again and again
-\* by CanCommit flickering.  Every other way a duty is disabled is either
+\* Weak fairness is enough for each of them.  Once CanCommit is false it
+\* stays false, because machines never come back, so no duty that needs it
+\* can be enabled again and again by CanCommit flickering.  Every other way
+\* a duty is disabled is either
 \* doing it, or a step that can happen only finitely often (Crash and
 \* Suspect are bounded, and down, Deploy and the voters only grow).
 \*

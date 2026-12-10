@@ -144,8 +144,7 @@ gains live movement.
 
 **Plan 22. Memory splitting.**
 Programs larger than one device, or unmodified multi-threaded programs,
-spread across devices. This buys compatibility and size, not speed. The
-page-coherence protocol in `specs/PageCoherence.tla` is the starting point.
+spread across devices. This buys compatibility and size, not speed.
 
 ## What makes Big Iron different
 

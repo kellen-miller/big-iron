@@ -19,7 +19,7 @@ To check one model by hand, run TLC from this directory:
 
 ```sh
 java -cp ~/.cache/big-iron/tla-tools/v1.8.0/tla2tools.jar tlc2.TLC \
-  -config MCPageCoherence.safety.cfg MCPageCoherence.tla
+  -config MCPlacement.safety.cfg MCPlacement.tla
 ```
 
 When a check fails, TLC prints the shortest behaviour that breaks the property.
@@ -28,12 +28,7 @@ When a check fails, TLC prints the shortest behaviour that breaks the property.
 
 | Specification | Protocol | Checked |
 | --- | --- | --- |
-| `PageCoherence.tla` | Read and write access to one guest page, coordinated by the page's home node | No stale reads, one writer at a time, an accurate directory, and every request eventually granted |
 | `Placement.tla` | Placing app units on machines, restarting them after a machine fails, and changing the voters | Units placed only on machines not marked down, nothing running on a dead machine, down is forever, odd voters, replacing a voter never strands the mainframe, growing strands it only if both new voters die; while the mainframe stays healthy every deployed app is served again and a change of voters finishes |
-
-`PageCoherence` assumes that messages arrive exactly once in any order, that
-nodes do not fail, and that a node never drops a copy on its own. Node failure,
-eviction, and vCPU migration are not specified yet.
 
 `Placement` does not model consensus, networking or time. The replicated state
 is one record that changes atomically, and only while a majority of the voters
@@ -69,8 +64,6 @@ Run times are on a 14-core laptop with the pinned tools.
 
 | Configuration | Instance | Symmetry | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `MCPageCoherence.safety.cfg` | 4 nodes, 2 writes | non-home nodes | 37,674 | under 1 s |
-| `MCPageCoherence.liveness.cfg` | 3 nodes, 1 write | none | 4,552 | under 1 s |
 | `MCPlacement.safety.cfg` | 4 machines, 3 voters, 2 apps, 2 crashes, 1 suspicion | apps, voters, non-voters | 2,832 (12,603 generated) | under 1 s |
 | `MCPlacement.growth.cfg` | 3 machines, 1 voter, 1 app, 2 crashes, 1 suspicion | apps, voters, non-voters | 645 (1,873 generated) | under 1 s |
 | `MCPlacement.liveness.cfg` | 4 machines, 3 voters, 1 app, 1 crash, 1 suspicion | none | 1,186 (3,322 generated) | under 1 s |
@@ -112,10 +105,6 @@ Each error was introduced on its own in a scratch copy under
 ```text
 specs/
 ├── check                           # runs every model
-├── PageCoherence.tla               # the specification
-├── MCPageCoherence.tla             # model-checking wrapper
-├── MCPageCoherence.safety.cfg      # invariants, 4 nodes, with symmetry
-├── MCPageCoherence.liveness.cfg    # temporal properties, 3 nodes
 ├── Placement.tla                   # the specification
 ├── MCPlacement.tla                 # model-checking wrapper
 ├── MCPlacement.safety.cfg          # invariants, 3 voters and a spare, with symmetry
