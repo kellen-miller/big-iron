@@ -1,0 +1,22 @@
+{
+  "path": [
+    "src"
+  ],
+  "format": [
+    "rust"
+  ],
+  "reporters": [
+    "threshold"
+  ],
+  "minLines": 8,
+  "minTokens": 80,
+  "threshold": 5,
+  "ignore": [
+    "**/target/**",
+    "**/.agent/**",
+    "**/.worktrees/**"
+  ],
+  "gitignore": true,
+  "mode": "mild",
+  "failOnEmpty": false
+}
