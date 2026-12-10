@@ -1,0 +1,15 @@
+[package]
+name = "big-iron-proto"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[dependencies]
+buffa.workspace = true
+connectrpc.workspace = true
+
+# Generated code only, so not the workspace's lints. The generated `impl` and `async` blocks nest
+# deeper than clippy.toml's `excessive-nesting-threshold`; nothing else is relaxed.
+[lints.clippy]
+excessive_nesting = "allow"

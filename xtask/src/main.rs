@@ -3,6 +3,7 @@
 
 mod acceptance;
 mod app;
+mod generate;
 mod hub;
 mod image;
 mod toolchain;
@@ -25,8 +26,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Run formatting, lint, tests, the TLA+ specs and the dependency gate, as CI does.
+    /// Run formatting, the generated-code check, lint, tests, the TLA+ specs and the dependency
+    /// gate, as CI does.
     Check,
+    /// Generate the protobuf code in crates/proto/src/generated from the schema in proto/.
+    Generate {
+        /// Generate under target/ instead, and fail, listing the files, when the checked-in code
+        /// differs.
+        #[arg(long)]
+        check: bool,
+    },
     /// Build the pinned kernel and the initramfs into target/image/<arch>/.
     Image {
         /// The CPU type to build for.
@@ -59,6 +68,7 @@ fn main() -> Result<()> {
         .context("xtask has no parent directory")?;
     match Cli::parse().task {
         Task::Check => check(root),
+        Task::Generate { check } => generate::generate(root, check),
         Task::Image { arch } => {
             let arches = match arch {
                 ImageArch::Aarch64 => vec![Arch::Aarch64],
@@ -92,6 +102,7 @@ fn check(root: &Path) -> Result<()> {
     run(Command::new("cargo")
         .args(["fmt", "--all", "--", "--check"])
         .current_dir(root))?;
+    generate::generate(root, true)?;
     run(Command::new("cargo")
         .args([
             "clippy",

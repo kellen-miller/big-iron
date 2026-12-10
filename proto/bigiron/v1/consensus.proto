@@ -1,0 +1,148 @@
+// The openraft 0.10 messages the machines send each other, and the relay of a command to the
+// leader. Every optional value is a message field, which keeps its presence.
+edition = "2023";
+
+package bigiron.v1;
+
+import "bigiron/v1/state.proto";
+
+option features.field_presence = IMPLICIT;
+
+// Called only by machines. Each request names its sender in the node id of its vote, which must
+// be the caller's.
+service ConsensusService {
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+  rpc Vote(VoteRequest) returns (VoteResponse);
+  rpc PreVote(PreVoteRequest) returns (PreVoteResponse);
+  rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
+  // Proposes a command on the machine called, which never relays it further.
+  rpc Propose(ProposeRequest) returns (ProposeResponse);
+}
+
+message LeaderId {
+  uint64 term = 1;
+  uint64 node_id = 2;
+}
+
+message Vote {
+  LeaderId leader_id = 1;
+  bool committed = 2;
+}
+
+message LogId {
+  LeaderId leader_id = 1;
+  uint64 index = 2;
+}
+
+// One node of a membership and what it told the mainframe about itself.
+message MembershipNode {
+  uint64 node = 1;
+  MachineInfo info = 2;
+}
+
+// The voter sets (one, or two during a joint change) and every node, in ascending node order. A
+// node in no voter set is a learner.
+message Membership {
+  repeated NodeSet configs = 1;
+  repeated MembershipNode nodes = 2;
+}
+
+message StoredMembership {
+  LogId log_id = 1;
+  Membership membership = 2;
+}
+
+// An entry a new leader commits with no content.
+message Blank {}
+
+message Entry {
+  LogId log_id = 1;
+  oneof payload {
+    Blank blank = 2;
+    Command normal = 3;
+    Membership membership = 4;
+  }
+}
+
+message SnapshotMeta {
+  LogId last_log_id = 1;
+  StoredMembership last_membership = 2;
+}
+
+message AppendEntriesRequest {
+  Vote vote = 1;
+  LogId prev_log_id = 2;
+  repeated Entry entries = 3;
+  LogId leader_commit = 4;
+}
+
+// The entries matched up to the log id, which is absent when nothing was matched.
+message Matched {
+  LogId log_id = 1;
+}
+
+message AppendEntriesResponse {
+  oneof result {
+    Matched matched = 1;
+    LogId conflict = 2;
+    Vote higher_vote = 3;
+  }
+}
+
+// What a candidate or pre-candidate asks of a voter: openraft's VoteRequest.
+message Candidacy {
+  Vote vote = 1;
+  LogId last_log_id = 2;
+  Vote leadership_transfer_from = 3;
+}
+
+// A voter's answer: openraft's VoteResponse.
+message Ballot {
+  Vote vote = 1;
+  bool vote_granted = 2;
+  LogId last_log_id = 3;
+}
+
+message VoteRequest {
+  Candidacy candidacy = 1;
+}
+
+message VoteResponse {
+  Ballot ballot = 1;
+}
+
+message PreVoteRequest {
+  Candidacy candidacy = 1;
+}
+
+message PreVoteResponse {
+  Ballot ballot = 1;
+}
+
+// A whole snapshot in one message: the leader's vote, the metadata and the state itself.
+message InstallSnapshotRequest {
+  Vote vote = 1;
+  SnapshotMeta meta = 2;
+  State state = 3;
+}
+
+message InstallSnapshotResponse {
+  Vote vote = 1;
+}
+
+message ProposeRequest {
+  Command command = 1;
+}
+
+// The machine called is not the leader.
+message NotLeader {
+  // The leader's node id, when known.
+  uint64 leader = 1 [features.field_presence = EXPLICIT];
+}
+
+message ProposeResponse {
+  oneof result {
+    Outcome outcome = 1;
+    NotLeader not_leader = 2;
+  }
+}

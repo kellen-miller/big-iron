@@ -15,7 +15,8 @@
   "ignore": [
     "**/target/**",
     "**/.agent/**",
-    "**/.worktrees/**"
+    "**/.worktrees/**",
+    "**/crates/proto/src/generated/**"
   ],
   "gitignore": true,
   "mode": "mild",
