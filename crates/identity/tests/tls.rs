@@ -11,6 +11,7 @@ use big_iron_identity::{
     Authority, AuthorityCertificate, Identity, PendingIdentity, Role, SERVER_NAME, join_tls,
     peer_role,
 };
+use big_iron_proto::generated::bigiron::v1 as proto;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, SignatureAlgorithm,
@@ -509,7 +510,7 @@ async fn operator_certificate_is_refused_as_a_server_certificate() -> TestResult
 #[tokio::test]
 async fn restored_authority_issues_certificates_the_original_accepts() -> TestResult {
     let authority = Authority::create()?;
-    let restored: Authority = serde_json::from_str(&serde_json::to_string(&authority)?)?;
+    let restored = Authority::try_from(proto::Authority::from(authority.clone()))?;
     assert_eq!(restored.certificate(), authority.certificate());
 
     let original = issue_identity(&authority, &machine(1))?;

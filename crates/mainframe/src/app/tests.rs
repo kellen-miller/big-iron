@@ -25,36 +25,11 @@ fn app_names_follow_the_rule() {
 }
 
 #[test]
-fn an_app_name_is_checked_when_read_from_json() {
-    let read: AppName = serde_json::from_str("\"hello\"").expect("valid");
-    assert_eq!(read.as_str(), "hello");
-    assert_eq!(serde_json::to_string(&read).expect("json"), "\"hello\"");
-
-    assert!(serde_json::from_str::<AppName>("\"Hello\"").is_err());
-    assert!(serde_json::from_str::<AppName>("\"\"").is_err());
-}
-
-#[test]
-fn a_component_is_base64_text_in_json_and_reads_back_with_its_digest() {
-    let bytes: Vec<u8> = (0..1024_u32)
-        .map(|index| u8::try_from(index % 251).expect("byte"))
-        .collect();
-    let component = Component::new(bytes.clone());
-
-    let json = serde_json::to_string(&component).expect("json");
-    assert!(json.starts_with('"'), "{json}");
-    assert!(json.len() < 1536, "{} bytes", json.len());
-
-    let read: Component = serde_json::from_str(&json).expect("read back");
-    assert_eq!(read.bytes(), bytes.as_slice());
-    assert_eq!(read.digest(), component.digest());
-    assert_eq!(read, component);
-}
-
-#[test]
-fn a_component_that_is_not_base64_is_refused() {
-    assert!(serde_json::from_str::<Component>("\"not base64!\"").is_err());
-    assert!(serde_json::from_str::<Component>("[1, 2, 3]").is_err());
+fn an_app_name_is_checked_when_built_from_a_string() {
+    let read = AppName::try_from("hello".to_owned()).expect("valid");
+    assert_eq!(String::from(read), "hello");
+    assert_eq!(AppName::try_from("Hello".to_owned()), Err(InvalidAppName));
+    assert_eq!(AppName::try_from(String::new()), Err(InvalidAppName));
 }
 
 #[test]

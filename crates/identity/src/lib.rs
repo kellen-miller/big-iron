@@ -132,8 +132,8 @@ fn read_hex(text: &str) -> Result<[u8; 32], IdentityError> {
     Ok(bytes)
 }
 
-/// Reads a value whose one text form is its `Display` text, for the `Deserialize` impls of
-/// [`KeyDigest`], [`AuthorityFingerprint`] and [`JoinCode`].
+/// Reads a value whose one text form is its `Display` text, for the `Deserialize` impl of
+/// [`AuthorityFingerprint`], which the operator's file stores.
 fn deserialize_text<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -144,9 +144,9 @@ where
         .map_err(D::Error::custom)
 }
 
-/// How the byte values without a text form of their own are serialized: one URL-safe base64
-/// string without padding. Deserializing fails for text that is not base64 or decodes to the
-/// wrong number of bytes.
+/// How the byte values without a text form of their own are serialized in the operator's file:
+/// one URL-safe base64 string without padding. Deserializing fails for text that is not base64 or
+/// decodes to the wrong number of bytes.
 mod base64url {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;

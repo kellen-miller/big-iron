@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use big_iron_identity::{Authority, JoinCode, KeyDigest, PendingIdentity};
+use big_iron_proto::generated::bigiron::v1 as proto;
 
 use super::{
     Claim, Command, InvalidInfo, MAX_COMMISSIONS, MachineInfo, MachineStatus, NodeId,
@@ -655,8 +656,10 @@ fn status_sorts_machines_by_name_then_node_and_voters_ascending() {
     assert_eq!(voters, vec![30, FOUNDER, 25]);
 }
 
+/// Every field of the status, as its `Debug` output shows it, holds no key material: no bytes of
+/// the authority's key or certificate, and none of the fingerprints, digests and codes.
 #[test]
-fn status_json_has_no_key_material() {
+fn status_has_no_key_material() {
     let (mut state, authority, operator) = founded();
     let joiner = join(&mut state, 20, "joiner");
     let waiting = key().code();
@@ -665,17 +668,24 @@ fn status_json_has_no_key_material() {
         Outcome::Applied
     );
 
-    let json = serde_json::to_string(&state.status()).expect("status json");
+    let shown = format!("{:?}", state.status());
 
-    let authority_json = serde_json::to_value(&authority).expect("authority json");
-    let private_key = authority_json["key"].as_str().expect("private key text");
-    let certificate = authority_json["certificate"]
-        .as_str()
-        .expect("certificate text");
+    let message = proto::Authority::from(authority.clone());
+    let certificate = message.certificate.into_option().unwrap_or_default().der;
+    for bytes in [message.private_key, certificate] {
+        // The end: the start of each is a DER header that every key and certificate shares.
+        let end = &bytes[bytes.len() - 16..];
+        let hex: String = end.iter().map(|byte| format!("{byte:02x}")).collect();
+        let listed = format!("{end:?}");
+        assert!(!shown.contains(&hex), "status shows {hex}");
+        assert!(
+            !shown.contains(listed.trim_matches(['[', ']'])),
+            "status shows {listed}"
+        );
+    }
+
     let waiting_bare = waiting.to_string().replace('-', "");
     for secret in [
-        private_key,
-        certificate,
         &authority.certificate().fingerprint().to_string(),
         &operator.to_string(),
         &joiner.to_string(),
@@ -684,10 +694,10 @@ fn status_json_has_no_key_material() {
         &waiting_bare,
     ] {
         assert!(!secret.is_empty());
-        assert!(!json.contains(secret), "status shows {secret}");
+        assert!(!shown.contains(secret), "status shows {secret}");
     }
 
-    assert!(json.contains("joiner"));
+    assert!(shown.contains("joiner"));
 }
 
 mod apps;

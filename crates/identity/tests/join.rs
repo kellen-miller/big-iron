@@ -237,39 +237,19 @@ fn malformed_key_digests_and_fingerprints_are_rejected() {
     }
 }
 
+/// The operator's file stores the fingerprint, and `bi` prints it, as its text.
 #[test]
-fn each_value_serializes_as_its_text() -> TestResult {
-    let digest = PendingIdentity::generate()?.public_key().digest();
+fn the_authority_fingerprint_serializes_as_its_text() -> TestResult {
     let authority = fingerprint()?;
-    let code = digest.code();
-
-    assert_eq!(
-        serde_json::to_value(digest)?,
-        serde_json::Value::String(digest.to_string())
-    );
     assert_eq!(
         serde_json::to_value(authority)?,
         serde_json::Value::String(authority.to_string())
     );
     assert_eq!(
-        serde_json::to_value(code)?,
-        serde_json::Value::String(code.to_string())
-    );
-
-    assert_eq!(
-        serde_json::from_value::<KeyDigest>(serde_json::to_value(digest)?)?,
-        digest
-    );
-    assert_eq!(
         serde_json::from_value::<AuthorityFingerprint>(serde_json::to_value(authority)?)?,
         authority
     );
-    assert_eq!(
-        serde_json::from_value::<JoinCode>(serde_json::to_value(code)?)?,
-        code
-    );
-    assert!(serde_json::from_str::<KeyDigest>("\"not hex\"").is_err());
-    assert!(serde_json::from_str::<JoinCode>("\"UUUU\"").is_err());
+    assert!(serde_json::from_str::<AuthorityFingerprint>("\"not hex\"").is_err());
     Ok(())
 }
 

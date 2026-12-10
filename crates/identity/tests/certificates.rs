@@ -7,8 +7,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use big_iron_identity::{
     Authority, AuthorityCertificate, Identity, IdentityError, IssuedCertificate, PendingIdentity,
-    PublicKey, Role, SERVER_NAME,
+    Role, SERVER_NAME,
 };
+use big_iron_proto::generated::bigiron::v1 as proto;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
 
@@ -222,19 +223,6 @@ fn complete_refuses_a_certificate_from_another_authority() {
 }
 
 #[test]
-fn authority_round_trips_through_json() {
-    let authority = Authority::create().unwrap();
-    let text = serde_json::to_string(&authority).unwrap();
-    let restored: Authority = serde_json::from_str(&text).unwrap();
-    assert_eq!(restored.certificate(), authority.certificate());
-
-    let (pending, issued) = issue(&restored, &Role::Machine { node: 2 }).unwrap();
-    let certificate = authority.certificate().clone();
-    let fingerprint = certificate.fingerprint();
-    pending.complete(issued, certificate, &fingerprint).unwrap();
-}
-
-#[test]
 fn pending_identity_round_trips_with_the_same_public_key() {
     let pending = PendingIdentity::generate().unwrap();
     assert_eq!(pending.public_key(), pending.public_key());
@@ -281,22 +269,6 @@ fn identity_with_a_mismatched_key_does_not_deserialize() {
 }
 
 #[test]
-fn public_key_round_trips_and_rejects_other_lengths() {
-    let key = PendingIdentity::generate().unwrap().public_key();
-    let text = serde_json::to_string(&key).unwrap();
-    assert_eq!(serde_json::from_str::<PublicKey>(&text).unwrap(), key);
-
-    let mut bytes = der_of(&key).unwrap();
-    assert_eq!(bytes.len(), 1952);
-    let short = serde_json::to_string(&URL_SAFE_NO_PAD.encode(&bytes[..1951])).unwrap();
-    assert!(serde_json::from_str::<PublicKey>(&short).is_err());
-    bytes.push(0);
-    let long = serde_json::to_string(&URL_SAFE_NO_PAD.encode(&bytes)).unwrap();
-    assert!(serde_json::from_str::<PublicKey>(&long).is_err());
-    assert!(serde_json::from_str::<PublicKey>("\"not base64!\"").is_err());
-}
-
-#[test]
 fn digests_of_different_keys_differ() {
     let first = PendingIdentity::generate().unwrap().public_key();
     let second = PendingIdentity::generate().unwrap().public_key();
@@ -332,12 +304,11 @@ fn debug_output_holds_no_private_key() {
     let authority = Authority::create().unwrap();
     let pending = PendingIdentity::generate().unwrap();
     let stored_pending = serde_json::to_value(&pending).unwrap();
-    let stored_authority = serde_json::to_value(&authority).unwrap();
+    let authority_key = proto::Authority::from(authority.clone()).private_key;
 
     let pending_key = stored_pending.as_str().unwrap();
-    let authority_key = stored_authority["key"].as_str().unwrap();
     assert!(!format!("{pending:?}").contains(pending_key));
-    assert!(!format!("{authority:?}").contains(authority_key));
+    assert!(!format!("{authority:?}").contains(&URL_SAFE_NO_PAD.encode(&authority_key)));
 }
 
 #[test]

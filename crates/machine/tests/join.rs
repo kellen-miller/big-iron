@@ -1,7 +1,7 @@
 //! Machines founding a mainframe and joining it, on loopback in one process, started the way
-//! `main.rs` starts them and observed only through their routes and methods. The test plays the
-//! operator by hand: it makes a key, starts the founder with that key's digest, collects its
-//! certificate from `JoinService/Join`, and calls the operator routes with it.
+//! `main.rs` starts them and observed only through their methods. The test plays the operator by
+//! hand: it makes a key, starts the founder with that key's digest, collects its certificate from
+//! `JoinService/Join`, and calls `OperatorService` with it.
 
 use std::error::Error;
 use std::io;
@@ -15,18 +15,22 @@ use big_iron_identity::{
     AuthorityFingerprint, JoinAddress, JoinCode, PendingIdentity, SERVER_NAME, join_tls,
 };
 use big_iron_mainframe::api::{
-    CommissionRequest, Commissioned, JoinRequest, JoinResponse, Joined, MainframeStatus,
+    CommissionRequest, CommissionResponse, JoinRequest, JoinResponse, Joined, MainframeStatus,
 };
-use big_iron_mainframe::{Claim, InvalidInfo, MachineInfo, MachineStatus, NodeId, OperatorGrant};
-use big_iron_proto::connect::bigiron::v1::JoinServiceClient;
+use big_iron_mainframe::{
+    Claim, InvalidInfo, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome,
+};
+use big_iron_proto::connect::bigiron::v1::{JoinServiceClient, OperatorServiceClient};
 use big_iron_proto::generated::bigiron::v1 as proto;
-use connectrpc::client::{CallOptions, ClientConfig as GrpcConfig, Http2Connection};
+use connectrpc::client::{
+    CallOptions, ClientConfig as GrpcConfig, Http2Connection, SharedHttp2Connection,
+};
 use connectrpc::{ConnectError, ErrorCode, Protocol};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::header::CONTENT_TYPE;
 use hyper::http::Uri;
-use hyper::{Request, StatusCode};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -43,14 +47,30 @@ const OPERATOR: &str = "ada";
 const CALL_LIMIT: Duration = Duration::from_secs(15);
 const JOINED_WITHIN: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(200);
+const JOIN: &str = "/bigiron.v1.JoinService/Join";
+const OPERATOR_METHODS: [&str; 4] = [
+    "/bigiron.v1.OperatorService/GetStatus",
+    "/bigiron.v1.OperatorService/Commission",
+    "/bigiron.v1.OperatorService/Deploy",
+    "/bigiron.v1.OperatorService/Decommission",
+];
+const CONSENSUS_METHODS: [&str; 5] = [
+    "/bigiron.v1.ConsensusService/AppendEntries",
+    "/bigiron.v1.ConsensusService/Vote",
+    "/bigiron.v1.ConsensusService/PreVote",
+    "/bigiron.v1.ConsensusService/InstallSnapshot",
+    "/bigiron.v1.ConsensusService/Propose",
+];
 
-/// One request on a fresh connection made with `tls`: a POST with `body`, or a GET without one.
+/// One request on a fresh connection made with `tls`, shaped as a gRPC call with an empty
+/// message whatever the path, and the HTTP status of its answer. A method the gate lets through
+/// answers 200, with its own gRPC status.
 async fn send(
     tls: Arc<ClientConfig>,
     to: SocketAddr,
+    method: Method,
     path: &str,
-    body: Option<Vec<u8>>,
-) -> TestResult<(StatusCode, Vec<u8>)> {
+) -> TestResult<StatusCode> {
     let exchange = async {
         let tcp = TcpStream::connect(to).await?;
         let tls = TlsConnector::from(tls)
@@ -59,29 +79,28 @@ async fn send(
         let (mut sender, connection) =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
         tokio::spawn(connection);
-        let uri = format!("https://{SERVER_NAME}{path}");
-        let request = match body {
-            Some(body) => Request::post(uri)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(body)))?,
-            None => Request::get(uri).body(Full::new(Bytes::new()))?,
-        };
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("https://{SERVER_NAME}{path}"))
+            .header(CONTENT_TYPE, "application/grpc")
+            .header("te", "trailers")
+            .body(Full::new(Bytes::from_static(&[0, 0, 0, 0, 0])))?;
         let response = sender.send_request(request).await?;
         let status = response.status();
-        let bytes = response.into_body().collect().await?.to_bytes();
-        Ok::<_, Box<dyn Error>>((status, bytes.to_vec()))
+        response.into_body().collect().await?;
+        Ok::<_, Box<dyn Error>>(status)
     };
     tokio::time::timeout(CALL_LIMIT, exchange).await?
 }
 
-/// One call of `JoinService/Join` on a fresh gRPC connection, as an anonymous client that trusts
-/// only `authority`. The answer is converted; an error the machine sent is returned as it is.
-async fn ask(
+/// A gRPC client made by `new` over a fresh connection to `to`, opened by its first call with
+/// `tls`.
+fn client<C>(
+    tls: Arc<ClientConfig>,
     to: SocketAddr,
-    authority: &AuthorityFingerprint,
-    request: impl Into<proto::JoinRequest>,
-) -> TestResult<JoinAnswer> {
-    let connector = TlsConnector::from(join_tls(authority)?);
+    new: impl FnOnce(SharedHttp2Connection, GrpcConfig) -> C,
+) -> TestResult<C> {
+    let connector = TlsConnector::from(tls);
     let opener = tower::service_fn(move |_: Uri| {
         let connector = connector.clone();
         async move {
@@ -97,14 +116,25 @@ async fn ask(
     });
     let uri: Uri = format!("https://{SERVER_NAME}").parse()?;
     let connection = Http2Connection::lazy_with_connector(opener, uri.clone()).shared(1);
-    let client = JoinServiceClient::new(
+    Ok(new(
         connection,
         GrpcConfig::new(uri).with_protocol(Protocol::Grpc),
-    );
-    let call = client.join_with_options(
-        request.into(),
-        CallOptions::default().with_timeout(CALL_LIMIT),
-    );
+    ))
+}
+
+fn options() -> CallOptions {
+    CallOptions::default().with_timeout(CALL_LIMIT)
+}
+
+/// One call of `JoinService/Join` on a fresh gRPC connection, as an anonymous client that trusts
+/// only `authority`. The answer is converted; an error the machine sent is returned as it is.
+async fn ask(
+    to: SocketAddr,
+    authority: &AuthorityFingerprint,
+    request: impl Into<proto::JoinRequest>,
+) -> TestResult<JoinAnswer> {
+    let client = client(join_tls(authority)?, to, JoinServiceClient::new)?;
+    let call = client.join_with_options(request.into(), options());
     match tokio::time::timeout(CALL_LIMIT, call).await? {
         Ok(answer) => Ok(Ok(JoinResponse::try_from(answer.into_owned())?)),
         Err(refused) => Ok(Err(refused)),
@@ -179,27 +209,30 @@ impl Operator {
         })
     }
 
-    async fn status(&self, at: SocketAddr) -> TestResult<MainframeStatus> {
-        let (status, body) = send(Arc::clone(&self.tls), at, "/api/status", None).await?;
-        if status != StatusCode::OK {
-            return Err(format!("status answered {status}").into());
-        }
-
-        Ok(serde_json::from_slice(&body)?)
+    fn client(&self, at: SocketAddr) -> TestResult<OperatorServiceClient<SharedHttp2Connection>> {
+        client(Arc::clone(&self.tls), at, OperatorServiceClient::new)
     }
 
-    async fn commission(&self, at: SocketAddr, code: JoinCode) -> TestResult<Commissioned> {
+    async fn status(&self, at: SocketAddr) -> TestResult<MainframeStatus> {
+        let client = self.client(at)?;
+        let call = client.get_status_with_options(proto::GetStatusRequest::default(), options());
+        let answer = tokio::time::timeout(CALL_LIMIT, call).await??;
+        Ok(MainframeStatus::try_from(answer.into_owned())?)
+    }
+
+    async fn commission(&self, at: SocketAddr, code: JoinCode) -> TestResult<CommissionResponse> {
         let request = CommissionRequest {
             code: code.to_string(),
         };
-        let body = serde_json::to_vec(&request)?;
-        let (status, body) =
-            send(Arc::clone(&self.tls), at, "/api/commissions", Some(body)).await?;
-        if status != StatusCode::OK {
-            return Err(format!("commission answered {status}").into());
+        let client = self.client(at)?;
+        let call = client.commission_with_options(request.into(), options());
+        let answer = tokio::time::timeout(CALL_LIMIT, call).await??;
+        let commissioned = CommissionResponse::try_from(answer.into_owned())?;
+        if commissioned.outcome != Outcome::Applied {
+            return Err(format!("the commission was {:?}", commissioned.outcome).into());
         }
 
-        Ok(serde_json::from_slice(&body)?)
+        Ok(commissioned)
     }
 }
 
@@ -597,10 +630,10 @@ async fn one_commission_admits_only_its_key_and_only_once() -> TestResult {
     let answer = ask(at, &authority, machine_request(&a, 6_000_003, "a")).await?;
     assert_eq!(refusal(&answer), Some(ErrorCode::PermissionDenied));
 
-    // A machine certificate does not open the operator routes.
+    // A machine certificate does not open the operator methods.
     let identity = a.complete(joined.certificate, joined.authority, &authority)?;
-    for path in ["/api/status", "/api/commissions"] {
-        let (status, _) = send(identity.client_tls()?, at, path, Some(b"{}".to_vec())).await?;
+    for path in OPERATOR_METHODS {
+        let status = send(identity.client_tls()?, at, Method::POST, path).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
 
@@ -630,26 +663,125 @@ async fn only_the_founding_operator_and_anyone_on_join_get_in() -> TestResult {
     }
 
     // Every other entry is refused to an anonymous caller.
-    for path in [
-        "/api/status",
-        "/api/commissions",
-        "/bigiron.v1.ConsensusService/AppendEntries",
-        "/bigiron.v1.ConsensusService/Vote",
-        "/bigiron.v1.ConsensusService/PreVote",
-        "/bigiron.v1.ConsensusService/InstallSnapshot",
-        "/bigiron.v1.ConsensusService/Propose",
-    ] {
-        let (status, _) = send(join_tls(&authority)?, at, path, Some(b"{}".to_vec())).await?;
+    for path in OPERATOR_METHODS.into_iter().chain(CONSENSUS_METHODS) {
+        let status = send(join_tls(&authority)?, at, Method::POST, path).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
 
-    let (status, _) = send(join_tls(&authority)?, at, "/nowhere", None).await?;
+    let status = send(join_tls(&authority)?, at, Method::GET, "/nowhere").await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // The JSON route is gone.
-    let body = serde_json::to_vec(&operator_request(&operator_key, OPERATOR))?;
-    let (status, _) = send(join_tls(&authority)?, at, "/join", Some(body)).await?;
+    let status = send(join_tls(&authority)?, at, Method::POST, "/join").await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    machine.stop().await;
+    Ok(())
+}
+
+/// Who calls, with which TLS settings, and whether each method lets them in.
+struct Caller {
+    label: &'static str,
+    tls: Arc<ClientConfig>,
+    join: bool,
+    operator: bool,
+    consensus: bool,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_role_reaches_only_its_methods_and_the_json_routes_are_gone() -> TestResult {
+    let Founded {
+        machine, operator, ..
+    } = found("first").await?;
+    let at = machine.address();
+    let authority = machine.join_address().authority;
+
+    // A machine's certificate, for a key commissioned and admitted as node 8 000 001.
+    let key = PendingIdentity::generate()?;
+    operator.commission(at, code(&key)).await?;
+    let answer = ask(at, &authority, machine_request(&key, 8_000_001, "member")).await?;
+    let joined = joined(answer).ok_or("the commissioned key was not admitted")?;
+    let member = key.complete(joined.certificate, joined.authority, &authority)?;
+
+    let callers = [
+        Caller {
+            label: "anonymous",
+            tls: join_tls(&authority)?,
+            join: true,
+            operator: false,
+            consensus: false,
+        },
+        Caller {
+            label: "machine",
+            tls: member.client_tls()?,
+            join: true,
+            operator: false,
+            consensus: true,
+        },
+        Caller {
+            label: "operator",
+            tls: Arc::clone(&operator.tls),
+            join: true,
+            operator: true,
+            consensus: false,
+        },
+    ];
+    for caller in &callers {
+        let methods = [(JOIN, caller.join)]
+            .into_iter()
+            .chain(OPERATOR_METHODS.map(|path| (path, caller.operator)))
+            .chain(CONSENSUS_METHODS.map(|path| (path, caller.consensus)));
+        for (path, reached) in methods {
+            let expected = if reached {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            let status = send(Arc::clone(&caller.tls), at, Method::POST, path).await?;
+            assert_eq!(status, expected, "{} on {path}", caller.label);
+        }
+
+        // The routes of the JSON wire are gone for everyone.
+        for (method, path) in [
+            (Method::GET, "/api/status"),
+            (Method::POST, "/api/commissions"),
+            (Method::POST, "/api/apps"),
+            (Method::POST, "/api/machines/x/decommission"),
+            (Method::POST, "/raft/append"),
+            (Method::POST, "/internal/propose"),
+        ] {
+            let status = send(Arc::clone(&caller.tls), at, method, path).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{} on {path}", caller.label);
+        }
+    }
+
+    // What the operator reached are the handlers: each answers the empty request as it must.
+    let client = operator.client(at)?;
+    let refusals = [
+        client
+            .commission_with_options(proto::CommissionRequest::default(), options())
+            .await
+            .err()
+            .map(|error| error.code),
+        client
+            .deploy_with_options(proto::DeployRequest::default(), options())
+            .await
+            .err()
+            .map(|error| error.code),
+        client
+            .decommission_with_options(proto::DecommissionRequest::default(), options())
+            .await
+            .err()
+            .map(|error| error.code),
+    ];
+    assert_eq!(
+        refusals,
+        [
+            Some(ErrorCode::InvalidArgument),
+            Some(ErrorCode::InvalidArgument),
+            Some(ErrorCode::NotFound)
+        ]
+    );
 
     machine.stop().await;
     Ok(())

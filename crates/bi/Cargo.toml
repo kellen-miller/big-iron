@@ -15,9 +15,9 @@ big-iron-mainframe = { path = "../mainframe" }
 big-iron-proto = { path = "../proto" }
 clap.workspace = true
 connectrpc.workspace = true
-http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+# The operator file (TOML) and `bi mainframe status --json`, never the wire.
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -28,6 +28,7 @@ tower.workspace = true
 
 [dev-dependencies]
 big-iron = { path = "../machine" }
+http-body-util.workspace = true
 
 [lints]
 workspace = true

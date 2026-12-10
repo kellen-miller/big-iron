@@ -247,9 +247,11 @@ fn status_lists_apps_with_their_machine_and_digest_but_not_their_bytes() {
         u64::try_from(bytes.len() + 1).expect("used")
     );
 
-    let json = serde_json::to_string(&status).expect("status json");
-    let encoded = serde_json::to_string(&component).expect("component json");
-    assert!(!json.contains(encoded.trim_matches('"')), "{json}");
+    // The status names the component only by its digest.
+    let shown = format!("{status:?}");
+    let listed = format!("{bytes:?}");
+    assert!(!shown.contains(listed.trim_matches(['[', ']'])), "{shown}");
+    assert!(!shown.contains("a recognisable component body"), "{shown}");
 }
 
 #[test]

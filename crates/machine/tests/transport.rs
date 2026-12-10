@@ -11,8 +11,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use big_iron::transport::{
-    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Route, RouteTable, Services,
-    json_response, read_json,
+    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, ResponseBody, Route, RouteTable,
+    Services,
 };
 use big_iron_identity::{Authority, Identity, PendingIdentity, Role, SERVER_NAME, join_tls};
 use big_iron_proto::connect::bigiron::v1::OperatorService;
@@ -22,7 +22,7 @@ use big_iron_proto::generated::bigiron::v1::{
 };
 use buffa::Message as _;
 use connectrpc::{Encodable, RequestContext, Response, ServiceRequest, ServiceResult};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError};
 use hyper::body::{Body, Bytes, Frame};
 use hyper::header::CONTENT_TYPE;
 use hyper::{Method, Request, StatusCode};
@@ -56,14 +56,28 @@ fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
     Ok(pending.complete(issued, certificate, &fingerprint)?)
 }
 
-/// A route that reads a JSON body and answers with how the gate saw the caller.
+/// A response with `status` and `text`.
+fn text(status: StatusCode, text: String) -> hyper::Response<ResponseBody> {
+    let body = Full::new(Bytes::from(text))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut response = hyper::Response::new(body);
+    *response.status_mut() = status;
+    response
+}
+
+/// A route that reads the whole body and answers with how the gate saw the caller, or with 413
+/// when the body is over the route's limit.
 fn echo_route(path: &str, access: Access) -> Route {
     Route::new(path, access, SMALL_BODY, |caller, request| async move {
-        let _body: serde_json::Value = match read_json(request).await {
-            Ok(body) => body,
-            Err(refused) => return refused,
-        };
-        json_response(StatusCode::OK, &format!("{caller:?}"))
+        match request.into_body().collect().await {
+            Ok(_) => text(StatusCode::OK, format!("{caller:?}")),
+            Err(error) if error.is::<LengthLimitError>() => {
+                text(StatusCode::PAYLOAD_TOO_LARGE, String::new())
+            }
+
+            Err(error) => text(StatusCode::BAD_REQUEST, error.to_string()),
+        }
     })
 }
 
@@ -87,7 +101,7 @@ where
     Ok(sender)
 }
 
-/// One JSON request on a fresh connection made with `tls`. Fails if the connection cannot be made
+/// One request to a raw route on a fresh connection made with `tls`. Fails if the connection cannot be made
 /// or the server drops it.
 async fn call(
     tls: Arc<ClientConfig>,
@@ -133,7 +147,7 @@ async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
     )?;
 
     let anonymous = join_tls(&authority.certificate().fingerprint())?;
-    let body = b"{}".to_vec();
+    let body = b"hello".to_vec();
     let expected = [
         (&anonymous, "/open", StatusCode::OK),
         (&anonymous, "/machine", StatusCode::FORBIDDEN),
@@ -145,14 +159,20 @@ async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
         assert_eq!(answered, status, "anonymous on {path}: {text}");
     }
 
+    // The gate's own refusals carry nothing but their status.
+    let (status, text) = call(Arc::clone(&anonymous), address, "/machine", body.clone()).await?;
+    assert_eq!((status, text.as_str()), (StatusCode::FORBIDDEN, ""));
+    let (status, text) = call(Arc::clone(&anonymous), address, "/elsewhere", body.clone()).await?;
+    assert_eq!((status, text.as_str()), (StatusCode::NOT_FOUND, ""));
+
     let (status, text) = call(anonymous, address, "/open", body.clone()).await?;
-    assert_eq!((status, text.as_str()), (StatusCode::OK, "\"Anonymous\""));
+    assert_eq!((status, text.as_str()), (StatusCode::OK, "Anonymous"));
 
     let machine_tls = machine.client_tls()?;
     let (status, text) = call(Arc::clone(&machine_tls), address, "/machine", body.clone()).await?;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::OK, "\"Machine { node: 7 }\"")
+        (StatusCode::OK, "Machine { node: 7 }")
     );
     let (status, _) = call(Arc::clone(&machine_tls), address, "/operator", body.clone()).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -169,17 +189,15 @@ async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
     .await?;
     assert_eq!(
         (status, text.as_str()),
-        (StatusCode::OK, "\"Operator { name: \\\"ada\\\" }\"")
+        (StatusCode::OK, "Operator { name: \"ada\" }")
     );
     let (status, _) = call(Arc::clone(&operator_tls), address, "/machine", body.clone()).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // A body over the route's limit, and a body that is not JSON.
-    let oversized = format!("\"{}\"", "x".repeat(SMALL_BODY * 4)).into_bytes();
-    let (status, _) = call(Arc::clone(&machine_tls), address, "/machine", oversized).await?;
+    // A body over the route's limit fails as the handler reads it.
+    let oversized = vec![b'x'; SMALL_BODY * 4];
+    let (status, _) = call(machine_tls, address, "/machine", oversized).await?;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    let (status, _) = call(machine_tls, address, "/machine", b"not json".to_vec()).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // A certificate from another authority does not get a connection.
     let refused = call(stranger.client_tls()?, address, "/open", body).await;
