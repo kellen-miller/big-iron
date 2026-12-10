@@ -7,8 +7,8 @@ scaling out with clusters forces applications to be distributed-aware. The goal 
 multiple physical machines into one large virtual server** – a single system image that can run an unmodified Linux OS
 and applications as if on a giant SMP machine. This concept, inspired by TidalScale’s “software-defined server” and
 HyperKernel technology, uses a distributed hypervisor (or **hyperkernel**) to combine processors, RAM, storage, and I/O
-of many nodes into one virtual machine. By leveraging modern, memory-safe languages (like Rust, Go, or Zig) for
-implementation, we aim to maximize reliability and security. Key requirements include dynamic resource aggregation,
+of many nodes into one virtual machine. By implementing the system in Rust, a modern, memory-safe language, we aim to
+maximize reliability and security. Key requirements include dynamic resource aggregation,
 transparent memory coherence, live migration of execution, high fault tolerance, and minimal changes to existing
 software.
 
@@ -388,7 +388,7 @@ real hardware for a given app) guiding improvements.
 Security is crucial in a system that spans multiple machines, especially using memory sharing and network communication.
 We address security at multiple levels:
 
-- **Memory Safety in Implementation:** By using languages like **Rust or Zig for the hyperkernel development**, we
+- **Memory Safety in Implementation:** By using **Rust for the hyperkernel development**, we
   inherently reduce vulnerabilities such as buffer overflows, use-after-free, and null pointer dereferences in the
   hypervisor code. A memory-safe implementation means the core that handles guest memory and cross-node messaging is
   less likely to have exploitable
@@ -524,7 +524,7 @@ of the implementation:
 - **Virtualization Layer:** We will use the Linux KVM API for low-level virtualization support, or alternatively the
   FreeBSD bhyve codebase, as a starting point. KVM provides a stable interface to create VMs, assign vCPUs, and manage
   memory, which we can use on each node (with our custom logic on top to coordinate between nodes). There is also the *
-  *rust-vmm** project (a set of Rust crates for virtualization) which can be extremely useful if we choose Rust. It
+  *rust-vmm** project (a set of Rust crates for virtualization) which is directly useful to a Rust implementation. It
   provides components for vCPU management, virtio device emulation, and memory management that we can adapt to a
   distributed
   context (["VMWare rewritten in Rust : r/rust - Reddit](https://www.reddit.com/r/rust/comments/18ekjaf/vmware_rewritten_in_rust/#:~:text=,It%20provides%20a)) ([Rust device backends for every hypervisor | Blog - Linaro](https://www.linaro.org/blog/rust-device-backends-for-every-hypervisor/#:~:text=Rust%20device%20backends%20for%20every,crosvm)).
@@ -535,8 +535,8 @@ of the implementation:
   implementations of core virtualization tasks.
 - **Networking and RPC:** For the cluster interconnect, we can utilize libraries like **DPDK** or **netmap** to achieve
   high throughput user-space packet processing if needed (for example, to send/receive page data with minimal kernel
-  overhead). Initially, standard sockets in Rust (with `tokio` for async IO or Go’s net library) are fine for
-  simplicity. If using Rust, crates like `smoltcp` (a small TCP/IP stack) could allow a fully in-hypervisor network
+  overhead). Initially, standard sockets in Rust (with `tokio` for async IO) are fine for
+  simplicity. Crates like `smoltcp` (a small TCP/IP stack) could allow a fully in-hypervisor network
   implementation without needing a host network stack. For control plane communication, **gRPC** or **Cap’n Proto**
   could be used for structured messages (like join requests, etc.), but for the data plane (memory and vCPU transfers)
   we will likely use custom binary protocols for efficiency. Also, if reliability is a concern, employing a messaging
@@ -545,8 +545,8 @@ of the implementation:
   consistency (like membership, leader election). We might embed an etcd client or run a small etcd cluster on the
   nodes (possibly on top of the hyperkernel or a companion process in each hyperkernel’s userland). Alternatively, we
   implement a simple consensus with timeouts for leader election since our scenario is relatively straightforward (one
-  VM, known nodes). For threading and locks within the hyperkernel, Rust’s `std::sync` or `crossbeam` or Go’s
-  channels/goroutines can be used. Care must be taken to avoid deadlocks especially when multiple nodes interact (we may
+  VM, known nodes). For threading and locks within the hyperkernel, Rust’s `std::sync` or `crossbeam` can
+  be used. Care must be taken to avoid deadlocks especially when multiple nodes interact (we may
   need a well-defined lock hierarchy or mostly lock-free design for inter-node ops).
 - **Memory Management:** We will likely write custom code for managing the distributed page tables and cache, but can
   draw on algorithms from prior art. Libraries for data structures (like a concurrent hash map to track page locations)
@@ -563,14 +563,10 @@ of the implementation:
   on that node. So more likely, we stick to virtio-net, virtio-blk, etc., and implement those such that requests are
   sent over the cluster network to the node that has the physical device. This can be done with a service listening on
   those nodes, or an RPC call via our hyperkernel messaging.
-- **Programming Languages:** We have a strong preference for **Rust** for the hyperkernel core due to its performance
-  and safety. Rust also allows low-level access (inline assembly for special CPU instructions if needed, and crates for
-  accessing MSRs, etc.). We might write some bootstrap or prototype parts in C (especially if modifying an existing
-  hypervisor like KVM or bhyve), but then gradually port to Rust. **Go** could be used for higher-level orchestration
-  tools or CLI, since Go is excellent for quick development of networked services (like a management API server). **Zig
-  ** is another option similar to C but safer; it could be used for the hyperkernel if we find it easier to interface
-  with hardware, but currently Rust has more momentum in systems programming. Ultimately, we may end up with a mix:
-  hyperkernel in Rust, management daemons in Go, and possibly small assembly stubs for very specific tasks.
+- **Programming Language:** The project is written in **Rust**, chosen for its performance and safety. Rust also allows
+  low-level access (inline assembly for special CPU instructions if needed, and crates for accessing MSRs, etc.). The
+  orchestration tools and CLI are written in Rust as well, so the whole project shares one language and one toolchain.
+  The only exception is small assembly stubs for very specific tasks.
 - **Open-Source Projects to Reference or Reuse:** Aside from rust-vmm and Cloud Hypervisor, we will look at older SSI
   projects like **Kerrighed** and **OpenMOSIX** (both were Linux-based SSI clusters). Their source code (though dated)
   can give insight into process migration and distributed scheduling. Kerrighed, for instance, was an extension to the
@@ -594,11 +590,11 @@ The table below summarizes some components and tools:
 |----------------------------|-------------------------------------------------------|------------------------------------------------------------------------------------------------|
 | Hypervisor Core            | Rust (rust-vmm, KVM bindings, bhyve code)             | Low-level VM creation, CPU and memory virtualization, trap handling in a safe language.        |
 | Memory Coherence Directory | Custom (Rust dashmap or etcd)                         | Track page ownership and caching; possibly etcd for consensus on changes.                      |
-| Networking (Data Plane)    | Sockets/DPDK + Rust `tokio` or Go net                 | Efficient transfer of pages and vCPU states; async handling of requests.                       |
-| Networking (Control Plane) | gRPC or custom REST (Go) + TLS                        | Node coordination, cluster management commands (join/leave, health, etc.) securely.            |
+| Networking (Data Plane)    | Sockets/DPDK + Rust `tokio`                           | Efficient transfer of pages and vCPU states; async handling of requests.                       |
+| Networking (Control Plane) | gRPC or custom REST + TLS                             | Node coordination, cluster management commands (join/leave, health, etc.) securely.            |
 | Device Emulation           | Virtio (rust-vmm crates or QEMU backends)             | Present unified disk and NIC to guest; forward I/O requests to proper node.                    |
 | Monitoring & Logging       | Prometheus + Grafana, Log aggregation                 | Export metrics (latency, migrations, cache hits) and collect logs from all nodes for analysis. |
-| Build & CI                 | Cargo (for Rust) / Go modules, Jenkins/GitHub Actions | Build artifacts for each node, test on multiple VMs, ensure reproducibility and reliability.   |
+| Build & CI                 | Cargo, Jenkins/GitHub Actions                         | Build artifacts for each node, test on multiple VMs, ensure reproducibility and reliability.   |
 
 By harnessing these open-source building blocks, we save time and stand on the shoulders of prior work. The emphasis is
 on integration and innovation in the distributed aspects, rather than writing everything from scratch.
@@ -610,7 +606,7 @@ incrementally build and validate the system:
 
 1. **Phase 0: Research and Design (Current)** – Complete the design specification (this document) and gather a team.
    Investigate existing projects (KVM, rust-vmm, etc.) to choose starting points. Outcome: clear architecture (
-   components defined), choice of implementation language(s), and setup of development environment and repository.
+   components defined) and setup of development environment and repository.
 
 2. **Phase 1: Single-Node Hypervisor Prototype** – Build a minimal hypervisor that can run Linux on a single node using
    our chosen stack (e.g., a simple VM monitor in Rust on KVM or bare-metal). This establishes the baseline VM launch,
