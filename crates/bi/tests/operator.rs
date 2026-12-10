@@ -224,7 +224,7 @@ async fn bi_manages_a_mainframe_from_the_command_line() -> TestResult {
     assert_eq!(status.leader.as_deref(), Some("first"));
     let table = succeeds(&config, &["mainframe", "status"]).await?;
     assert!(
-        table.starts_with("MAINFRAME  1 machine, 1 voter, leader first\n"),
+        table.starts_with("MAINFRAME  1 machine up, 1 voter, leader first\n"),
         "{table}"
     );
     assert!(

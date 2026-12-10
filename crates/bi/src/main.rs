@@ -208,11 +208,26 @@ fn status_table(status: &MainframeStatus) -> String {
         .leader
         .as_ref()
         .map_or_else(|| "no leader".to_owned(), |name| format!("leader {name}"));
-    let summary = format!(
-        "{}, {}, {leader}",
-        plural(machines.len(), "machine"),
-        plural(status.status.voters.len(), "voter"),
-    );
+    // The machines by status: always how many are up, then the others when there are any.
+    let count =
+        |wanted: MachineStatus| machines.iter().filter(|line| line.status == wanted).count();
+    let mut parts = vec![format!(
+        "{} up",
+        plural(count(MachineStatus::Up), "machine")
+    )];
+    for (wanted, word) in [
+        (MachineStatus::Joining, "joining"),
+        (MachineStatus::Down, "down"),
+    ] {
+        let others = count(wanted);
+        if others > 0 {
+            parts.push(format!("{others} {word}"));
+        }
+    }
+
+    parts.push(plural(status.status.voters.len(), "voter"));
+    parts.push(leader);
+    let summary = parts.join(", ");
 
     let mut rows = vec![[
         "MACHINE".to_owned(),
