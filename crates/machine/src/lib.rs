@@ -5,3 +5,5 @@
 #[cfg(target_os = "linux")]
 pub mod boot;
 pub mod config;
+pub mod consensus;
+pub mod transport;
