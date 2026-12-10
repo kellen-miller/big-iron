@@ -4,19 +4,20 @@ use std::time::Duration;
 use big_iron_identity::{Authority, PendingIdentity};
 
 use super::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
+use crate::failure::FAILURE_GRACE;
 use crate::state::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State};
 
-const LEADER: NodeId = 1;
+pub(crate) const LEADER: NodeId = 1;
 /// Seconds since the Unix epoch at which machines are commissioned and admitted.
 const NOW: u64 = 1_800_000_000;
 
-fn set(nodes: &[NodeId]) -> BTreeSet<NodeId> {
+pub(crate) fn set(nodes: &[NodeId]) -> BTreeSet<NodeId> {
     nodes.iter().copied().collect()
 }
 
 /// A founded mainframe in which every listed node is registered, with the given voters and
 /// non-voting members. Registered nodes in neither set stay `Joining`.
-fn mainframe(voters: &[NodeId], learners: &[NodeId], joining: &[NodeId]) -> State {
+pub(crate) fn mainframe(voters: &[NodeId], learners: &[NodeId], joining: &[NodeId]) -> State {
     let authority = Authority::create().expect("authority");
     let mut state = State::default();
     state.set_membership(vec![set(&[LEADER])], BTreeSet::new());
@@ -68,26 +69,41 @@ fn mainframe(voters: &[NodeId], learners: &[NodeId], joining: &[NodeId]) -> Stat
     state
 }
 
-fn ready() -> Observation {
+pub(crate) fn ready() -> Observation {
     Observation {
         silent_for: Duration::from_millis(100),
         behind: 0,
     }
 }
 
-fn silent() -> Observation {
+pub(crate) fn silent() -> Observation {
     Observation {
         silent_for: RESPONSIVE_WITHIN + Duration::from_millis(1),
         behind: 0,
     }
 }
 
-fn seen(observations: &[(NodeId, Observation)]) -> BTreeMap<NodeId, Observation> {
+/// A member that has been silent for longer than the failure grace period.
+pub(crate) fn gone() -> Observation {
+    Observation {
+        silent_for: FAILURE_GRACE + Duration::from_secs(1),
+        behind: 0,
+    }
+}
+
+pub(crate) fn seen(observations: &[(NodeId, Observation)]) -> BTreeMap<NodeId, Observation> {
     observations.iter().copied().collect()
 }
 
 fn voters(nodes: &[NodeId]) -> Option<MembershipChange> {
     Some(MembershipChange::SetVoters(set(nodes)))
+}
+
+pub(crate) fn mark_down(state: &mut State, node: NodeId) {
+    assert_eq!(
+        state.apply(&Command::MarkMachineDown { node }),
+        Outcome::Applied
+    );
 }
 
 #[test]
@@ -227,6 +243,16 @@ fn every_new_voter_set_has_an_odd_size() {
         (5, ready()),
         (6, ready()),
     ]);
+    // Voter 3 is down in the last three; it answers in `observed` and is silent in `dead`.
+    let mut replaced = [
+        mainframe(&[LEADER, 2, 3], &[4], &[]),
+        mainframe(&[LEADER, 2, 3], &[4, 5, 6], &[]),
+        mainframe(&[LEADER, 2, 3, 5, 6], &[4], &[]),
+    ];
+    for state in &mut replaced {
+        mark_down(state, 3);
+    }
+
     let cases = [
         mainframe(&[LEADER], &[2], &[]),
         mainframe(&[LEADER], &[2, 3], &[]),
@@ -234,14 +260,169 @@ fn every_new_voter_set_has_an_odd_size() {
         mainframe(&[LEADER, 2, 3], &[4], &[]),
         mainframe(&[LEADER, 2, 3], &[4, 5, 6], &[]),
     ];
+    let mut dead = observed.clone();
+    dead.insert(3, gone());
 
     let mut answers = 0;
-    for state in &cases {
-        if let Some(MembershipChange::SetVoters(new)) = next_change(state, LEADER, &observed) {
+    for (state, observed) in cases
+        .iter()
+        .map(|state| (state, &observed))
+        .chain(replaced.iter().map(|state| (state, &dead)))
+    {
+        if let Some(MembershipChange::SetVoters(new)) = next_change(state, LEADER, observed) {
             assert_eq!(new.len() % 2, 1, "{new:?}");
             answers += 1;
         }
     }
 
-    assert_eq!(answers, 3);
+    assert_eq!(answers, 6);
+}
+
+#[test]
+fn a_down_non_voter_is_dropped_once_it_is_silent() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4, 5], &[]);
+    mark_down(&mut state, 5);
+    mark_down(&mut state, 4);
+    let voters_ready = [(2, ready()), (3, ready())];
+
+    // Both still answer: they may not know yet that they are down.
+    let answering = seen(&[voters_ready[0], voters_ready[1], (4, ready()), (5, ready())]);
+    assert_eq!(next_change(&state, LEADER, &answering), None);
+
+    // Silent, or no longer seen at all: the lowest is dropped first.
+    let quiet = seen(&[voters_ready[0], voters_ready[1], (5, silent())]);
+    assert_eq!(
+        next_change(&state, LEADER, &quiet),
+        Some(MembershipChange::DropLearner(4))
+    );
+}
+
+#[test]
+fn a_down_silent_voter_is_swapped_for_a_ready_non_voter() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4], &[]);
+    mark_down(&mut state, 3);
+
+    let answer = next_change(
+        &state,
+        LEADER,
+        &seen(&[(2, ready()), (3, gone()), (4, ready())]),
+    );
+    assert_eq!(answer, voters(&[LEADER, 2, 4]));
+    // Silent just past the responsive window is enough; the grace period is the verdict's.
+    assert_eq!(
+        next_change(
+            &state,
+            LEADER,
+            &seen(&[(2, ready()), (3, silent()), (4, ready())])
+        ),
+        voters(&[LEADER, 2, 4])
+    );
+    // A voter the leader no longer sees at all counts as silent.
+    assert_eq!(
+        next_change(&state, LEADER, &seen(&[(2, ready()), (4, ready())])),
+        voters(&[LEADER, 2, 4])
+    );
+}
+
+#[test]
+fn a_down_voter_that_still_answers_is_not_swapped() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4], &[]);
+    mark_down(&mut state, 3);
+
+    assert_eq!(
+        next_change(
+            &state,
+            LEADER,
+            &seen(&[(2, ready()), (3, ready()), (4, ready())])
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_down_voter_with_no_ready_non_voter_stays_a_voter() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4, 5], &[]);
+    mark_down(&mut state, 3);
+    mark_down(&mut state, 5);
+    let behind = Observation {
+        silent_for: Duration::ZERO,
+        behind: READY_LAG + 1,
+    };
+
+    // 4 is behind and 5 is down but answering: neither replaces 3, and nothing is dropped.
+    let observed = seen(&[(2, ready()), (3, gone()), (4, behind), (5, ready())]);
+    assert_eq!(next_change(&state, LEADER, &observed), None);
+    // With no non-voting member at all.
+    let state = {
+        let mut state = mainframe(&[LEADER, 2, 3], &[], &[]);
+        mark_down(&mut state, 3);
+        state
+    };
+    assert_eq!(
+        next_change(&state, LEADER, &seen(&[(2, ready()), (3, gone())])),
+        None
+    );
+}
+
+#[test]
+fn of_two_down_voters_the_lowest_is_swapped() {
+    let mut state = mainframe(&[LEADER, 2, 3, 4, 5], &[6], &[]);
+    mark_down(&mut state, 4);
+    mark_down(&mut state, 3);
+    let observed = seen(&[
+        (2, ready()),
+        (3, gone()),
+        (4, gone()),
+        (5, ready()),
+        (6, ready()),
+    ]);
+
+    assert_eq!(
+        next_change(&state, LEADER, &observed),
+        voters(&[LEADER, 2, 4, 5, 6])
+    );
+}
+
+#[test]
+fn nothing_grows_while_a_voter_is_down() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4, 5, 6], &[]);
+    mark_down(&mut state, 3);
+    let observed = seen(&[
+        (2, ready()),
+        (3, gone()),
+        (4, ready()),
+        (5, ready()),
+        (6, ready()),
+    ]);
+
+    // One swap, never two more voters.
+    assert_eq!(
+        next_change(&state, LEADER, &observed),
+        voters(&[LEADER, 2, 4])
+    );
+    let answering = seen(&[
+        (2, ready()),
+        (3, ready()),
+        (4, ready()),
+        (5, ready()),
+        (6, ready()),
+    ]);
+    assert_eq!(next_change(&state, LEADER, &answering), None);
+}
+
+#[test]
+fn a_half_done_change_is_finished_before_a_drop_or_a_swap() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4, 5], &[]);
+    mark_down(&mut state, 3);
+    mark_down(&mut state, 5);
+    state.set_membership(
+        vec![set(&[LEADER, 2, 3]), set(&[LEADER, 2, 3])],
+        set(&[4, 5]),
+    );
+    let observed = seen(&[(2, ready()), (3, gone()), (4, ready()), (5, gone())]);
+
+    assert_eq!(
+        next_change(&state, LEADER, &observed),
+        voters(&[LEADER, 2, 3])
+    );
 }

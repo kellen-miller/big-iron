@@ -272,6 +272,23 @@ impl Consensus {
             .map_err(write_error)
     }
 
+    /// Removes the non-voting member `node` from the membership, so the leader stops replicating
+    /// to it, and returns when that is committed. Calling it again for a machine that is already
+    /// gone succeeds.
+    ///
+    /// # Errors
+    ///
+    /// `NotLeader` on a machine that is not the leader; `ChangeInProgress` while another
+    /// membership entry is uncommitted; `Membership` when openraft refuses, as it does for a
+    /// voter.
+    pub async fn drop_learner(&self, node: NodeId) -> Result<(), ConsensusError> {
+        self.raft
+            .change_membership(ChangeMembers::RemoveNodes(BTreeSet::from([node])), false)
+            .await
+            .map(|_| ())
+            .map_err(write_error)
+    }
+
     /// Makes `voters` exactly the voting members; members that stop voting leave the membership.
     /// Returns when the change is committed. Called with the same set after a change was left
     /// half done (old and new voters deciding together), it finishes that change with one entry.
