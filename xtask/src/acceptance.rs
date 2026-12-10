@@ -1,16 +1,18 @@
-//! The acceptance scenario, `cargo xtask acceptance`: boot one ARM and one Intel machine and see
-//! both report ready with the address they were given. Later slices extend the same scenario.
+//! The acceptance scenario, `cargo xtask acceptance`: boot one ARM and one Intel machine, both
+//! attached to one hub, and see both report ready with the peer address they advertise. Later
+//! slices extend the same scenario.
 
-use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{env, fs, process};
 
 use anyhow::{Context, Result, bail};
 
+use crate::hub::Hub;
 use crate::image::{self, Arch};
 use crate::toolchain;
-use crate::vm::{HostForward, Vm, VmSpec};
+use crate::vm::{HostForward, PeerNetwork, Vm, VmSpec};
 
 /// How long a machine may take to print its ready line when hardware-accelerated.
 const READY_LIMIT_ACCELERATED: Duration = Duration::from_secs(60);
@@ -21,7 +23,6 @@ const READY_LIMIT_EMULATED: Duration = Duration::from_secs(180);
 const READY_LINE: &str = "big-iron: ready";
 
 /// The guest side of QEMU's built-in user network, the same for every machine.
-const USER_NET_ADDRESS: &str = "10.0.2.15";
 const USER_NET_PREFIX: &str = "10.0.2.15/24";
 const USER_NET_GATEWAY: &str = "10.0.2.2";
 
@@ -59,7 +60,12 @@ fn boot_two_machines(root: &Path, logs: &Path) -> Result<()> {
     let arm_image = image::build(root, &tools, Arch::Aarch64)?;
     let intel_image = image::build(root, &tools, Arch::X86_64)?;
 
-    // 3. Start one machine of each CPU type, each founding its own mainframe.
+    // 3. A hub for the segment the machines share. Unix socket paths are limited to about 100
+    //    bytes, too short for a path under target/, so the socket lives in the temp directory.
+    let hub = Hub::start(&env::temp_dir().join(format!("big-iron-hub-{}.sock", process::id())))?;
+    println!("acceptance: hub listening on {}", hub.socket().display());
+
+    // 4. Start one machine of each CPU type on the hub, each founding its own mainframe.
     let mut machines = Vec::new();
     for (index, (arch, image)) in [(Arch::Aarch64, arm_image), (Arch::X86_64, intel_image)]
         .into_iter()
@@ -82,6 +88,10 @@ fn boot_two_machines(root: &Path, logs: &Path) -> Result<()> {
                 host_port,
                 guest_port: MACHINE_PORT,
             }],
+            peer_network: Some(PeerNetwork {
+                hub_socket: hub.socket().to_owned(),
+                index: u8::try_from(number).context("too many machines for the peer network")?,
+            }),
             log: logs.join(format!("{name}.log")),
             name,
             arch,
@@ -96,8 +106,9 @@ fn boot_two_machines(root: &Path, logs: &Path) -> Result<()> {
         machines.push(Vm::start(&spec)?);
     }
 
-    // 4. Each machine reports ready with the address it was given.
-    for machine in &mut machines {
+    // 5. Each machine reports ready with the peer address it advertises, which it prints only
+    //    once both network devices are up.
+    for (index, machine) in machines.iter_mut().enumerate() {
         let limit = if machine.accelerated() {
             READY_LIMIT_ACCELERATED
         } else {
@@ -105,21 +116,22 @@ fn boot_two_machines(root: &Path, logs: &Path) -> Result<()> {
         };
         let line = machine.wait_for_line(READY_LINE, limit)?;
         println!("acceptance: {line}");
-        let expected = format!("address={USER_NET_ADDRESS}");
-        let has_address = line.split_whitespace().any(|word| {
-            word == expected
-                || word
-                    .strip_prefix(&expected)
-                    .is_some_and(|rest| rest.starts_with(':'))
-        });
-        if !has_address {
+        let expected = format!("address=10.10.0.{}:{MACHINE_PORT}", index + 1);
+        if !line.split_whitespace().any(|word| word == expected) {
             bail!("ready line does not show {expected}: {line}");
         }
     }
 
-    // 5. Done. Dropping the machines kills their QEMU processes.
+    // 6. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
+    //    socket.
     drop(machines);
-    println!("acceptance: 2 machines booted (aarch64, x86_64)");
+    let socket = hub.socket().to_owned();
+    drop(hub);
+    if socket.exists() {
+        bail!("the hub socket {} outlived the hub", socket.display());
+    }
+
+    println!("acceptance: 2 machines booted (aarch64, x86_64) on one hub");
     println!("acceptance: passed");
     Ok(())
 }

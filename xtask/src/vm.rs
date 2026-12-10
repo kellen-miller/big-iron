@@ -29,8 +29,18 @@ pub(crate) struct VmSpec {
     /// Appended to the kernel command line after the console settings.
     pub(crate) kernel_arguments: Vec<String>,
     pub(crate) host_forwards: Vec<HostForward>,
+    /// A second network device on the segment the virtual machines share, when present.
+    pub(crate) peer_network: Option<PeerNetwork>,
     /// The guest console log. QEMU's own output goes to the same path with `.qemu` appended.
     pub(crate) log: PathBuf,
+}
+
+/// A machine's place on the shared segment: the hub it connects to and its index N, which gives
+/// it the hardware address `52:54:00:10:00:<N in hex>` and the address `10.10.0.<N>/24`.
+pub(crate) struct PeerNetwork {
+    pub(crate) hub_socket: PathBuf,
+    /// 1 to 254.
+    pub(crate) index: u8,
 }
 
 /// A TCP port on 127.0.0.1 that QEMU forwards to a port inside the guest.
@@ -87,11 +97,8 @@ impl Vm {
             spec.arch.name()
         );
 
-        let append = [format!("console={console}"), "panic=-1".to_owned()]
-            .into_iter()
-            .chain(spec.kernel_arguments.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut kernel_arguments = vec![format!("console={console}"), "panic=-1".to_owned()];
+        kernel_arguments.extend(spec.kernel_arguments.iter().cloned());
         let mut netdev = "user,id=host".to_owned();
         for forward in &spec.host_forwards {
             netdev.push_str(&format!(
@@ -99,6 +106,38 @@ impl Vm {
                 forward.host_port, forward.guest_port
             ));
         }
+
+        // The host-facing device comes first, so the guest sees it first; the peer device second.
+        let mut network_arguments = vec![
+            "-netdev".to_owned(),
+            netdev,
+            "-device".to_owned(),
+            format!("virtio-net-pci,netdev=host,mac={}", spec.mac),
+        ];
+        if let Some(peer) = &spec.peer_network {
+            if !(1..=254).contains(&peer.index) {
+                bail!(
+                    "{}: peer network index {} is outside 1 to 254",
+                    spec.name,
+                    peer.index
+                );
+            }
+
+            let mac = format!("52:54:00:10:00:{:02x}", peer.index);
+            network_arguments.extend([
+                "-netdev".to_owned(),
+                format!(
+                    "stream,id=peers,server=off,addr.type=unix,addr.path={}",
+                    peer.hub_socket.display()
+                ),
+                "-device".to_owned(),
+                format!("virtio-net-pci,netdev=peers,mac={mac}"),
+            ]);
+            kernel_arguments.push(format!("bi.net={mac},10.10.0.{}/24", peer.index));
+            kernel_arguments.push(format!("bi.advertise=10.10.0.{}", peer.index));
+        }
+
+        let append = kernel_arguments.join(" ");
 
         let mut qemu_log_name = spec.log.as_os_str().to_owned();
         qemu_log_name.push(".qemu");
@@ -123,9 +162,7 @@ impl Vm {
             .arg("-initrd")
             .arg(&spec.image.initramfs)
             .args(["-append", &append])
-            .args(["-netdev", &netdev])
-            .arg("-device")
-            .arg(format!("virtio-net-pci,netdev=host,mac={}", spec.mac))
+            .args(&network_arguments)
             .stdin(Stdio::null())
             .stdout(qemu_output)
             .stderr(qemu_errors)
