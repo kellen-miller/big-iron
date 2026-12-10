@@ -1,9 +1,10 @@
 //! Machines founding a mainframe and joining it, on loopback in one process, started the way
-//! `main.rs` starts them and observed only through their routes. The test plays the operator by
-//! hand: it makes a key, starts the founder with that key's digest, collects its certificate
-//! from `/join`, and calls the operator routes with it.
+//! `main.rs` starts them and observed only through their routes and methods. The test plays the
+//! operator by hand: it makes a key, starts the founder with that key's digest, collects its
+//! certificate from `JoinService/Join`, and calls the operator routes with it.
 
 use std::error::Error;
+use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,12 +15,17 @@ use big_iron_identity::{
     AuthorityFingerprint, JoinAddress, JoinCode, PendingIdentity, SERVER_NAME, join_tls,
 };
 use big_iron_mainframe::api::{
-    CommissionRequest, Commissioned, JoinRequest, Joined, MainframeStatus,
+    CommissionRequest, Commissioned, JoinRequest, JoinResponse, Joined, MainframeStatus,
 };
 use big_iron_mainframe::{Claim, InvalidInfo, MachineInfo, MachineStatus, NodeId, OperatorGrant};
+use big_iron_proto::connect::bigiron::v1::JoinServiceClient;
+use big_iron_proto::generated::bigiron::v1 as proto;
+use connectrpc::client::{CallOptions, ClientConfig as GrpcConfig, Http2Connection};
+use connectrpc::{ConnectError, ErrorCode, Protocol};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::header::CONTENT_TYPE;
+use hyper::http::Uri;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
@@ -29,9 +35,11 @@ use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+/// A machine's answer to a join request, or the error it refused with.
+type JoinAnswer = Result<JoinResponse, ConnectError>;
 
 const OPERATOR: &str = "ada";
-/// Longer than the 10 seconds a machine looks for a leader before it answers 503.
+/// Longer than the 10 seconds a machine looks for a leader before it answers `Unavailable`.
 const CALL_LIMIT: Duration = Duration::from_secs(15);
 const JOINED_WITHIN: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(200);
@@ -66,19 +74,46 @@ async fn send(
     tokio::time::timeout(CALL_LIMIT, exchange).await?
 }
 
-/// `POST /join` as an anonymous client that trusts only `authority`.
+/// One call of `JoinService/Join` on a fresh gRPC connection, as an anonymous client that trusts
+/// only `authority`. The answer is converted; an error the machine sent is returned as it is.
 async fn ask(
     to: SocketAddr,
     authority: &AuthorityFingerprint,
-    request: &JoinRequest,
-) -> TestResult<(StatusCode, Vec<u8>)> {
-    send(
-        join_tls(authority)?,
-        to,
-        "/join",
-        Some(serde_json::to_vec(request)?),
-    )
-    .await
+    request: impl Into<proto::JoinRequest>,
+) -> TestResult<JoinAnswer> {
+    let connector = TlsConnector::from(join_tls(authority)?);
+    let opener = tower::service_fn(move |_: Uri| {
+        let connector = connector.clone();
+        async move {
+            let tcp = TcpStream::connect(to).await?;
+            let tls = connector
+                .connect(
+                    ServerName::try_from(SERVER_NAME).map_err(io::Error::other)?,
+                    tcp,
+                )
+                .await?;
+            Ok::<_, io::Error>(TokioIo::new(tls))
+        }
+    });
+    let uri: Uri = format!("https://{SERVER_NAME}").parse()?;
+    let connection = Http2Connection::lazy_with_connector(opener, uri.clone()).shared(1);
+    let client = JoinServiceClient::new(
+        connection,
+        GrpcConfig::new(uri).with_protocol(Protocol::Grpc),
+    );
+    let call = client.join_with_options(
+        request.into(),
+        CallOptions::default().with_timeout(CALL_LIMIT),
+    );
+    match tokio::time::timeout(CALL_LIMIT, call).await? {
+        Ok(answer) => Ok(Ok(JoinResponse::try_from(answer.into_owned())?)),
+        Err(refused) => Ok(Err(refused)),
+    }
+}
+
+/// The error code a machine refused with, if it refused.
+fn refusal(answer: &JoinAnswer) -> Option<ErrorCode> {
+    answer.as_ref().err().map(|error| error.code)
 }
 
 fn machine_request(key: &PendingIdentity, node: NodeId, name: &str) -> JoinRequest {
@@ -108,12 +143,24 @@ fn code(key: &PendingIdentity) -> JoinCode {
     key.public_key().digest().code()
 }
 
-/// Whether an answer carries a certificate.
-fn has_certificate(body: &[u8]) -> bool {
-    serde_json::from_slice::<Joined>(body).is_ok()
+/// The certificate an answer carries, if any.
+fn joined(answer: JoinAnswer) -> Option<Joined> {
+    match answer {
+        Ok(JoinResponse::Joined(joined)) => Some(joined),
+        _ => None,
+    }
 }
 
-/// The operator, with the certificate it collected from `/join`.
+/// Whether an answer carries a certificate.
+fn has_certificate(answer: &JoinAnswer) -> bool {
+    matches!(answer, Ok(JoinResponse::Joined(_)))
+}
+
+fn is_waiting(answer: &JoinAnswer) -> bool {
+    matches!(answer, Ok(JoinResponse::Waiting(_)))
+}
+
+/// The operator, with the certificate it collected from `JoinService/Join`.
 struct Operator {
     tls: Arc<ClientConfig>,
 }
@@ -122,12 +169,8 @@ impl Operator {
     async fn connect(key: &PendingIdentity, machine: &Machine) -> TestResult<Operator> {
         let authority = machine.join_address().authority;
         let request = operator_request(key, OPERATOR);
-        let (status, body) = ask(machine.address(), &authority, &request).await?;
-        if status != StatusCode::OK {
-            return Err(format!("the operator was not admitted: {status}").into());
-        }
-
-        let joined: Joined = serde_json::from_slice(&body)?;
+        let answer = ask(machine.address(), &authority, request).await?;
+        let joined = joined(answer).ok_or("the operator was not admitted")?;
         let identity = key
             .clone()
             .complete(joined.certificate, joined.authority, &authority)?;
@@ -377,6 +420,15 @@ async fn no_leader_is_not_a_refusal() -> TestResult {
     let at = machines[0].address();
     let key = PendingIdentity::generate()?;
     operator.commission(at, code(&key)).await?;
+    // A joiner whose code is commissioned while there is a leader, and that asks only later.
+    let everyone = JoinAddress {
+        authority: machines[0].join_address().authority,
+        endpoints: machines.iter().map(Machine::address).collect(),
+    };
+    let late = Machine::prepare(joiner("late", everyone)).await?;
+    operator
+        .commission(at, late.join_code().ok_or("a joiner has a join code")?)
+        .await?;
 
     // Once a machine's status shows the newcomer it has the commission too: the log is applied
     // in order.
@@ -415,19 +467,34 @@ async fn no_leader_is_not_a_refusal() -> TestResult {
     }
 
     let authority = survivor.join_address().authority;
-    let request = machine_request(&key, 4_000_001, "late");
+    let request = machine_request(&key, 4_000_001, "other");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let (status, body) = ask(survivor.address(), &authority, &request).await?;
-        assert!(!has_certificate(&body), "a certificate without a leader");
-        assert_ne!(status, StatusCode::FORBIDDEN, "no leader is not a refusal");
-        if status == StatusCode::SERVICE_UNAVAILABLE {
+        let answer = ask(survivor.address(), &authority, request.clone()).await?;
+        assert!(!has_certificate(&answer), "a certificate without a leader");
+        let code = refusal(&answer);
+        assert_ne!(
+            code,
+            Some(ErrorCode::PermissionDenied),
+            "no leader is not a refusal"
+        );
+        if code == Some(ErrorCode::Unavailable) {
             break;
         }
 
-        assert!(Instant::now() < deadline, "no 503 within 20 seconds");
+        assert!(
+            Instant::now() < deadline,
+            "no Unavailable within 20 seconds"
+        );
         tokio::time::sleep(POLL).await;
     }
+
+    // The joiner is answered `Unavailable` by the survivor, cannot reach the others, and keeps
+    // asking past the 10 seconds the survivor looks for a leader.
+    let starting = tokio::spawn(late.start());
+    tokio::time::sleep(CALL_LIMIT).await;
+    assert!(!starting.is_finished(), "the joiner stopped asking");
+    starting.abort();
 
     survivor.stop().await;
     newcomer.stop().await;
@@ -443,30 +510,39 @@ async fn nothing_changes_without_a_commission() -> TestResult {
     let authority = machine.join_address().authority;
     let before = operator.status(at).await?;
 
-    // A public key of the wrong length, or not base64 at all.
-    let claim = serde_json::to_value(machine_request(&PendingIdentity::generate()?, 7, "x").claim)?;
-    for key in ["AAAA", "not base64!"] {
-        let body = serde_json::json!({ "key": key, "claim": claim });
-        let (status, _) = send(
-            join_tls(&authority)?,
-            at,
-            "/join",
-            Some(body.to_string().into_bytes()),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}");
+    // A public key one byte short, and none at all, do not convert; the refusal says why.
+    let valid = proto::JoinRequest::from(machine_request(&PendingIdentity::generate()?, 7, "x"));
+    let mut short = valid.clone();
+    let mut key = proto::PublicKey::from(PendingIdentity::generate()?.public_key());
+    key.raw.pop();
+    short.key = key.into();
+    let mut keyless = valid.clone();
+    keyless.key = None.into();
+    for (request, why) in [(short, "PublicKey.raw"), (keyless, "JoinRequest.key")] {
+        let answer = ask(at, &authority, request).await?;
+        let error = answer
+            .err()
+            .ok_or("a request that does not convert was answered")?;
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{why}");
+        let message = error.message.unwrap_or_default();
+        assert!(message.contains(why), "{message}");
     }
+
+    // An anonymous caller cannot make the machine hold more than 64 KiB.
+    let mut huge = valid;
+    huge.key = proto::PublicKey {
+        raw: vec![7; 1024 * 1024],
+        ..Default::default()
+    }
+    .into();
+    let answer = ask(at, &authority, huge).await?;
+    assert_eq!(refusal(&answer), Some(ErrorCode::ResourceExhausted));
 
     let stranger = PendingIdentity::generate()?;
     for _ in 0..20 {
-        let (status, body) = ask(
-            at,
-            &authority,
-            &machine_request(&stranger, 5_000_001, "stranger"),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        assert!(!has_certificate(&body));
+        let request = machine_request(&stranger, 5_000_001, "stranger");
+        let answer = ask(at, &authority, request).await?;
+        assert!(is_waiting(&answer), "{:?}", refusal(&answer));
     }
 
     assert_eq!(operator.status(at).await?, before);
@@ -474,22 +550,16 @@ async fn nothing_changes_without_a_commission() -> TestResult {
     // Rejected admissions: the founder's node id, and a name the mainframe refuses.
     let taken = PendingIdentity::generate()?;
     operator.commission(at, code(&taken)).await?;
-    let (status, body) = ask(
-        at,
-        &authority,
-        &machine_request(&taken, machine.node(), "copy"),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(!has_certificate(&body));
+    let request = machine_request(&taken, machine.node(), "copy");
+    let answer = ask(at, &authority, request).await?;
+    assert_eq!(refusal(&answer), Some(ErrorCode::PermissionDenied));
     assert_eq!(operator.status(at).await?, before);
 
     let badly_named = PendingIdentity::generate()?;
     operator.commission(at, code(&badly_named)).await?;
     let request = machine_request(&badly_named, 5_000_002, "has space");
-    let (status, body) = ask(at, &authority, &request).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(!has_certificate(&body));
+    let answer = ask(at, &authority, request).await?;
+    assert_eq!(refusal(&answer), Some(ErrorCode::PermissionDenied));
     assert_eq!(operator.status(at).await?, before);
 
     machine.stop().await;
@@ -506,17 +576,15 @@ async fn one_commission_admits_only_its_key_and_only_once() -> TestResult {
 
     let (a, b) = (PendingIdentity::generate()?, PendingIdentity::generate()?);
     operator.commission(at, code(&a)).await?;
-    let (status, _) = ask(at, &authority, &machine_request(&b, 6_000_002, "b")).await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    let answer = ask(at, &authority, machine_request(&b, 6_000_002, "b")).await?;
+    assert!(is_waiting(&answer), "{:?}", refusal(&answer));
     let request = machine_request(&a, 6_000_001, "a");
-    let (status, body) = ask(at, &authority, &request).await?;
-    assert_eq!(status, StatusCode::OK);
-    let joined: Joined = serde_json::from_slice(&body)?;
+    let answer = ask(at, &authority, request.clone()).await?;
+    let joined = joined(answer).ok_or("the commissioned key was not admitted")?;
 
     // Asking again gets the certificate again, and the machine is listed once.
-    let (status, body) = ask(at, &authority, &request).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert!(has_certificate(&body));
+    let answer = ask(at, &authority, request).await?;
+    assert!(has_certificate(&answer), "{:?}", refusal(&answer));
     let status = operator.status(at).await?;
     let listed = status
         .status
@@ -526,9 +594,8 @@ async fn one_commission_admits_only_its_key_and_only_once() -> TestResult {
     assert_eq!(listed.count(), 1);
 
     // The commission is used up: the same key cannot come in as another machine.
-    let (status, body) = ask(at, &authority, &machine_request(&a, 6_000_003, "a")).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(!has_certificate(&body));
+    let answer = ask(at, &authority, machine_request(&a, 6_000_003, "a")).await?;
+    assert_eq!(refusal(&answer), Some(ErrorCode::PermissionDenied));
 
     // A machine certificate does not open the operator routes.
     let identity = a.complete(joined.certificate, joined.authority, &authority)?;
@@ -551,18 +618,18 @@ async fn only_the_founding_operator_and_anyone_on_join_get_in() -> TestResult {
     let at = machine.address();
     let authority = machine.join_address().authority;
 
+    // `Join` is reachable without a certificate.
     let stranger = PendingIdentity::generate()?;
-    let (status, _) = ask(at, &authority, &operator_request(&stranger, OPERATOR)).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = ask(at, &authority, &operator_request(&operator_key, "bob")).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let answer = ask(at, &authority, operator_request(&stranger, OPERATOR)).await?;
+    assert_eq!(refusal(&answer), Some(ErrorCode::PermissionDenied));
+    let answer = ask(at, &authority, operator_request(&operator_key, "bob")).await?;
+    assert_eq!(refusal(&answer), Some(ErrorCode::PermissionDenied));
     for _ in 0..2 {
-        let (status, body) =
-            ask(at, &authority, &operator_request(&operator_key, OPERATOR)).await?;
-        assert_eq!(status, StatusCode::OK);
-        assert!(has_certificate(&body));
+        let answer = ask(at, &authority, operator_request(&operator_key, OPERATOR)).await?;
+        assert!(has_certificate(&answer), "{:?}", refusal(&answer));
     }
 
+    // Every other entry is refused to an anonymous caller.
     for path in [
         "/api/status",
         "/api/commissions",
@@ -577,6 +644,11 @@ async fn only_the_founding_operator_and_anyone_on_join_get_in() -> TestResult {
     }
 
     let (status, _) = send(join_tls(&authority)?, at, "/nowhere", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The JSON route is gone.
+    let body = serde_json::to_vec(&operator_request(&operator_key, OPERATOR))?;
+    let (status, _) = send(join_tls(&authority)?, at, "/join", Some(body)).await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     machine.stop().await;
@@ -599,15 +671,15 @@ async fn a_machine_that_is_not_the_leader_admits_a_commissioned_key() -> TestRes
     let authority = founder.join_address().authority;
     let deadline = Instant::now() + JOINED_WITHIN;
     loop {
-        let (status, body) = ask(second.address(), &authority, &request).await?;
-        if status == StatusCode::OK {
-            assert!(has_certificate(&body));
+        let answer = ask(second.address(), &authority, request.clone()).await?;
+        if has_certificate(&answer) {
             break;
         }
 
         assert!(
             Instant::now() < deadline,
-            "not admitted through a follower: {status}"
+            "not admitted through a follower: {:?}",
+            refusal(&answer)
         );
         tokio::time::sleep(POLL).await;
     }

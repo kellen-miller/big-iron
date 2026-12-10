@@ -19,7 +19,9 @@ use crate::config::{ConfigError, MachineConfig};
 use crate::consensus::{Consensus, ConsensusError};
 use crate::ingress::Ingress;
 pub use crate::join::JoinError;
-use crate::transport::{BoundListener, Listener, Peers, RouteTable, Routes, TransportError};
+use crate::transport::{
+    BoundListener, Listener, Peers, RouteTable, Routes, Services, TransportError,
+};
 use crate::{ingress, join, leader, operator};
 
 /// Why a machine could not start or can no longer run.
@@ -264,7 +266,7 @@ impl Prepared {
         let listen_ip = bound.address().ip();
         let table = RouteTable {
             routes: routes(&consensus, &ingress),
-            services: consensus.services(),
+            services: services(&consensus),
         };
         let listener = bound.serve(&identity, table)?;
 
@@ -313,12 +315,20 @@ impl Prepared {
     }
 }
 
-/// The raw routes a machine serves: `/unit/` for machines, `/join` for anyone, and the
-/// operator's routes. The consensus messages are gRPC methods, in [`Consensus::services`].
+/// The raw routes a machine serves: `/unit/` for machines, and the operator's routes.
 fn routes(consensus: &Arc<Consensus>, ingress: &Arc<Ingress>) -> Routes {
-    let mut routes = vec![ingress.route(), join::route(consensus)];
+    let mut routes = vec![ingress.route()];
     routes.extend(operator::routes(consensus));
     routes
+}
+
+/// The gRPC services a machine serves: [`Consensus::services`] for machines, and `JoinService`,
+/// whose one method is open to anyone.
+fn services(consensus: &Arc<Consensus>) -> Services {
+    let admissions = Arc::new(join::Admissions {
+        consensus: Arc::clone(consensus),
+    });
+    consensus.services().add(admissions, &[join::METHOD])
 }
 
 #[cfg(test)]
@@ -330,14 +340,14 @@ mod tests {
     use big_iron_units::Units;
     use hyper::header::HeaderValue;
 
-    use super::routes;
+    use super::{routes, services};
     use crate::consensus::Consensus;
     use crate::ingress::Ingress;
     use crate::transport::{Access, Peers};
 
-    /// The security rule, on the real table: `/join` is the only route open to anyone, every
-    /// route under `/api/` is for operators, and every other route, `/unit/` among them, is for
-    /// machines.
+    /// The security rule, on the real table: `JoinService/Join` is the only entry open to anyone,
+    /// every route under `/api/` is for operators, and every other entry, `/unit/` and the
+    /// consensus methods among them, is for machines.
     #[tokio::test]
     async fn only_join_is_open_and_only_api_routes_are_for_operators() {
         let authority = Authority::create().expect("authority");
@@ -372,7 +382,6 @@ mod tests {
         ));
 
         let table = routes(&consensus, &ingress);
-        assert!(table.iter().any(|route| route.prefix() == "/join"));
         assert!(table.iter().any(|route| route.prefix() == "/unit/"));
         assert!(
             table
@@ -380,9 +389,7 @@ mod tests {
                 .any(|route| route.prefix().starts_with("/api/"))
         );
         for route in &table {
-            let expected = if route.prefix() == "/join" {
-                Access::Anyone
-            } else if route.prefix().starts_with("/api/") {
+            let expected = if route.prefix().starts_with("/api/") {
                 Access::OperatorOnly
             } else {
                 Access::MachineOnly
@@ -390,16 +397,27 @@ mod tests {
             assert_eq!(route.access(), expected, "{}", route.prefix());
         }
 
-        let services = consensus.services();
-        assert_eq!(services.methods().len(), 5);
+        let services = services(&consensus);
+        assert_eq!(services.methods().len(), 6);
         for method in services.methods() {
-            assert!(
-                method.path().starts_with("/bigiron.v1.ConsensusService/"),
-                "{}",
-                method.path()
-            );
-            assert_eq!(method.access(), Access::MachineOnly, "{}", method.path());
+            let expected = if method.path() == "/bigiron.v1.JoinService/Join" {
+                Access::Anyone
+            } else {
+                assert!(
+                    method.path().starts_with("/bigiron.v1.ConsensusService/"),
+                    "{}",
+                    method.path()
+                );
+                Access::MachineOnly
+            };
+            assert_eq!(method.access(), expected, "{}", method.path());
         }
+
+        let join = services
+            .methods()
+            .iter()
+            .find(|method| method.path() == "/bigiron.v1.JoinService/Join");
+        assert_eq!(join.map(|method| method.limit()), Some(64 * 1024));
 
         consensus.stop().await;
     }

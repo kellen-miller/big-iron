@@ -1,17 +1,26 @@
-//! The small HTTP/2 client `bi` talks to machines with: one request on a fresh TLS connection,
-//! tried on each endpoint in order until a machine answers. The TLS settings always come from
+//! The small clients `bi` talks to machines with, each tried on each endpoint in order until a
+//! machine answers: one HTTP/2 request on a fresh TLS connection, or one gRPC call of
+//! `JoinService/Join` on a connection of its own. The TLS settings always come from
 //! `big_iron_identity`.
 
 use std::error::Error;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_identity::SERVER_NAME;
-use big_iron_mainframe::api::Refusal;
+use big_iron_mainframe::api::{JoinRequest, JoinResponse, Refusal};
+use big_iron_proto::connect::bigiron::v1::JoinServiceClient;
+use big_iron_proto::generated::bigiron::v1 as proto;
+use connectrpc::client::{
+    CallOptions, ClientConfig as GrpcConfig, Http2Connection, SharedHttp2Connection,
+};
+use connectrpc::{ConnectError, ErrorCode, Protocol};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::header::CONTENT_TYPE;
+use hyper::http::Uri;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::de::DeserializeOwned;
@@ -104,7 +113,116 @@ pub(crate) async fn send(
         return Ok(answer);
     }
 
-    Err(match unavailable {
+    Err(unanswered(endpoints, unavailable, unreached))
+}
+
+/// Asks each of `endpoints` in order, with `tls`, to admit `request`, and returns the first
+/// machine's answer: the converted response, or the error the machine refused with. Each endpoint
+/// gets a gRPC connection of its own, opened by the call. An endpoint that cannot be reached, does
+/// not answer in time or answers `Unavailable` is skipped.
+///
+/// The error is `Unavailable` when some machine answered `Unavailable`, else `Unreached`; `Answer`
+/// when the answer does not convert.
+pub(crate) async fn join(
+    tls: &Arc<ClientConfig>,
+    endpoints: &[SocketAddr],
+    request: JoinRequest,
+) -> Result<Result<JoinResponse, ConnectError>, OperatorError> {
+    if endpoints.is_empty() {
+        return Err(OperatorError::NoEndpoint);
+    }
+
+    let encode = |error: &dyn std::fmt::Display| OperatorError::Encode {
+        what: "the join request",
+        reason: error.to_string(),
+    };
+    let connector = TlsConnector::from(Arc::clone(tls));
+    let server_name = ServerName::try_from(SERVER_NAME).map_err(|error| encode(&error))?;
+    let authority: Uri = format!("https://{SERVER_NAME}")
+        .parse()
+        .map_err(|error| encode(&error))?;
+    let request = proto::JoinRequest::from(request);
+    let options = CallOptions::default().with_timeout(ATTEMPT_LIMIT);
+    let no_answer = format!("no answer within {} seconds", ATTEMPT_LIMIT.as_secs());
+    // The message of the last machine that answered `Unavailable`, and why the last endpoint
+    // failed.
+    let mut unavailable = None;
+    let mut unreached = String::new();
+    for endpoint in endpoints {
+        let client = join_client(&connector, &server_name, &authority, *endpoint);
+        let call = client.join_with_options(request.clone(), options.clone());
+        let answer = match tokio::time::timeout(ATTEMPT_LIMIT, call).await {
+            Ok(Ok(answer)) => answer.into_owned(),
+            // A failure on this side, such as a connection that could not be opened, carries its
+            // cause; an error a machine sent never does.
+            Ok(Err(error)) if error.source_arc().is_some() => {
+                unreached = error.to_string();
+                continue;
+            }
+
+            Ok(Err(error)) if error.code == ErrorCode::DeadlineExceeded => {
+                unreached.clone_from(&no_answer);
+                continue;
+            }
+
+            Ok(Err(error)) if error.code == ErrorCode::Unavailable => {
+                unavailable = Some(error.message.unwrap_or_default());
+                continue;
+            }
+
+            Ok(Err(refused)) => return Ok(Err(refused)),
+            Err(_) => {
+                unreached.clone_from(&no_answer);
+                continue;
+            }
+        };
+
+        return JoinResponse::try_from(answer)
+            .map(Ok)
+            .map_err(|error| OperatorError::Answer {
+                endpoint: *endpoint,
+                reason: error.to_string(),
+            });
+    }
+
+    Err(unanswered(endpoints, unavailable, unreached))
+}
+
+/// The `JoinService` client of the machine at `endpoint`, over one connection that the first call
+/// opens: TCP, then TLS with `connector`.
+fn join_client(
+    connector: &TlsConnector,
+    server_name: &ServerName<'static>,
+    authority: &Uri,
+    endpoint: SocketAddr,
+) -> JoinServiceClient<SharedHttp2Connection> {
+    let connector = connector.clone();
+    let server_name = server_name.clone();
+    let opener = tower::service_fn(move |_: Uri| {
+        let connector = connector.clone();
+        let server_name = server_name.clone();
+        async move {
+            let tcp = TcpStream::connect(endpoint).await?;
+            let tls = connector.connect(server_name, tcp).await?;
+            Ok::<_, io::Error>(TokioIo::new(tls))
+        }
+    });
+    // One call at a time on the connection.
+    let connection = Http2Connection::lazy_with_connector(opener, authority.clone()).shared(1);
+    JoinServiceClient::new(
+        connection,
+        GrpcConfig::new(authority.clone()).with_protocol(Protocol::Grpc),
+    )
+}
+
+/// The error when no machine gave an answer: `Unavailable` with the message of the last machine
+/// that answered so, else `Unreached` with every endpoint and why the last one failed.
+fn unanswered(
+    endpoints: &[SocketAddr],
+    unavailable: Option<String>,
+    unreached: String,
+) -> OperatorError {
+    match unavailable {
         Some(message) => OperatorError::Unavailable(message),
         None => OperatorError::Unreached {
             tried: endpoints
@@ -114,7 +232,7 @@ pub(crate) async fn send(
                 .join(", "),
             reason: unreached,
         },
-    })
+    }
 }
 
 /// One request on a new connection to `endpoint`, with the whole answer read.

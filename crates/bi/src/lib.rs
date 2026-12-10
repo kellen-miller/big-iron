@@ -3,8 +3,9 @@
 //!
 //! Nothing secret passes between the operator and the mainframe. [`Operator::init`] makes the
 //! operator's key and returns the grant the founder is started with; [`Operator::connect`] then
-//! collects the operator's certificate from `POST /join`; every later call uses that certificate
-//! with mutual TLS. Everything the operator holds lives in one operator file.
+//! collects the operator's certificate with the gRPC method `bigiron.v1.JoinService/Join`; every
+//! later call uses that certificate with mutual TLS. Everything the operator holds lives in one
+//! operator file.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -15,10 +16,10 @@ use big_iron_identity::{
     is_operator_name, join_tls,
 };
 use big_iron_mainframe::api::{
-    CommissionRequest, Commissioned, DeployRequest, JoinRequest, Joined, MainframeStatus,
+    CommissionRequest, Commissioned, DeployRequest, JoinRequest, JoinResponse, MainframeStatus,
 };
 use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome};
-use hyper::StatusCode;
+use connectrpc::ErrorCode;
 use serde::de::DeserializeOwned;
 use tokio_rustls::rustls::ClientConfig;
 
@@ -29,7 +30,6 @@ use file::OperatorFile;
 
 /// The most endpoints one join address lists.
 const MOST_ENDPOINTS: usize = 8;
-const JOIN_PATH: &str = "/join";
 const STATUS_PATH: &str = "/api/status";
 const COMMISSIONS_PATH: &str = "/api/commissions";
 const APPS_PATH: &str = "/api/apps";
@@ -191,29 +191,24 @@ impl Operator {
             key: key.public_key(),
             claim: Claim::Operator { name: name.clone() },
         };
-        let body = serde_json::to_vec(&request).map_err(|error| OperatorError::Encode {
-            what: "the join request",
-            reason: error.to_string(),
-        })?;
-        let answer = client::send(
-            &join_tls(&address.authority)?,
-            &endpoints,
-            JOIN_PATH,
-            Some(body),
-        )
-        .await?;
-        match answer.status {
-            StatusCode::OK => {}
-            StatusCode::FORBIDDEN => {
+        let answer = client::join(&join_tls(&address.authority)?, &endpoints, request).await?;
+        let joined = match answer {
+            Ok(JoinResponse::Joined(joined)) => joined,
+            Ok(JoinResponse::Waiting(_)) => {
+                return Err(OperatorError::Refused(
+                    "the mainframe has not admitted this operator key".to_owned(),
+                ));
+            }
+
+            Err(refused) if refused.code == ErrorCode::PermissionDenied => {
                 return Err(OperatorError::NotThisOperator {
                     expected: format!("{name}:{}", key.public_key().digest()),
                 });
             }
 
-            _ => return Err(OperatorError::Refused(answer.message())),
-        }
+            Err(refused) => return Err(OperatorError::Refused(refused.to_string())),
+        };
 
-        let joined: Joined = answer.json()?;
         let identity = (*key).complete(joined.certificate, joined.authority, &address.authority)?;
         let operator = Operator::connected(name.clone(), &identity, endpoints.clone())?;
         OperatorFile::connected(name, endpoints, identity).write(path)?;

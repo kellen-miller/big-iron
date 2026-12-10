@@ -18,10 +18,18 @@ use std::time::Duration;
 
 use bi::Operator;
 use big_iron::machine::{Machine, MachineError};
-use big_iron::transport::{Access, BoundListener, Listener, Route, json_response, read_json};
+use big_iron::transport::{
+    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Listener, Route, RouteTable,
+    Services, json_response,
+};
 use big_iron_identity::{Authority, JoinAddress, PendingIdentity, Role};
-use big_iron_mainframe::api::{JoinRequest, Joined, MainframeStatus};
+use big_iron_mainframe::api::{JoinRequest, JoinResponse, Joined, MainframeStatus};
 use big_iron_mainframe::{Claim, MachineStatus, NodeId, State};
+use big_iron_proto::connect::bigiron::v1::{JOIN_SERVICE_JOIN_SPEC, JoinService};
+use big_iron_proto::generated::bigiron::v1 as proto;
+use connectrpc::{
+    ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
+};
 use formation::{
     Formation, OPERATOR, TestResult, form, form_on, free_port, hello_component, join, scratch,
     wait_status,
@@ -461,9 +469,37 @@ async fn a_decommissioned_non_voting_member_learns_it_and_stops() -> TestResult 
     Ok(())
 }
 
+/// The stand-in's `JoinService`: it gives every operator key its certificate.
+struct StandInJoin {
+    authority: Arc<Authority>,
+}
+
+impl JoinService for StandInJoin {
+    async fn join<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, proto::JoinRequest>,
+    ) -> ServiceResult<impl Encodable<proto::JoinResponse> + Send + use<'a>> {
+        let JoinRequest { key, claim } = JoinRequest::try_from(request.to_owned_message())
+            .map_err(|error| ConnectError::invalid_argument(error.to_string()))?;
+        let Claim::Operator { name } = claim else {
+            return Err(ConnectError::invalid_argument("only operators"));
+        };
+        let certificate = self
+            .authority
+            .issue(&key, &Role::Operator { name })
+            .map_err(|error| ConnectError::internal(error.to_string()))?;
+        let joined = Joined {
+            certificate,
+            authority: self.authority.certificate().clone(),
+        };
+        Response::ok(proto::JoinResponse::from(JoinResponse::Joined(joined)))
+    }
+}
+
 /// A stand-in for a machine of the mainframe of `authority`, on loopback: it gives an operator
-/// key its certificate at `/join` and answers `/api/status` with an empty status that names
-/// `leader` and says `connected`. It runs no consensus, so a test can choose what it says.
+/// key its certificate on `JoinService/Join` and answers `/api/status` with an empty status that
+/// names `leader` and says `connected`. It runs no consensus, so a test can choose what it says.
 async fn stand_in(
     authority: &Arc<Authority>,
     node: NodeId,
@@ -478,35 +514,16 @@ async fn stand_in(
         &authority.certificate().fingerprint(),
     )?;
 
-    let for_join = Arc::clone(authority);
-    let join = Route::new(
-        "/join",
-        Access::Anyone,
-        64 * 1024,
-        move |_caller, request| {
-            let authority = Arc::clone(&for_join);
-            async move {
-                let JoinRequest { key, claim } = match read_json(request).await {
-                    Ok(request) => request,
-                    Err(refused) => return refused,
-                };
-                let Claim::Operator { name } = claim else {
-                    return json_response(StatusCode::BAD_REQUEST, &"only operators");
-                };
-                match authority.issue(&key, &Role::Operator { name }) {
-                    Ok(certificate) => json_response(
-                        StatusCode::OK,
-                        &Joined {
-                            certificate,
-                            authority: authority.certificate().clone(),
-                        },
-                    ),
-                    Err(error) => {
-                        json_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string())
-                    }
-                }
-            }
-        },
+    let join = Arc::new(StandInJoin {
+        authority: Arc::clone(authority),
+    });
+    let services = Services::new().add(
+        join,
+        &[GrpcMethod::new(
+            JOIN_SERVICE_JOIN_SPEC.procedure,
+            Access::Anyone,
+            DEFAULT_MESSAGE_LIMIT,
+        )],
     );
 
     let answer = MainframeStatus {
@@ -526,7 +543,11 @@ async fn stand_in(
     );
 
     let bound = BoundListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
-    Ok(bound.serve(&identity, vec![join, status])?)
+    let table = RouteTable {
+        routes: vec![status],
+        services,
+    };
+    Ok(bound.serve(&identity, table)?)
 }
 
 #[tokio::test(flavor = "multi_thread")]
