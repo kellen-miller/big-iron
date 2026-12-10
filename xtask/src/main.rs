@@ -1,11 +1,16 @@
 //! Checks, image build, virtual machine rig and acceptance test. `cargo xtask check` runs every
 //! check the way CI does.
 
+mod image;
+mod toolchain;
+
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::image::Arch;
 
 #[derive(Parser)]
 #[command(about = "Project tasks for big-iron")]
@@ -18,6 +23,20 @@ struct Cli {
 enum Task {
     /// Run formatting, lint, tests, the TLA+ specs and the dependency gate, as CI does.
     Check,
+    /// Build the pinned kernel and the initramfs into target/image/<arch>/.
+    Image {
+        /// The CPU type to build for.
+        #[arg(long, value_enum, default_value_t = ImageArch::All)]
+        arch: ImageArch,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ImageArch {
+    Aarch64,
+    #[value(name = "x86_64")]
+    X86_64,
+    All,
 }
 
 fn main() -> Result<()> {
@@ -26,16 +45,35 @@ fn main() -> Result<()> {
         .context("xtask has no parent directory")?;
     match Cli::parse().task {
         Task::Check => check(root),
+        Task::Image { arch } => {
+            let arches = match arch {
+                ImageArch::Aarch64 => vec![Arch::Aarch64],
+                ImageArch::X86_64 => vec![Arch::X86_64],
+                ImageArch::All => vec![Arch::Aarch64, Arch::X86_64],
+            };
+            let tools = toolchain::install(root)?;
+            for arch in arches {
+                let paths = image::build(root, &tools, arch)?;
+                println!(
+                    "{}: {} {}",
+                    arch.name(),
+                    paths.kernel.display(),
+                    paths.initramfs.display()
+                );
+            }
+
+            Ok(())
+        }
     }
 }
 
 /// Runs each check in order and stops at the first failure.
 fn check(root: &Path) -> Result<()> {
-    run(root, "cargo", &["fmt", "--all", "--", "--check"])?;
-    run(
-        root,
-        "cargo",
-        &[
+    run(Command::new("cargo")
+        .args(["fmt", "--all", "--", "--check"])
+        .current_dir(root))?;
+    run(Command::new("cargo")
+        .args([
             "clippy",
             "--locked",
             "--workspace",
@@ -44,14 +82,30 @@ fn check(root: &Path) -> Result<()> {
             "--",
             "-D",
             "warnings",
-        ],
-    )?;
-    run(
-        root,
-        "cargo",
-        &["test", "--locked", "--workspace", "--all-targets"],
-    )?;
-    run(root, "specs/check", &[])?;
+        ])
+        .current_dir(root))?;
+
+    // Lint the Linux-only code too, which the host Clippy above never compiles on a Mac.
+    let tools = toolchain::install(root)?;
+    run(Command::new(&tools.cargo_zigbuild)
+        .args([
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--target",
+            "aarch64-unknown-linux-musl",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .env("PATH", tools.path_with_zig()?)
+        .current_dir(root))?;
+    run(Command::new("cargo")
+        .args(["test", "--locked", "--workspace", "--all-targets"])
+        .current_dir(root))?;
+    run(Command::new("specs/check").current_dir(root))?;
 
     // The dependency gate: cargo tree lists every package some build of the workspace includes,
     // unlike Cargo.lock, which also names optional dependencies that are never built.
@@ -91,16 +145,20 @@ fn check(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Prints a command, runs it in the workspace root, and fails unless it exits successfully.
-fn run(root: &Path, program: &str, args: &[&str]) -> Result<()> {
-    println!("+ {program} {}", args.join(" "));
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(root)
+/// Prints a command, runs it, and fails unless it exits successfully.
+fn run(command: &mut Command) -> Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let shown = format!("{program} {}", args.join(" "));
+    println!("+ {shown}");
+    let status = command
         .status()
         .with_context(|| format!("failed to start {program}"))?;
     if !status.success() {
-        bail!("{program} {} failed with {status}", args.join(" "));
+        bail!("{shown} failed with {status}");
     }
 
     Ok(())

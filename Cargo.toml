@@ -19,6 +19,8 @@ license-file = "LICENSE"
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+flate2 = "1.1"
+sha2 = "0.11"
 
 # Mirrors research/experiments/ci-policy/lints.toml so plain `cargo clippy`
 # reports exactly what CI reports.
