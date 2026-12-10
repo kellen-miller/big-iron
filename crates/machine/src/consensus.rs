@@ -43,6 +43,10 @@ const ELECTION_TIMEOUT_MIN: Duration = Duration::from_secs(2);
 const ELECTION_TIMEOUT_MAX: Duration = Duration::from_secs(4);
 /// How long sending or installing a snapshot may take.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long sending log entries to another machine may take. One entry can carry an app of
+/// 16 MiB and a machine that joins late is sent several at once, so the limit openraft derives
+/// from the heartbeat (under half a second) would never let it catch up.
+const ENTRIES_TIMEOUT: Duration = SNAPSHOT_TIMEOUT;
 /// A snapshot is built after this many applied entries. Frequent, because one entry can be
 /// 16 MiB and the log lives in memory.
 const SNAPSHOT_EVERY: u64 = 4;
@@ -579,9 +583,17 @@ impl RaftNetworkV2<TypeConfig> for Client {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        // A request without entries is a heartbeat and keeps openraft's short limit, so a
+        // machine that stopped answering is noticed quickly.
+        let limit = if rpc.entries.is_empty() {
+            option.soft_ttl()
+        } else {
+            ENTRIES_TIMEOUT
+        };
+
         let result: StreamAppendResult<TypeConfig> = self
             .peers
-            .post(&self.to, APPEND_PATH, &rpc, option.soft_ttl())
+            .post(&self.to, APPEND_PATH, &rpc, limit)
             .await
             .map_err(|error| rpc_error(&error))?;
         Ok(result.map_err(Into::into))
