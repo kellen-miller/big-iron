@@ -206,7 +206,6 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
- "subtle",
  "thiserror",
  "tokio",
  "tokio-rustls",

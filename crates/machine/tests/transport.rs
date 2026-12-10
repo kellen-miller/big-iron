@@ -10,7 +10,7 @@ use big_iron::transport::{
     Access, BoundListener, Caller, Listener, Peer, Peers, Route, TransportError, json_response,
     read_json,
 };
-use big_iron_identity::{Authority, Identity, PendingIdentity, Role, SERVER_NAME, enrollment_tls};
+use big_iron_identity::{Authority, Identity, PendingIdentity, Role, SERVER_NAME, join_tls};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request, StatusCode};
@@ -25,7 +25,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const LIMIT: Duration = Duration::from_secs(10);
 const SMALL_BODY: usize = 1024;
 
-fn enroll(authority: &Authority, role: &Role) -> TestResult<Identity> {
+fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
     let pending = PendingIdentity::generate()?;
     let issued = authority.issue(&pending.public_key(), role)?;
     let certificate = authority.certificate().clone();
@@ -73,16 +73,16 @@ async fn call(
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
     let authority = Authority::create()?;
-    let server = enroll(&authority, &Role::Machine { node: 1 })?;
-    let machine = enroll(&authority, &Role::Machine { node: 7 })?;
-    let operator = enroll(
+    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
+    let machine = issue_identity(&authority, &Role::Machine { node: 7 })?;
+    let operator = issue_identity(
         &authority,
         &Role::Operator {
             name: "ada".to_owned(),
         },
     )?;
     let stranger_authority = Authority::create()?;
-    let stranger = enroll(&stranger_authority, &Role::Machine { node: 7 })?;
+    let stranger = issue_identity(&stranger_authority, &Role::Machine { node: 7 })?;
 
     let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
     let address = bound.address();
@@ -95,7 +95,7 @@ async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
         ],
     )?;
 
-    let anonymous = enrollment_tls(&authority.certificate().fingerprint())?;
+    let anonymous = join_tls(&authority.certificate().fingerprint())?;
     let body = b"{}".to_vec();
     let expected = [
         (&anonymous, "/open", StatusCode::OK),
@@ -158,7 +158,7 @@ async fn counting_listener(
     node: u64,
     calls: &Arc<AtomicUsize>,
 ) -> TestResult<Listener> {
-    let identity = enroll(authority, &Role::Machine { node })?;
+    let identity = issue_identity(authority, &Role::Machine { node })?;
     let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
     let calls = Arc::clone(calls);
     let route = Route::new(
@@ -190,7 +190,7 @@ async fn a_call_reaches_only_the_machine_it_names() -> TestResult {
     let second_calls = Arc::new(AtomicUsize::new(0));
     let first = counting_listener(&authority, 1, &first_calls).await?;
     let second = counting_listener(&authority, 2, &second_calls).await?;
-    let peers = Peers::new(&enroll(&authority, &Role::Machine { node: 3 })?)?;
+    let peers = Peers::new(&issue_identity(&authority, &Role::Machine { node: 3 })?)?;
 
     let misdirected = Peer {
         node: 2,

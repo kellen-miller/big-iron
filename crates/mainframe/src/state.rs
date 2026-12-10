@@ -4,12 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 
-use big_iron_identity::{Authority, EnrollmentId, EnrollmentKind, KeyDigest, SecretDigest};
+use big_iron_identity::{Authority, JoinCode, KeyDigest, is_operator_name};
 use serde::{Deserialize, Serialize};
 
 /// A machine's id in the consensus group. It is never reused: a machine that boots again joins
 /// under a fresh id.
 pub type NodeId = u64;
+
+/// The most commissions that may be live at once.
+pub const MAX_COMMISSIONS: usize = 64;
+const LONGEST_MACHINE_NAME: usize = 64;
+const LONGEST_ARCH: usize = 16;
 
 /// What a machine tells the mainframe about itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +25,60 @@ pub struct MachineInfo {
     /// The CPU type, such as `aarch64` or `x86_64`.
     pub arch: String,
 }
+
+impl MachineInfo {
+    /// Checks the details a machine sends before they enter the replicated state: the name is 1
+    /// to 64 ASCII letters, digits, `-` and `_`, and the CPU type 1 to 16 ASCII letters, digits
+    /// and `_`.
+    ///
+    /// # Errors
+    ///
+    /// Names the first field outside its rule.
+    pub fn validate(&self) -> Result<(), InvalidInfo> {
+        let name_ok = (1..=LONGEST_MACHINE_NAME).contains(&self.name.len())
+            && self
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if !name_ok {
+            return Err(InvalidInfo::Name);
+        }
+
+        let arch_ok = (1..=LONGEST_ARCH).contains(&self.arch.len())
+            && self
+                .arch
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !arch_ok {
+            return Err(InvalidInfo::Arch);
+        }
+
+        Ok(())
+    }
+}
+
+/// Which part of a [`MachineInfo`] breaks its rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidInfo {
+    Name,
+    Arch,
+}
+
+impl fmt::Display for InvalidInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvalidInfo::Name => {
+                f.write_str("a machine name must be 1 to 64 ASCII letters, digits, '-' or '_'")
+            }
+
+            InvalidInfo::Arch => {
+                f.write_str("a CPU type must be 1 to 16 ASCII letters, digits or '_'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidInfo {}
 
 /// Where a machine stands in the mainframe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,35 +91,45 @@ pub enum MachineStatus {
     Down,
 }
 
-/// Who redeems an enrollment.
+/// What a key asks to be admitted as, and what it was admitted as.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Claim {
     Machine { node: NodeId, info: MachineInfo },
     Operator { name: String },
 }
 
+/// The first operator, named when the mainframe is founded: their name and the fingerprint of
+/// the key they made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorGrant {
+    pub name: String,
+    pub key: KeyDigest,
+}
+
 /// A change to the replicated state. Every machine applies the same commands in the same order.
+/// Times are seconds since the Unix epoch, read by the machine that proposes the command.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
-    /// Creates the mainframe: stores its authority and registers the founding machine.
+    /// Creates the mainframe: stores its authority, registers the founding machine and admits
+    /// the first operator's key.
     Found {
         authority: Authority,
         founder: NodeId,
         info: MachineInfo,
+        operator: OperatorGrant,
     },
-    /// Records a one-time enrollment. Only the digest of its secret is stored.
-    IssueEnrollment {
-        id: EnrollmentId,
-        digest: SecretDigest,
-        kind: EnrollmentKind,
-        /// Seconds since the Unix epoch. The caller checks it; `State::apply` reads no clock.
+    /// Lets one machine whose key has `code` join, once, until `expires_at`.
+    Commission {
+        code: JoinCode,
+        issued_at: u64,
         expires_at: u64,
     },
-    /// Uses an enrollment for the holder of `key`, in one step.
-    RedeemEnrollment {
-        id: EnrollmentId,
+    /// Admits the machine holding `key` as `node`, using the commission for the key's code.
+    AdmitMachine {
         key: KeyDigest,
-        claim: Claim,
+        node: NodeId,
+        info: MachineInfo,
+        now: u64,
     },
     /// Marks a machine down for good.
     MarkMachineDown { node: NodeId },
@@ -70,11 +139,8 @@ impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Command::Found { founder, .. } => write!(f, "found the mainframe on node {founder}"),
-            Command::IssueEnrollment { id, kind, .. } => {
-                write!(f, "issue {kind:?} enrollment {id}")
-            }
-
-            Command::RedeemEnrollment { id, .. } => write!(f, "redeem enrollment {id}"),
+            Command::Commission { code, .. } => write!(f, "commission join code {code}"),
+            Command::AdmitMachine { node, .. } => write!(f, "admit node {node}"),
             Command::MarkMachineDown { node } => write!(f, "mark node {node} down"),
         }
     }
@@ -98,23 +164,6 @@ impl Outcome {
     }
 }
 
-/// A one-time enrollment and, once used, who used it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnrollmentRecord {
-    pub digest: SecretDigest,
-    pub kind: EnrollmentKind,
-    /// Seconds since the Unix epoch.
-    pub expires_at: u64,
-    pub redeemed: Option<Redemption>,
-}
-
-/// The key and the claim an enrollment was redeemed with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Redemption {
-    pub key: KeyDigest,
-    pub claim: Claim,
-}
-
 /// A registered machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineRecord {
@@ -122,7 +171,8 @@ pub struct MachineRecord {
     pub status: MachineStatus,
 }
 
-/// What `bi mainframe status` shows. It never contains the authority key or any digest.
+/// What `bi mainframe status` shows. It never contains the authority key, a key fingerprint or a
+/// join code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// Sorted by name, then node id.
@@ -148,7 +198,10 @@ pub struct MachineStatusLine {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
     authority: Option<Authority>,
-    enrollments: BTreeMap<EnrollmentId, EnrollmentRecord>,
+    /// The expiry of each commissioned code.
+    commissions: BTreeMap<JoinCode, u64>,
+    /// What each admitted key was admitted as. Never removed.
+    admissions: BTreeMap<KeyDigest, Claim>,
     machines: BTreeMap<NodeId, MachineRecord>,
     voters: BTreeSet<NodeId>,
     replaced_voters: Option<BTreeSet<NodeId>>,
@@ -164,40 +217,45 @@ impl State {
                 authority,
                 founder,
                 info,
+                operator,
             } => {
                 if self.authority.is_some() {
                     return Outcome::rejected("the mainframe is already founded");
                 }
 
-                self.authority = Some(authority.clone());
-                self.register(*founder, info.clone());
-                Outcome::Applied
-            }
-
-            _ if self.authority.is_none() => Outcome::rejected("the mainframe is not founded yet"),
-            Command::IssueEnrollment {
-                id,
-                digest,
-                kind,
-                expires_at,
-            } => {
-                if self.enrollments.contains_key(id) {
-                    return Outcome::rejected("an enrollment with this id already exists");
+                if let Err(invalid) = info.validate() {
+                    return Outcome::rejected(&invalid.to_string());
                 }
 
-                self.enrollments.insert(
-                    *id,
-                    EnrollmentRecord {
-                        digest: digest.clone(),
-                        kind: *kind,
-                        expires_at: *expires_at,
-                        redeemed: None,
+                if !is_operator_name(&operator.name) {
+                    return Outcome::rejected(
+                        "an operator name must be 1 to 64 ASCII letters, digits, '-' or '_'",
+                    );
+                }
+
+                self.authority = Some(authority.clone());
+                self.register(*founder, info.clone());
+                self.admissions.insert(
+                    operator.key,
+                    Claim::Operator {
+                        name: operator.name.clone(),
                     },
                 );
                 Outcome::Applied
             }
 
-            Command::RedeemEnrollment { id, key, claim } => self.redeem(id, key, claim),
+            _ if self.authority.is_none() => Outcome::rejected("the mainframe is not founded yet"),
+            Command::Commission {
+                code,
+                issued_at,
+                expires_at,
+            } => self.add_commission(*code, *issued_at, *expires_at),
+            Command::AdmitMachine {
+                key,
+                node,
+                info,
+                now,
+            } => self.admit_machine(key, *node, info, *now),
             Command::MarkMachineDown { node } => match self.machines.get_mut(node) {
                 None => Outcome::rejected("no such machine"),
                 Some(record) if record.status == MachineStatus::Down => {
@@ -212,44 +270,70 @@ impl State {
         }
     }
 
-    /// Uses a one-time enrollment. Asking again with the same key and claim is applied again and
-    /// changes nothing, so a claimant whose answer was lost can ask again.
-    fn redeem(&mut self, id: &EnrollmentId, key: &KeyDigest, claim: &Claim) -> Outcome {
-        let Some(record) = self.enrollments.get(id) else {
-            return Outcome::rejected("no such enrollment");
-        };
-        let claimed_kind = match claim {
-            Claim::Machine { .. } => EnrollmentKind::Machine,
-            Claim::Operator { .. } => EnrollmentKind::Operator,
-        };
-        if claimed_kind != record.kind {
-            return Outcome::rejected("the claim does not match the enrollment's kind");
+    /// Records or renews the commission for `code`. A commission is live while its expiry is
+    /// after `issued_at`; applying this drops every commission that is not.
+    fn add_commission(&mut self, code: JoinCode, issued_at: u64, expires_at: u64) -> Outcome {
+        if expires_at <= issued_at {
+            return Outcome::rejected("a commission must expire after it is issued");
         }
 
-        if let Some(redemption) = &record.redeemed {
-            if redemption.key == *key && redemption.claim == *claim {
+        let live = self
+            .commissions
+            .values()
+            .filter(|expiry| **expiry > issued_at)
+            .count();
+        if !self.commissions.contains_key(&code) && live >= MAX_COMMISSIONS {
+            return Outcome::rejected("64 commissions are already live");
+        }
+
+        self.commissions.retain(|_, expiry| *expiry > issued_at);
+        self.commissions.insert(code, expires_at);
+        Outcome::Applied
+    }
+
+    /// Admits a machine's key, using up the commission for its code. The same key with an equal
+    /// claim is applied again and changes nothing, so a joiner whose answer was lost can ask
+    /// again.
+    fn admit_machine(
+        &mut self,
+        key: &KeyDigest,
+        node: NodeId,
+        info: &MachineInfo,
+        now: u64,
+    ) -> Outcome {
+        if let Err(invalid) = info.validate() {
+            return Outcome::rejected(&invalid.to_string());
+        }
+
+        let claim = Claim::Machine {
+            node,
+            info: info.clone(),
+        };
+        if let Some(admitted) = self.admissions.get(key) {
+            if *admitted == claim {
                 return Outcome::Applied;
             }
 
-            return Outcome::rejected("the enrollment was already used");
+            return Outcome::rejected("this key was already admitted as something else");
         }
 
-        if let Claim::Machine { node, info } = claim {
-            // A node id is never reused, whatever became of the machine that had it.
-            if self.machines.contains_key(node) {
-                return Outcome::rejected("this node id is already registered");
-            }
-
-            self.register(*node, info.clone());
+        let code = key.code();
+        if !self
+            .commissions
+            .get(&code)
+            .is_some_and(|expiry| *expiry > now)
+        {
+            return Outcome::rejected("there is no live commission for this key's join code");
         }
 
-        if let Some(record) = self.enrollments.get_mut(id) {
-            record.redeemed = Some(Redemption {
-                key: *key,
-                claim: claim.clone(),
-            });
+        // A node id is never reused, whatever became of the machine that had it.
+        if self.machines.contains_key(&node) {
+            return Outcome::rejected("this node id is already registered");
         }
 
+        self.commissions.remove(&code);
+        self.register(node, info.clone());
+        self.admissions.insert(*key, claim);
         Outcome::Applied
     }
 
@@ -323,9 +407,16 @@ impl State {
         self.authority.as_ref()
     }
 
+    /// The expiry of the commission for `code`, in seconds since the Unix epoch, live or not.
     #[must_use]
-    pub fn enrollment(&self, id: &EnrollmentId) -> Option<&EnrollmentRecord> {
-        self.enrollments.get(id)
+    pub fn commission(&self, code: &JoinCode) -> Option<u64> {
+        self.commissions.get(code).copied()
+    }
+
+    /// What `key` was admitted as.
+    #[must_use]
+    pub fn admission(&self, key: &KeyDigest) -> Option<&Claim> {
+        self.admissions.get(key)
     }
 
     #[must_use]

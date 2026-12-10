@@ -1,6 +1,7 @@
 //! The mainframe's authority, the certificates it issues, and the identities that hold them.
 
 use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 
 use rcgen::{
@@ -10,11 +11,13 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use x509_parser::extensions::GeneralName;
 
 use crate::tls::{self, ServerVerifier};
-use crate::{IdentityError, SERVER_NAME, random, sha256, unix_now, write_hex};
+use crate::{
+    IdentityError, SERVER_NAME, deserialize_text, random, read_hex, sha256, unix_now, write_hex,
+};
 
 /// The length of a raw ML-DSA-65 public key.
 const PUBLIC_KEY_LEN: usize = 1952;
@@ -57,8 +60,9 @@ impl Role {
     }
 }
 
-/// Operator names are 1 to 64 ASCII letters, digits, `-` and `_`.
-fn is_operator_name(name: &str) -> bool {
+/// Whether `name` may name an operator: 1 to 64 ASCII letters, digits, `-` and `_`.
+#[must_use]
+pub fn is_operator_name(name: &str) -> bool {
     (1..=LONGEST_OPERATOR_NAME).contains(&name.len())
         && name
             .bytes()
@@ -71,7 +75,7 @@ fn is_operator_name(name: &str) -> bool {
 pub struct AuthorityCertificate(#[serde(with = "crate::base64url")] Vec<u8>);
 
 impl AuthorityCertificate {
-    /// The SHA-256 of the certificate, which an enrollment string carries.
+    /// The SHA-256 of the certificate, which a join address carries.
     #[must_use]
     pub fn fingerprint(&self) -> AuthorityFingerprint {
         AuthorityFingerprint(sha256(&self.0))
@@ -89,13 +93,33 @@ impl fmt::Debug for AuthorityCertificate {
 }
 
 /// The SHA-256 of the authority's certificate. A machine prints it when it founds a mainframe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AuthorityFingerprint(#[serde(with = "crate::base64url")] pub(crate) [u8; 32]);
+/// Its one text form, also in JSON, is 64 lowercase hex digits; reading accepts either case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AuthorityFingerprint(pub(crate) [u8; 32]);
 
 impl fmt::Display for AuthorityFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_hex(f, &self.0)
+    }
+}
+
+impl FromStr for AuthorityFingerprint {
+    type Err = IdentityError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        read_hex(text).map(AuthorityFingerprint)
+    }
+}
+
+impl Serialize for AuthorityFingerprint {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for AuthorityFingerprint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_text(deserializer)
     }
 }
 
@@ -106,7 +130,7 @@ impl fmt::Display for AuthorityFingerprint {
 pub struct PublicKey(#[serde(with = "crate::base64url")] [u8; PUBLIC_KEY_LEN]);
 
 impl PublicKey {
-    /// The SHA-256 of the key, which the mainframe records when an enrollment is redeemed.
+    /// The SHA-256 of the key, which the mainframe records when it admits the key.
     #[must_use]
     pub fn digest(&self) -> KeyDigest {
         KeyDigest(sha256(&self.0))
@@ -133,14 +157,34 @@ impl PublicKeyData for BareKey<'_> {
     }
 }
 
-/// The SHA-256 of a public key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct KeyDigest(#[serde(with = "crate::base64url")] [u8; 32]);
+/// The SHA-256 of a public key: the key's fingerprint. Its one text form, also in JSON, is 64
+/// lowercase hex digits; reading accepts either case. Its first 100 bits are the key's join code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyDigest(pub(crate) [u8; 32]);
 
 impl fmt::Display for KeyDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_hex(f, &self.0)
+    }
+}
+
+impl FromStr for KeyDigest {
+    type Err = IdentityError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        read_hex(text).map(KeyDigest)
+    }
+}
+
+impl Serialize for KeyDigest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyDigest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_text(deserializer)
     }
 }
 
@@ -320,7 +364,7 @@ impl PendingIdentity {
     }
 
     /// Joins this key with the certificate the mainframe issued for it. `expected` is the
-    /// fingerprint from the enrollment string; it ties the answer to the string and to this key,
+    /// fingerprint from the join address; it ties the answer to that address and to this key,
     /// so a wrong answer fails here and not later in a handshake.
     ///
     /// # Errors

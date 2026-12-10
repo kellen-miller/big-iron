@@ -1,13 +1,17 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
 
-use big_iron_identity::{
-    Authority, Enrollment, EnrollmentId, EnrollmentKind, KeyDigest, PendingIdentity,
+use big_iron_identity::{Authority, JoinCode, KeyDigest, PendingIdentity};
+
+use super::{
+    Claim, Command, InvalidInfo, MAX_COMMISSIONS, MachineInfo, MachineStatus, NodeId,
+    OperatorGrant, Outcome, State,
 };
 
-use super::{Claim, Command, MachineInfo, MachineStatus, NodeId, Outcome, State};
-
 const FOUNDER: NodeId = 10;
+/// Seconds since the Unix epoch at which the tests issue commissions.
+const NOW: u64 = 1_800_000_000;
+/// How long a commission lasts in these tests.
+const LIFETIME: u64 = 900;
 
 fn info(name: &str) -> MachineInfo {
     MachineInfo {
@@ -21,42 +25,6 @@ fn set(nodes: &[NodeId]) -> BTreeSet<NodeId> {
     nodes.iter().copied().collect()
 }
 
-fn found(authority: &Authority) -> Command {
-    Command::Found {
-        authority: authority.clone(),
-        founder: FOUNDER,
-        info: info("founder"),
-    }
-}
-
-/// A state whose founder is already the only voter, as after the group's first membership entry.
-fn founded() -> (State, Authority) {
-    let authority = Authority::create().expect("authority");
-    let mut state = State::default();
-    state.set_membership(vec![set(&[FOUNDER])], BTreeSet::new());
-    assert_eq!(state.apply(&found(&authority)), Outcome::Applied);
-    (state, authority)
-}
-
-/// Issues a fresh enrollment of `kind` and returns its id.
-fn issue(state: &mut State, authority: &Authority, kind: EnrollmentKind) -> EnrollmentId {
-    let enrollment = Enrollment::create(
-        kind,
-        authority.certificate().fingerprint(),
-        Vec::new(),
-        Duration::from_secs(600),
-    )
-    .expect("enrollment");
-    let command = Command::IssueEnrollment {
-        id: enrollment.id,
-        digest: enrollment.secret_digest(),
-        kind,
-        expires_at: enrollment.expires_at,
-    };
-    assert_eq!(state.apply(&command), Outcome::Applied);
-    enrollment.id
-}
-
 fn key() -> KeyDigest {
     PendingIdentity::generate()
         .expect("key")
@@ -64,24 +32,89 @@ fn key() -> KeyDigest {
         .digest()
 }
 
-fn machine_claim(node: NodeId, name: &str) -> Claim {
-    Claim::Machine {
-        node,
-        info: info(name),
+fn found(authority: &Authority, operator: KeyDigest) -> Command {
+    Command::Found {
+        authority: authority.clone(),
+        founder: FOUNDER,
+        info: info("founder"),
+        operator: OperatorGrant {
+            name: "ada".to_owned(),
+            key: operator,
+        },
     }
 }
 
-fn redeem(id: EnrollmentId, key: KeyDigest, claim: Claim) -> Command {
-    Command::RedeemEnrollment { id, key, claim }
+/// A founded mainframe whose founder is already the only voter, as after the group's first
+/// membership entry, and the operator key it was founded with.
+fn founded() -> (State, Authority, KeyDigest) {
+    let authority = Authority::create().expect("authority");
+    let operator = key();
+    let mut state = State::default();
+    state.set_membership(vec![set(&[FOUNDER])], BTreeSet::new());
+    assert_eq!(state.apply(&found(&authority, operator)), Outcome::Applied);
+    (state, authority, operator)
+}
+
+fn commission(code: JoinCode, issued_at: u64, expires_at: u64) -> Command {
+    Command::Commission {
+        code,
+        issued_at,
+        expires_at,
+    }
+}
+
+fn admit(key: KeyDigest, node: NodeId, name: &str, now: u64) -> Command {
+    Command::AdmitMachine {
+        key,
+        node,
+        info: info(name),
+        now,
+    }
+}
+
+/// Commissions a fresh key's code at `NOW` and admits that key as `node`.
+fn join(state: &mut State, node: NodeId, name: &str) -> KeyDigest {
+    let key = key();
+    assert_eq!(
+        state.apply(&commission(key.code(), NOW, NOW + LIFETIME)),
+        Outcome::Applied
+    );
+    assert_eq!(state.apply(&admit(key, node, name, NOW)), Outcome::Applied);
+    key
+}
+
+/// Two key digests that share their first 100 bits and differ after them.
+fn same_code_pair() -> (KeyDigest, KeyDigest) {
+    let base = "3f9a00112233445566778899a0bbccddeeff00112233445566778899aabbccdd";
+    let first: KeyDigest = base.parse().expect("first");
+    let second: KeyDigest = format!("{}7{}", &base[..25], &base[26..])
+        .parse()
+        .expect("second");
+    assert_ne!(first, second);
+    assert_eq!(first.code(), second.code());
+    (first, second)
+}
+
+/// The whole state, to compare before and after a command.
+fn snapshot(state: &State) -> serde_json::Value {
+    serde_json::to_value(state).expect("state json")
 }
 
 fn is_rejected(outcome: &Outcome) -> bool {
     matches!(outcome, Outcome::Rejected { .. })
 }
 
+/// Applies `command`, asserts that it is rejected, and that the state did not change at all.
+fn assert_rejected_without_change(state: &mut State, command: &Command) {
+    let before = snapshot(state);
+    let outcome = state.apply(command);
+    assert!(is_rejected(&outcome), "{command}: {outcome:?}");
+    assert_eq!(snapshot(state), before, "{command} changed the state");
+}
+
 #[test]
-fn found_stores_the_authority_and_registers_a_member_founder_as_up() {
-    let (state, authority) = founded();
+fn found_stores_the_authority_registers_the_founder_and_admits_the_operator() {
+    let (state, authority, operator) = founded();
 
     assert_eq!(
         state.authority().map(Authority::certificate),
@@ -90,6 +123,12 @@ fn found_stores_the_authority_and_registers_a_member_founder_as_up() {
     let founder = state.machine(FOUNDER).expect("founder");
     assert_eq!(founder.info, info("founder"));
     assert_eq!(founder.status, MachineStatus::Up);
+    assert_eq!(
+        state.admission(&operator),
+        Some(&Claim::Operator {
+            name: "ada".to_owned()
+        })
+    );
 }
 
 #[test]
@@ -97,7 +136,7 @@ fn found_registers_a_founder_that_is_not_a_member_as_joining() {
     let authority = Authority::create().expect("authority");
     let mut state = State::default();
 
-    assert_eq!(state.apply(&found(&authority)), Outcome::Applied);
+    assert_eq!(state.apply(&found(&authority, key())), Outcome::Applied);
     assert_eq!(
         state.machine(FOUNDER).map(|record| record.status),
         Some(MachineStatus::Joining)
@@ -106,138 +145,228 @@ fn found_registers_a_founder_that_is_not_a_member_as_joining() {
 
 #[test]
 fn a_second_found_is_rejected() {
-    let (mut state, _) = founded();
-    let other = Authority::create().expect("authority");
+    let (mut state, _, _) = founded();
     let second = Command::Found {
-        authority: other,
+        authority: Authority::create().expect("authority"),
         founder: 11,
         info: info("second"),
+        operator: OperatorGrant {
+            name: "eve".to_owned(),
+            key: key(),
+        },
     };
 
-    assert!(is_rejected(&state.apply(&second)));
+    assert_rejected_without_change(&mut state, &second);
     assert!(state.machine(11).is_none());
 }
 
 #[test]
-fn every_other_command_is_rejected_before_found() {
+fn found_with_details_outside_the_rules_is_rejected() {
     let authority = Authority::create().expect("authority");
-    let enrollment = Enrollment::create(
-        EnrollmentKind::Machine,
-        authority.certificate().fingerprint(),
-        Vec::new(),
-        Duration::from_secs(600),
-    )
-    .expect("enrollment");
+    let mut bad_name = found(&authority, key());
+    if let Command::Found { info, .. } = &mut bad_name {
+        info.name = "has space".to_owned();
+    }
+
+    let mut bad_arch = found(&authority, key());
+    if let Command::Found { info, .. } = &mut bad_arch {
+        info.arch = "x86-64".to_owned();
+    }
+
+    let mut bad_operator = found(&authority, key());
+    if let Command::Found { operator, .. } = &mut bad_operator {
+        operator.name = "dot.ted".to_owned();
+    }
+
     let mut state = State::default();
+    for command in [bad_name, bad_arch, bad_operator] {
+        assert_rejected_without_change(&mut state, &command);
+    }
+
+    assert!(state.authority().is_none());
+}
+
+#[test]
+fn every_other_command_is_rejected_before_found() {
+    let mut state = State::default();
+    let joiner = key();
     let commands = [
-        Command::IssueEnrollment {
-            id: enrollment.id,
-            digest: enrollment.secret_digest(),
-            kind: EnrollmentKind::Machine,
-            expires_at: enrollment.expires_at,
-        },
-        redeem(enrollment.id, key(), machine_claim(20, "joiner")),
+        commission(joiner.code(), NOW, NOW + LIFETIME),
+        admit(joiner, 20, "joiner", NOW),
         Command::MarkMachineDown { node: FOUNDER },
     ];
 
     for command in &commands {
-        assert!(is_rejected(&state.apply(command)), "{command}");
+        assert_rejected_without_change(&mut state, command);
     }
 
-    assert!(state.enrollment(&enrollment.id).is_none());
+    assert_eq!(state.commission(&joiner.code()), None);
     assert_eq!(state.machines().count(), 0);
 }
 
 #[test]
-fn issuing_an_existing_id_again_is_rejected() {
-    let (mut state, authority) = founded();
-    let id = issue(&mut state, &authority, EnrollmentKind::Machine);
-    let record = state.enrollment(&id).expect("record").clone();
-    let again = Command::IssueEnrollment {
-        id,
-        digest: record.digest.clone(),
-        kind: EnrollmentKind::Operator,
-        expires_at: record.expires_at + 1,
-    };
-
-    assert!(is_rejected(&state.apply(&again)));
-    assert_eq!(state.enrollment(&id), Some(&record));
-}
-
-#[test]
-fn redeeming_an_unknown_id_is_rejected() {
-    let (mut state, authority) = founded();
-    let unknown = Enrollment::create(
-        EnrollmentKind::Machine,
-        authority.certificate().fingerprint(),
-        Vec::new(),
-        Duration::from_secs(600),
-    )
-    .expect("enrollment");
-
-    let outcome = state.apply(&redeem(unknown.id, key(), machine_claim(20, "joiner")));
-
-    assert!(is_rejected(&outcome));
-    assert!(state.machine(20).is_none());
-}
-
-#[test]
-fn a_claim_of_the_other_kind_is_rejected() {
-    let (mut state, authority) = founded();
-    let machine = issue(&mut state, &authority, EnrollmentKind::Machine);
-    let operator = issue(&mut state, &authority, EnrollmentKind::Operator);
-    let operator_claim = Claim::Operator {
-        name: "alice".to_owned(),
-    };
-
-    assert!(is_rejected(&state.apply(&redeem(
-        machine,
-        key(),
-        operator_claim
-    ))));
-    assert!(is_rejected(&state.apply(&redeem(
-        operator,
-        key(),
-        machine_claim(20, "joiner")
-    ))));
-    assert!(state.machine(20).is_none());
-    assert_eq!(state.enrollment(&machine).expect("record").redeemed, None);
-    assert_eq!(state.enrollment(&operator).expect("record").redeemed, None);
-}
-
-#[test]
-fn a_machine_redemption_registers_a_joining_machine_and_records_the_key_and_claim() {
-    let (mut state, authority) = founded();
-    let id = issue(&mut state, &authority, EnrollmentKind::Machine);
-    let key = key();
-    let claim = machine_claim(20, "joiner");
+fn a_commission_is_recorded_with_its_expiry() {
+    let (mut state, _, _) = founded();
+    let code = key().code();
 
     assert_eq!(
-        state.apply(&redeem(id, key, claim.clone())),
+        state.apply(&commission(code, NOW, NOW + LIFETIME)),
+        Outcome::Applied
+    );
+    assert_eq!(state.commission(&code), Some(NOW + LIFETIME));
+}
+
+#[test]
+fn a_commission_that_does_not_expire_after_it_is_issued_is_rejected() {
+    let (mut state, _, _) = founded();
+    let old = key().code();
+    assert_eq!(
+        state.apply(&commission(old, NOW, NOW + 10)),
         Outcome::Applied
     );
 
-    let joiner = state.machine(20).expect("joiner");
-    assert_eq!(joiner.status, MachineStatus::Joining);
-    assert_eq!(joiner.info, info("joiner"));
-    let redemption = state
-        .enrollment(&id)
-        .and_then(|record| record.redeemed.as_ref())
-        .expect("redemption");
-    assert_eq!(redemption.key, key);
-    assert_eq!(redemption.claim, claim);
+    // Issued after `old` expired, so applying it would drop `old`; rejected, it drops nothing.
+    let code = key().code();
+    assert_rejected_without_change(&mut state, &commission(code, NOW + 20, NOW + 20));
+    assert_rejected_without_change(&mut state, &commission(code, NOW + 20, NOW + 19));
+    assert_eq!(state.commission(&code), None);
+    assert_eq!(state.commission(&old), Some(NOW + 10));
+}
+
+#[test]
+fn commissioning_a_code_again_replaces_its_expiry() {
+    let (mut state, _, _) = founded();
+    let code = key().code();
+    assert_eq!(
+        state.apply(&commission(code, NOW, NOW + LIFETIME)),
+        Outcome::Applied
+    );
+
+    assert_eq!(
+        state.apply(&commission(code, NOW + 1, NOW + 2 * LIFETIME)),
+        Outcome::Applied
+    );
+    assert_eq!(state.commission(&code), Some(NOW + 2 * LIFETIME));
+
+    assert_eq!(
+        state.apply(&commission(code, NOW + 2, NOW + 60)),
+        Outcome::Applied
+    );
+    assert_eq!(state.commission(&code), Some(NOW + 60));
+
+    // Long after it expired, it is commissioned again.
+    let later = NOW + 10 * LIFETIME;
+    assert_eq!(
+        state.apply(&commission(code, later, later + LIFETIME)),
+        Outcome::Applied
+    );
+    assert_eq!(state.commission(&code), Some(later + LIFETIME));
+}
+
+#[test]
+fn the_65th_live_commission_is_rejected_and_changes_nothing() {
+    let (mut state, _, _) = founded();
+    let codes: Vec<JoinCode> = (0..MAX_COMMISSIONS).map(|_| key().code()).collect();
+    for code in &codes {
+        assert_eq!(
+            state.apply(&commission(*code, NOW, NOW + LIFETIME)),
+            Outcome::Applied
+        );
+    }
+
+    let extra = key().code();
+    assert_rejected_without_change(&mut state, &commission(extra, NOW + 1, NOW + LIFETIME));
+    assert_eq!(state.commission(&extra), None);
+
+    // One that is already commissioned is still renewed.
+    assert_eq!(
+        state.apply(&commission(codes[0], NOW + 1, NOW + 2 * LIFETIME)),
+        Outcome::Applied
+    );
+    assert_eq!(state.commission(&codes[0]), Some(NOW + 2 * LIFETIME));
+}
+
+#[test]
+fn a_commission_issued_after_older_ones_expired_drops_them_and_makes_room() {
+    let (mut state, _, _) = founded();
+    let short: Vec<JoinCode> = (0..MAX_COMMISSIONS - 1).map(|_| key().code()).collect();
+    for code in &short {
+        assert_eq!(
+            state.apply(&commission(*code, NOW, NOW + 60)),
+            Outcome::Applied
+        );
+    }
+
+    let long = key().code();
+    assert_eq!(
+        state.apply(&commission(long, NOW, NOW + LIFETIME)),
+        Outcome::Applied
+    );
+    assert!(is_rejected(&state.apply(&commission(
+        key().code(),
+        NOW + 59,
+        NOW + LIFETIME
+    ))));
+
+    // At `NOW + 60` the short ones are no longer live: they are dropped and there is room.
+    let newcomer = key().code();
+    assert_eq!(
+        state.apply(&commission(newcomer, NOW + 60, NOW + 60 + LIFETIME)),
+        Outcome::Applied
+    );
+    assert!(short.iter().all(|code| state.commission(code).is_none()));
+    assert_eq!(state.commission(&long), Some(NOW + LIFETIME));
+    assert_eq!(state.commission(&newcomer), Some(NOW + 60 + LIFETIME));
+}
+
+#[test]
+fn admitting_without_a_commission_is_rejected() {
+    let (mut state, _, _) = founded();
+
+    assert_rejected_without_change(&mut state, &admit(key(), 20, "joiner", NOW));
+    assert!(state.machine(20).is_none());
+}
+
+#[test]
+fn a_commission_must_expire_after_the_admission() {
+    let (mut state, _, _) = founded();
+    let joiner = key();
+    assert_eq!(
+        state.apply(&commission(joiner.code(), NOW, NOW + LIFETIME)),
+        Outcome::Applied
+    );
+
+    assert_rejected_without_change(&mut state, &admit(joiner, 20, "joiner", NOW + LIFETIME));
+    assert_eq!(
+        state.apply(&admit(joiner, 20, "joiner", NOW + LIFETIME - 1)),
+        Outcome::Applied
+    );
+}
+
+#[test]
+fn an_admission_registers_a_joining_machine_and_records_the_claim() {
+    let (mut state, _, _) = founded();
+    let joiner = join(&mut state, 20, "joiner");
+
+    let record = state.machine(20).expect("joiner");
+    assert_eq!(record.status, MachineStatus::Joining);
+    assert_eq!(record.info, info("joiner"));
+    assert_eq!(
+        state.admission(&joiner),
+        Some(&Claim::Machine {
+            node: 20,
+            info: info("joiner")
+        })
+    );
+    assert_eq!(state.commission(&joiner.code()), None);
 }
 
 #[test]
 fn a_machine_that_is_already_a_member_is_registered_as_up() {
-    let (mut state, authority) = founded();
+    let (mut state, _, _) = founded();
     state.set_membership(vec![set(&[FOUNDER])], set(&[20]));
-    let id = issue(&mut state, &authority, EnrollmentKind::Machine);
 
-    assert_eq!(
-        state.apply(&redeem(id, key(), machine_claim(20, "joiner"))),
-        Outcome::Applied
-    );
+    join(&mut state, 20, "joiner");
     assert_eq!(
         state.machine(20).map(|record| record.status),
         Some(MachineStatus::Up)
@@ -245,76 +374,69 @@ fn a_machine_that_is_already_a_member_is_registered_as_up() {
 }
 
 #[test]
-fn the_same_key_and_claim_redeem_twice_and_register_one_machine() {
-    let (mut state, authority) = founded();
-    let id = issue(&mut state, &authority, EnrollmentKind::Machine);
-    let key = key();
-    let command = redeem(id, key, machine_claim(20, "joiner"));
+fn the_commission_is_used_up_so_a_second_key_with_the_same_code_is_rejected() {
+    let (mut state, _, _) = founded();
+    let (first, second) = same_code_pair();
+    assert_eq!(
+        state.apply(&commission(first.code(), NOW, NOW + LIFETIME)),
+        Outcome::Applied
+    );
+    assert_eq!(
+        state.apply(&admit(first, 20, "joiner", NOW)),
+        Outcome::Applied
+    );
 
-    assert_eq!(state.apply(&command), Outcome::Applied);
-    let after_first = state.status();
-    assert_eq!(state.apply(&command), Outcome::Applied);
+    assert_rejected_without_change(&mut state, &admit(second, 21, "other", NOW));
+    assert_eq!(state.admission(&second), None);
+    assert!(state.machine(21).is_none());
+}
 
-    assert_eq!(state.status(), after_first);
+#[test]
+fn the_same_key_and_claim_again_is_applied_and_changes_nothing() {
+    let (mut state, _, _) = founded();
+    let joiner = join(&mut state, 20, "joiner");
+    let before = snapshot(&state);
+
+    assert_eq!(
+        state.apply(&admit(joiner, 20, "joiner", NOW + 5 * LIFETIME)),
+        Outcome::Applied
+    );
+    assert_eq!(snapshot(&state), before);
     assert_eq!(state.machines().count(), 2);
 }
 
 #[test]
-fn a_second_key_or_another_claim_is_rejected_once_redeemed() {
-    let (mut state, authority) = founded();
-    let id = issue(&mut state, &authority, EnrollmentKind::Machine);
-    let first = key();
+fn the_same_key_with_another_claim_is_rejected() {
+    let (mut state, _, _) = founded();
+    let joiner = join(&mut state, 20, "joiner");
     assert_eq!(
-        state.apply(&redeem(id, first, machine_claim(20, "joiner"))),
+        state.apply(&commission(joiner.code(), NOW, NOW + LIFETIME)),
         Outcome::Applied
     );
-    let redeemed = state.enrollment(&id).expect("record").clone();
 
-    assert!(is_rejected(&state.apply(&redeem(
-        id,
-        key(),
-        machine_claim(20, "joiner")
-    ))));
-    assert!(is_rejected(&state.apply(&redeem(
-        id,
-        first,
-        machine_claim(21, "other")
-    ))));
-    assert!(is_rejected(&state.apply(&redeem(
-        id,
-        first,
-        machine_claim(20, "renamed")
-    ))));
-    assert_eq!(state.enrollment(&id), Some(&redeemed));
+    assert_rejected_without_change(&mut state, &admit(joiner, 21, "joiner", NOW));
+    assert_rejected_without_change(&mut state, &admit(joiner, 20, "renamed", NOW));
     assert!(state.machine(21).is_none());
     assert_eq!(state.machine(20).expect("joiner").info, info("joiner"));
 }
 
 #[test]
-fn a_node_id_that_was_ever_registered_cannot_be_claimed_again() {
-    let (mut state, authority) = founded();
-    let first = issue(&mut state, &authority, EnrollmentKind::Machine);
-    assert_eq!(
-        state.apply(&redeem(first, key(), machine_claim(20, "joiner"))),
-        Outcome::Applied
-    );
+fn a_node_id_that_was_ever_registered_cannot_be_admitted_again() {
+    let (mut state, _, _) = founded();
+    join(&mut state, 20, "joiner");
     assert_eq!(
         state.apply(&Command::MarkMachineDown { node: 20 }),
         Outcome::Applied
     );
 
-    let second = issue(&mut state, &authority, EnrollmentKind::Machine);
-    assert!(is_rejected(&state.apply(&redeem(
-        second,
-        key(),
-        machine_claim(20, "reborn")
-    ))));
-    assert!(is_rejected(&state.apply(&redeem(
-        second,
-        key(),
-        machine_claim(FOUNDER, "impostor")
-    ))));
-    assert_eq!(state.enrollment(&second).expect("record").redeemed, None);
+    let newcomer = key();
+    assert_eq!(
+        state.apply(&commission(newcomer.code(), NOW, NOW + LIFETIME)),
+        Outcome::Applied
+    );
+    assert_rejected_without_change(&mut state, &admit(newcomer, 20, "reborn", NOW));
+    assert_rejected_without_change(&mut state, &admit(newcomer, FOUNDER, "impostor", NOW));
+    assert_eq!(state.commission(&newcomer.code()), Some(NOW + LIFETIME));
     assert_eq!(
         state.machine(20).map(|record| record.status),
         Some(MachineStatus::Down)
@@ -322,30 +444,97 @@ fn a_node_id_that_was_ever_registered_cannot_be_claimed_again() {
 }
 
 #[test]
-fn an_operator_redemption_registers_no_machine() {
-    let (mut state, authority) = founded();
-    let id = issue(&mut state, &authority, EnrollmentKind::Operator);
-    let claim = Claim::Operator {
-        name: "alice".to_owned(),
-    };
-
+fn the_operator_key_cannot_be_admitted_as_a_machine() {
+    let (mut state, _, operator) = founded();
     assert_eq!(
-        state.apply(&redeem(id, key(), claim.clone())),
+        state.apply(&commission(operator.code(), NOW, NOW + LIFETIME)),
         Outcome::Applied
     );
-    assert_eq!(state.machines().count(), 1);
+
+    assert_rejected_without_change(&mut state, &admit(operator, 20, "joiner", NOW));
     assert_eq!(
-        state
-            .enrollment(&id)
-            .and_then(|record| record.redeemed.as_ref())
-            .map(|redemption| &redemption.claim),
-        Some(&claim)
+        state.admission(&operator),
+        Some(&Claim::Operator {
+            name: "ada".to_owned()
+        })
     );
 }
 
 #[test]
+fn names_and_cpu_types_outside_the_rules_are_rejected() {
+    let longest_name = "n".repeat(64);
+    let longest_arch = "a".repeat(16);
+    for (name, arch) in [
+        ("joiner", "aarch64"),
+        ("Joiner-2_b", "x86_64"),
+        (longest_name.as_str(), longest_arch.as_str()),
+    ] {
+        let info = MachineInfo {
+            name: name.to_owned(),
+            arch: arch.to_owned(),
+            ..info("unused")
+        };
+        assert_eq!(info.validate(), Ok(()), "{name} {arch}");
+    }
+
+    let too_long_name = "n".repeat(65);
+    let too_long_arch = "a".repeat(17);
+    let bad_names = [
+        "",
+        "has space",
+        "dot.ted",
+        "ünïcode",
+        "slash/",
+        &too_long_name,
+    ];
+    let bad_arches = ["", "x86-64", "arm v8", "ärch", &too_long_arch];
+    let (mut state, _, _) = founded();
+    for (index, name) in bad_names.iter().enumerate() {
+        let info = MachineInfo {
+            name: (*name).to_owned(),
+            ..info("unused")
+        };
+        assert_eq!(info.validate(), Err(InvalidInfo::Name), "{name:?}");
+        let joiner = key();
+        assert_eq!(
+            state.apply(&commission(joiner.code(), NOW, NOW + LIFETIME)),
+            Outcome::Applied
+        );
+        let node = 100 + NodeId::try_from(index).expect("index");
+        let command = Command::AdmitMachine {
+            key: joiner,
+            node,
+            info,
+            now: NOW,
+        };
+        assert_rejected_without_change(&mut state, &command);
+    }
+
+    for (index, arch) in bad_arches.iter().enumerate() {
+        let info = MachineInfo {
+            arch: (*arch).to_owned(),
+            ..info("joiner")
+        };
+        assert_eq!(info.validate(), Err(InvalidInfo::Arch), "{arch:?}");
+        let joiner = key();
+        assert_eq!(
+            state.apply(&commission(joiner.code(), NOW, NOW + LIFETIME)),
+            Outcome::Applied
+        );
+        let node = 200 + NodeId::try_from(index).expect("index");
+        let command = Command::AdmitMachine {
+            key: joiner,
+            node,
+            info,
+            now: NOW,
+        };
+        assert_rejected_without_change(&mut state, &command);
+    }
+}
+
+#[test]
 fn marking_down_needs_a_known_machine_that_is_not_already_down() {
-    let (mut state, _) = founded();
+    let (mut state, _, _) = founded();
 
     assert!(is_rejected(
         &state.apply(&Command::MarkMachineDown { node: 99 })
@@ -364,8 +553,18 @@ fn marking_down_needs_a_known_machine_that_is_not_already_down() {
 }
 
 #[test]
+fn a_command_names_its_code_or_node_in_logs() {
+    let code = key().code();
+    assert_eq!(
+        commission(code, NOW, NOW + LIFETIME).to_string(),
+        format!("commission join code {code}")
+    );
+    assert_eq!(admit(key(), 20, "joiner", NOW).to_string(), "admit node 20");
+}
+
+#[test]
 fn one_voter_set_leaves_no_replaced_voters() {
-    let (mut state, _) = founded();
+    let (mut state, _, _) = founded();
     state.set_membership(vec![set(&[FOUNDER, 20, 21])], set(&[22]));
 
     assert_eq!(state.voters(), &set(&[FOUNDER, 20, 21]));
@@ -375,13 +574,9 @@ fn one_voter_set_leaves_no_replaced_voters() {
 
 #[test]
 fn two_voter_sets_mean_a_change_of_voters_is_half_done() {
-    let (mut state, authority) = founded();
+    let (mut state, _, _) = founded();
     for (node, name) in [(20, "b"), (21, "c")] {
-        let id = issue(&mut state, &authority, EnrollmentKind::Machine);
-        assert_eq!(
-            state.apply(&redeem(id, key(), machine_claim(node, name))),
-            Outcome::Applied
-        );
+        join(&mut state, node, name);
     }
 
     state.set_membership(vec![set(&[FOUNDER]), set(&[FOUNDER, 20, 21])], set(&[]));
@@ -395,12 +590,8 @@ fn two_voter_sets_mean_a_change_of_voters_is_half_done() {
 
 #[test]
 fn a_joining_machine_named_only_in_the_replaced_set_becomes_up() {
-    let (mut state, authority) = founded();
-    let id = issue(&mut state, &authority, EnrollmentKind::Machine);
-    assert_eq!(
-        state.apply(&redeem(id, key(), machine_claim(20, "joiner"))),
-        Outcome::Applied
-    );
+    let (mut state, _, _) = founded();
+    join(&mut state, 20, "joiner");
 
     state.set_membership(vec![set(&[FOUNDER, 20]), set(&[FOUNDER])], set(&[]));
 
@@ -419,7 +610,7 @@ fn a_joining_machine_named_only_in_the_replaced_set_becomes_up() {
 
 #[test]
 fn a_down_machine_stays_down_while_it_is_still_a_voter() {
-    let (mut state, _) = founded();
+    let (mut state, _, _) = founded();
     assert_eq!(
         state.apply(&Command::MarkMachineDown { node: FOUNDER }),
         Outcome::Applied
@@ -435,13 +626,9 @@ fn a_down_machine_stays_down_while_it_is_still_a_voter() {
 
 #[test]
 fn status_sorts_machines_by_name_then_node_and_voters_ascending() {
-    let (mut state, authority) = founded();
+    let (mut state, _, _) = founded();
     for (node, name) in [(30, "alpha"), (25, "zulu"), (20, "alpha")] {
-        let id = issue(&mut state, &authority, EnrollmentKind::Machine);
-        assert_eq!(
-            state.apply(&redeem(id, key(), machine_claim(node, name))),
-            Outcome::Applied
-        );
+        join(&mut state, node, name);
     }
 
     state.set_membership(vec![set(&[30, FOUNDER, 25])], set(&[20]));
@@ -473,25 +660,11 @@ fn status_sorts_machines_by_name_then_node_and_voters_ascending() {
 
 #[test]
 fn status_json_has_no_key_material() {
-    let (mut state, authority) = founded();
-    let enrollment = Enrollment::create(
-        EnrollmentKind::Machine,
-        authority.certificate().fingerprint(),
-        Vec::new(),
-        Duration::from_secs(600),
-    )
-    .expect("enrollment");
-    let digest = enrollment.secret_digest();
-    let key = key();
-    let issued = Command::IssueEnrollment {
-        id: enrollment.id,
-        digest: digest.clone(),
-        kind: EnrollmentKind::Machine,
-        expires_at: enrollment.expires_at,
-    };
-    assert_eq!(state.apply(&issued), Outcome::Applied);
+    let (mut state, authority, operator) = founded();
+    let joiner = join(&mut state, 20, "joiner");
+    let waiting = key().code();
     assert_eq!(
-        state.apply(&redeem(enrollment.id, key, machine_claim(20, "joiner"))),
+        state.apply(&commission(waiting, NOW, NOW + LIFETIME)),
         Outcome::Applied
     );
 
@@ -502,13 +675,16 @@ fn status_json_has_no_key_material() {
     let certificate = authority_json["certificate"]
         .as_str()
         .expect("certificate text");
-    let secret_digest = serde_json::to_value(&digest).expect("digest json");
-    let key_digest = serde_json::to_value(key).expect("key digest json");
+    let waiting_bare = waiting.to_string().replace('-', "");
     for secret in [
         private_key,
         certificate,
-        secret_digest.as_str().expect("digest text"),
-        key_digest.as_str().expect("key digest text"),
+        &authority.certificate().fingerprint().to_string(),
+        &operator.to_string(),
+        &joiner.to_string(),
+        &joiner.code().to_string(),
+        &waiting.to_string(),
+        &waiting_bare,
     ] {
         assert!(!secret.is_empty());
         assert!(!json.contains(secret), "status shows {secret}");

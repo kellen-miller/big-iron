@@ -7,10 +7,8 @@ use std::time::Duration;
 
 use big_iron::consensus::{Consensus, ConsensusError};
 use big_iron::transport::{BoundListener, Listener, Peer, Peers, TransportError};
-use big_iron_identity::{
-    Authority, Enrollment, EnrollmentId, EnrollmentKind, Identity, PendingIdentity, Role,
-};
-use big_iron_mainframe::{Command, MachineInfo, NodeId, Outcome, State, TypeConfig};
+use big_iron_identity::{Authority, Identity, JoinCode, PendingIdentity, Role};
+use big_iron_mainframe::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State, TypeConfig};
 use hyper::StatusCode;
 use openraft::raft::{VoteRequest, VoteResponse};
 use openraft::type_config::alias::VoteOf;
@@ -21,6 +19,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
 const CAUGHT_UP: u64 = 3;
+/// Seconds since the Unix epoch at which the sample commissions are issued.
+const ISSUED_AT: u64 = 1_800_000_000;
 
 /// One machine: its listener and its consensus.
 struct Member {
@@ -37,7 +37,7 @@ impl Member {
     }
 }
 
-fn enroll(authority: &Authority, role: &Role) -> TestResult<Identity> {
+fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
     let pending = PendingIdentity::generate()?;
     let issued = authority.issue(&pending.public_key(), role)?;
     let certificate = authority.certificate().clone();
@@ -45,10 +45,10 @@ fn enroll(authority: &Authority, role: &Role) -> TestResult<Identity> {
     Ok(pending.complete(issued, certificate, &fingerprint)?)
 }
 
-/// Binds, enrolls, starts consensus and serves its routes, in the order a machine does.
+/// Binds, gets a certificate, starts consensus and serves its routes, in the order a machine does.
 async fn start_member(authority: &Authority, node: NodeId) -> TestResult<Member> {
     let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
-    let identity = enroll(authority, &Role::Machine { node })?;
+    let identity = issue_identity(authority, &Role::Machine { node })?;
     let info = MachineInfo {
         name: format!("machine-{node}"),
         address: bound.address(),
@@ -87,20 +87,15 @@ async fn wait_state(member: &Member, what: &str, check: impl Fn(&State) -> bool)
     Ok(())
 }
 
-fn issue_enrollment(authority: &Authority) -> TestResult<(EnrollmentId, Command)> {
-    let enrollment = Enrollment::create(
-        EnrollmentKind::Machine,
-        authority.certificate().fingerprint(),
-        Vec::new(),
-        Duration::from_secs(600),
-    )?;
-    let command = Command::IssueEnrollment {
-        id: enrollment.id,
-        digest: enrollment.secret_digest(),
-        kind: enrollment.kind,
-        expires_at: enrollment.expires_at,
+/// A sample command: commissioning a fresh key's join code.
+fn commission() -> TestResult<(JoinCode, Command)> {
+    let code = PendingIdentity::generate()?.public_key().digest().code();
+    let command = Command::Commission {
+        code,
+        issued_at: ISSUED_AT,
+        expires_at: ISSUED_AT + 900,
     };
-    Ok((enrollment.id, command))
+    Ok((code, command))
 }
 
 /// Founds a group on node 1 and adds `learners` as non-voting members, waiting until each is
@@ -116,6 +111,10 @@ async fn found_with_learners(
         authority: authority.clone(),
         founder: 1,
         info: founder.info.clone(),
+        operator: OperatorGrant {
+            name: "ada".to_owned(),
+            key: PendingIdentity::generate()?.public_key().digest(),
+        },
     };
     assert_eq!(founder.consensus.propose(found).await?, Outcome::Applied);
 
@@ -169,20 +168,20 @@ async fn three_machines_form_a_group_and_relay_to_the_leader() -> TestResult {
     assert_eq!(follower.consensus.leader().map(|peer| peer.node), Some(1));
 
     // Through the leader from a follower: applied everywhere.
-    let (relayed, command) = issue_enrollment(&authority)?;
+    let (relayed, command) = commission()?;
     assert_eq!(
         follower.consensus.propose_through_leader(command).await?,
         Outcome::Applied
     );
     for member in &members {
         wait_state(member, "the relayed command", |state| {
-            state.enrollment(&relayed).is_some()
+            state.commission(&relayed).is_some()
         })
         .await?;
     }
 
     // Directly on a follower: refused, and nothing is applied anywhere.
-    let (direct, command) = issue_enrollment(&authority)?;
+    let (direct, command) = commission()?;
     let refused = follower.consensus.propose(command).await;
     assert!(
         matches!(refused, Err(ConsensusError::NotLeader { .. })),
@@ -195,7 +194,7 @@ async fn three_machines_form_a_group_and_relay_to_the_leader() -> TestResult {
                 .consensus
                 .state()
                 .borrow()
-                .enrollment(&direct)
+                .commission(&direct)
                 .is_none()
         );
     }
@@ -238,11 +237,11 @@ async fn three_machines_form_a_group_and_relay_to_the_leader() -> TestResult {
     }
 
     // The silent member does not hold up the others.
-    let (after, command) = issue_enrollment(&authority)?;
+    let (after, command) = commission()?;
     assert_eq!(leader.consensus.propose(command).await?, Outcome::Applied);
     for member in &members {
         wait_state(member, "a command after the silent member", |state| {
-            state.enrollment(&after).is_some()
+            state.commission(&after).is_some()
         })
         .await?;
     }
@@ -317,7 +316,7 @@ async fn a_change_of_voters_left_half_done_is_finished_by_asking_again() -> Test
 async fn a_raft_message_must_come_from_the_node_it_names() -> TestResult {
     let authority = Authority::create()?;
     let target = start_member(&authority, 1).await?;
-    let peers = Peers::new(&enroll(&authority, &Role::Machine { node: 2 })?)?;
+    let peers = Peers::new(&issue_identity(&authority, &Role::Machine { node: 2 })?)?;
     let to = Peer {
         node: 1,
         address: target.listener.address(),
@@ -347,7 +346,7 @@ async fn a_late_learner_catches_up_from_a_snapshot() -> TestResult {
     let authority = Authority::create()?;
     let mut members = three_voters(&authority).await?;
     for _ in 0..20 {
-        let (_, command) = issue_enrollment(&authority)?;
+        let (_, command) = commission()?;
         assert_eq!(
             members[0].consensus.propose(command).await?,
             Outcome::Applied
@@ -396,14 +395,14 @@ async fn the_others_elect_a_new_leader_when_the_leader_stops() -> TestResult {
     }
 
     for member in &members {
-        let (id, command) = issue_enrollment(&authority)?;
+        let (code, command) = commission()?;
         assert_eq!(
             member.consensus.propose_through_leader(command).await?,
             Outcome::Applied
         );
         for other in &members {
             wait_state(other, "a command after the failover", |state| {
-                state.enrollment(&id).is_some()
+                state.commission(&code).is_some()
             })
             .await?;
         }
