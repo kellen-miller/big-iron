@@ -20,10 +20,12 @@ license-file = "LICENSE"
 anyhow = "1"
 aws-lc-rs = "1"
 base64 = "0.22"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1.1"
 futures = "0.3"
 getrandom = "0.4"
+http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -46,6 +48,13 @@ tokio-rustls = { version = "0.26", default-features = false }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Exact pins: Wasmtime publishes a new major release every month. Compiling in the machine needs
+# the default `cranelift` feature of `wasmtime`. `wasmtime-wasi-http` leaves out its default
+# `default-send-request` feature, which would build `rustls` with `ring` and `tls12`; the units
+# crate refuses outbound requests itself.
+wasmtime = "=51.0.1"
+wasmtime-wasi = "=51.0.1"
+wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2"] }
 x509-parser = "0.18"
 
 # Mirrors research/experiments/ci-policy/lints.toml so plain `cargo clippy`
