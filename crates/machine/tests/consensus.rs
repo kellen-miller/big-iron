@@ -7,11 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron::consensus::{Consensus, ConsensusError};
-use big_iron::transport::{BoundListener, Listener, Peer, Peers, TransportError};
+use big_iron::transport::{BoundListener, Listener, Peer, Peers, RouteTable, TransportError};
 use big_iron_identity::{Authority, Identity, JoinCode, PendingIdentity, Role};
 use big_iron_mainframe::wire::encode_state;
-use big_iron_mainframe::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State, TypeConfig};
-use hyper::StatusCode;
+use big_iron_mainframe::{
+    Command, MachineInfo, NodeId, OperatorGrant, Outcome, RaftMessage, State, TypeConfig,
+};
+use big_iron_proto::generated::bigiron::v1 as proto;
+use connectrpc::{ConnectError, ErrorCode};
 use openraft::raft::{VoteRequest, VoteResponse};
 use openraft::type_config::alias::VoteOf;
 
@@ -47,7 +50,8 @@ fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
     Ok(pending.complete(issued, certificate, &fingerprint)?)
 }
 
-/// Binds, gets a certificate, starts consensus and serves its routes, in the order a machine does.
+/// Binds, gets a certificate, starts consensus and serves its service, in the order a machine
+/// does.
 async fn start_member(authority: &Authority, node: NodeId) -> TestResult<Member> {
     let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
     let identity = issue_identity(authority, &Role::Machine { node })?;
@@ -57,7 +61,11 @@ async fn start_member(authority: &Authority, node: NodeId) -> TestResult<Member>
         arch: "test".to_owned(),
     };
     let consensus = Consensus::start(node, info.clone(), Arc::new(Peers::new(&identity)?)).await?;
-    let listener = bound.serve(&identity, consensus.routes())?;
+    let table = RouteTable {
+        routes: Vec::new(),
+        services: consensus.services(),
+    };
+    let listener = bound.serve(&identity, table)?;
     Ok(Member {
         node,
         info,
@@ -324,22 +332,74 @@ async fn a_raft_message_must_come_from_the_node_it_names() -> TestResult {
         address: target.listener.address(),
     };
 
-    let impostor = VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(5, 3), None);
-    let refused = peers
-        .post::<_, VoteResponse<TypeConfig>>(&to, "/raft/vote", &impostor, WAIT)
-        .await;
+    let impostor = vote_request(3);
+    let refused = peers.consensus(&to).vote(impostor).await;
     assert!(
-        matches!(&refused, Err(TransportError::Refused { status, .. }) if *status == StatusCode::FORBIDDEN),
-        "{refused:?}"
+        matches!(&refused, Err(error) if error.code == ErrorCode::PermissionDenied),
+        "{:?}",
+        refused.map(|_| ())
     );
 
     // The same message from the node it names gets an answer.
-    let honest = VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(5, 2), None);
-    peers
-        .post::<_, VoteResponse<TypeConfig>>(&to, "/raft/vote", &honest, WAIT)
-        .await?;
+    let honest = vote_request(2);
+    let answer = peers.consensus(&to).vote(honest).await?.into_owned();
+    let ballot = answer.ballot.into_option().ok_or("no ballot")?;
+    VoteResponse::<TypeConfig>::from_message(ballot)?;
 
     target.stop().await;
+    Ok(())
+}
+
+/// A vote request in term 5 that names `sender` as its candidate.
+fn vote_request(sender: NodeId) -> proto::VoteRequest {
+    let candidacy = VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(5, sender), None);
+    proto::VoteRequest {
+        candidacy: candidacy.into_message().into(),
+        ..Default::default()
+    }
+}
+
+/// The transport error the connector reported for a failed call, if that is why it failed.
+fn transport_error(error: &ConnectError) -> Option<String> {
+    let source = error.source_arc()?;
+    let transport = source.downcast_ref::<TransportError>()?;
+    Some(format!("{transport:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_reaches_only_the_machine_it_names() -> TestResult {
+    let authority = Authority::create()?;
+    let target = start_member(&authority, 1).await?;
+    let peers = Peers::new(&issue_identity(&authority, &Role::Machine { node: 3 })?)?;
+
+    // Node 1 answers where node 2 is expected: the call never reaches it.
+    let misdirected = Peer {
+        node: 2,
+        address: target.listener.address(),
+    };
+    let refused = peers.consensus(&misdirected).vote(vote_request(3)).await;
+    let error = refused.err().ok_or("the wrong machine answered the call")?;
+    let reason = transport_error(&error).ok_or_else(|| format!("{error}"))?;
+    assert!(
+        reason.starts_with("WrongMachine { expected: 2") && reason.contains("Machine { node: 1 }"),
+        "{reason}"
+    );
+
+    // Named rightly, the same call gets an answer, and the next one uses the same client.
+    let right = Peer {
+        node: 1,
+        address: target.listener.address(),
+    };
+    for _ in 0..2 {
+        peers.consensus(&right).vote(vote_request(3)).await?;
+    }
+
+    // Nothing answers on a stopped listener.
+    target.stop().await;
+    let gone = peers.consensus(&right).vote(vote_request(3)).await;
+    let error = gone.err().ok_or("a stopped machine answered")?;
+    let reason = transport_error(&error).ok_or_else(|| format!("{error}"))?;
+    assert!(reason.starts_with("Unreachable"), "{reason}");
     Ok(())
 }
 
