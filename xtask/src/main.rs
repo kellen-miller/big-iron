@@ -33,8 +33,14 @@ enum Task {
         #[arg(long, value_enum, default_value_t = ImageArch::All)]
         arch: ImageArch,
     },
-    /// Build both images and `bi`, and form a mainframe of three virtual machines of two CPU types.
-    Acceptance,
+    /// Build both images and `bi`, form a mainframe of three virtual machines of two CPU types,
+    /// deploy the demo app, kill the machine running it, and check that it answers again.
+    Acceptance {
+        /// After a pass, keep the surviving machines running, print how to reach them, and wait
+        /// for Ctrl-C or SIGTERM before stopping them.
+        #[arg(long)]
+        keep: bool,
+    },
     /// Build the demo app in apps/hello as a WebAssembly component into target/apps/hello.wasm.
     App,
 }
@@ -73,7 +79,7 @@ fn main() -> Result<()> {
             Ok(())
         }
 
-        Task::Acceptance => acceptance::run(root),
+        Task::Acceptance { keep } => acceptance::run(root, keep),
         Task::App => {
             app::build(root)?;
             Ok(())

@@ -187,6 +187,11 @@ impl Vm {
         })
     }
 
+    /// The QEMU process id.
+    pub(crate) fn process_id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Waits for the guest console to show a line containing `needle` and returns that line.
     ///
     /// # Errors
