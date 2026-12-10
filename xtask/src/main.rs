@@ -2,6 +2,7 @@
 //! check the way CI does.
 
 mod acceptance;
+mod app;
 mod hub;
 mod image;
 mod toolchain;
@@ -34,6 +35,8 @@ enum Task {
     },
     /// Build both images and `bi`, and form a mainframe of three virtual machines of two CPU types.
     Acceptance,
+    /// Build the demo app in apps/hello as a WebAssembly component into target/apps/hello.wasm.
+    App,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -71,6 +74,10 @@ fn main() -> Result<()> {
         }
 
         Task::Acceptance => acceptance::run(root),
+        Task::App => {
+            app::build(root)?;
+            Ok(())
+        }
     }
 }
 
@@ -86,6 +93,30 @@ fn check(root: &Path) -> Result<()> {
             "--workspace",
             "--all-targets",
             "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .current_dir(root))?;
+
+    // The demo app is outside the workspace because it is built for WebAssembly, not the host.
+    run(Command::new("cargo")
+        .args([
+            "fmt",
+            "--manifest-path",
+            "apps/hello/Cargo.toml",
+            "--",
+            "--check",
+        ])
+        .current_dir(root))?;
+    run(Command::new("cargo")
+        .args([
+            "clippy",
+            "--locked",
+            "--manifest-path",
+            "apps/hello/Cargo.toml",
+            "--target",
+            "wasm32-wasip2",
             "--",
             "-D",
             "warnings",
