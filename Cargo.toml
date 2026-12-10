@@ -24,6 +24,8 @@ clap = { version = "4", features = ["derive"] }
 flate2 = "1.1"
 futures = "0.3"
 nix = { version = "0.32", default-features = false, features = ["kmod"] }
+# Exact pin: openraft changes its API between minor releases before 1.0.
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 # Post-quantum cryptography only: never enable rustls's `tls12` or any `ring` feature. The
 # `cargo xtask check` dependency gate fails if either would be built.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

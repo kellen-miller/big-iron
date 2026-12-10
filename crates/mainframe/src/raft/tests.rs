@@ -1,0 +1,210 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use big_iron_identity::{Authority, Enrollment, EnrollmentKind};
+use futures::stream;
+use openraft::errors::{RPCError, ReplicationClosed, StreamingError};
+use openraft::network::RPCOption;
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+};
+use openraft::storage::RaftStateMachine;
+use openraft::type_config::alias::{EntryOf, SnapshotOf, VoteOf};
+use openraft::vote::leader_id_adv::LeaderId;
+use openraft::{
+    Config, Entry, EntryPayload, LogId, Membership, OptionalSend, Raft, RaftNetworkFactory,
+    RaftNetworkV2, RaftSnapshotBuilder,
+};
+
+use super::{LogStore, StateMachine, TypeConfig};
+use crate::state::{Command, MachineInfo, MachineStatus, NodeId, Outcome, State};
+
+const NODE: NodeId = 1;
+
+fn info() -> MachineInfo {
+    MachineInfo {
+        name: "solo".to_owned(),
+        address: "192.0.2.1:7443".parse().expect("address"),
+        arch: "aarch64".to_owned(),
+    }
+}
+
+fn issue(authority: &Authority) -> (Enrollment, Command) {
+    let enrollment = Enrollment::create(
+        EnrollmentKind::Machine,
+        authority.certificate().fingerprint(),
+        Vec::new(),
+        Duration::from_secs(600),
+    )
+    .expect("enrollment");
+    let command = Command::IssueEnrollment {
+        id: enrollment.id,
+        digest: enrollment.secret_digest(),
+        kind: EnrollmentKind::Machine,
+        expires_at: enrollment.expires_at,
+    };
+    (enrollment, command)
+}
+
+/// A network factory for a group of one, which has no peers to reach.
+struct NoPeers;
+
+/// A connection to a peer, which a group of one never makes.
+enum NoPeer {}
+
+impl RaftNetworkFactory<TypeConfig> for NoPeers {
+    type Network = NoPeer;
+
+    async fn new_client(&mut self, target: NodeId, _node: &MachineInfo) -> NoPeer {
+        panic!("a group of one has no peer to reach, but was asked for node {target}")
+    }
+}
+
+impl RaftNetworkV2<TypeConfig> for NoPeer {
+    type SnapshotData = Vec<u8>;
+
+    async fn append_entries(
+        &mut self,
+        _rpc: AppendEntriesRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        match *self {}
+    }
+
+    async fn vote(
+        &mut self,
+        _rpc: VoteRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        match *self {}
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        _vote: VoteOf<TypeConfig>,
+        _snapshot: SnapshotOf<TypeConfig, Vec<u8>>,
+        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        match *self {}
+    }
+}
+
+#[tokio::test]
+async fn a_single_node_raft_applies_writes_and_publishes_the_state() {
+    let (state_machine, mut published) = StateMachine::new();
+    let config = Arc::new(Config::default().validate().expect("config"));
+    let raft = Raft::new(NODE, config, NoPeers, LogStore::default(), state_machine)
+        .await
+        .expect("raft");
+    raft.initialize(BTreeMap::from([(NODE, info())]))
+        .await
+        .expect("initialize");
+
+    let authority = Authority::create().expect("authority");
+    let found = Command::Found {
+        authority: authority.clone(),
+        founder: NODE,
+        info: info(),
+    };
+    let (enrollment, issue) = issue(&authority);
+    let founded = raft.client_write(found).await.expect("write found");
+    let issued = raft.client_write(issue).await.expect("write issue");
+    assert_eq!(founded.data, Outcome::Applied);
+    assert_eq!(issued.data, Outcome::Applied);
+
+    let state = tokio::time::timeout(
+        Duration::from_secs(5),
+        published.wait_for(|state| state.enrollment(&enrollment.id).is_some()),
+    )
+    .await
+    .expect("published in time")
+    .expect("state machine alive")
+    .clone();
+    assert_eq!(
+        state.authority().map(Authority::certificate),
+        Some(authority.certificate())
+    );
+    assert_eq!(
+        state.machine(NODE).map(|record| record.status),
+        Some(MachineStatus::Up)
+    );
+    assert_eq!(state.voters(), &[NODE].into());
+    assert_eq!(state.replaced_voters(), None);
+
+    raft.shutdown().await.expect("shutdown");
+}
+
+fn entry(
+    index: u64,
+    payload: EntryPayload<Command, Membership<NodeId, MachineInfo>>,
+) -> EntryOf<TypeConfig> {
+    Entry {
+        log_id: LogId::new(
+            LeaderId {
+                term: 1,
+                node_id: NODE,
+            },
+            index,
+        ),
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_installs_into_a_fresh_state_machine_as_an_equal_state() {
+    let authority = Authority::create().expect("authority");
+    let (_, issue) = issue(&authority);
+    let entries = vec![
+        entry(
+            0,
+            EntryPayload::Membership(Membership::from(BTreeMap::from([(NODE, info())]))),
+        ),
+        entry(1, EntryPayload::Blank),
+        entry(
+            2,
+            EntryPayload::Normal(Command::Found {
+                authority,
+                founder: NODE,
+                info: info(),
+            }),
+        ),
+        entry(3, EntryPayload::Normal(issue)),
+    ];
+    let (mut source, source_state) = StateMachine::new();
+    source
+        .apply(stream::iter(
+            entries.into_iter().map(|entry| Ok((entry, None))),
+        ))
+        .await
+        .expect("apply");
+
+    let snapshot = source.build_snapshot().await.expect("snapshot");
+    let (mut fresh, mut fresh_state) = StateMachine::new();
+    fresh
+        .install_snapshot(&snapshot.meta, snapshot.snapshot.clone())
+        .await
+        .expect("install");
+
+    assert!(fresh_state.has_changed().expect("state machine alive"));
+    let installed = fresh_state.borrow_and_update().clone();
+    let original: Arc<State> = source_state.borrow().clone();
+    assert_eq!(
+        serde_json::to_value(&*installed).expect("installed json"),
+        serde_json::to_value(&*original).expect("original json")
+    );
+    assert_eq!(installed.voters(), &[NODE].into());
+    assert!(installed.authority().is_some());
+
+    let (applied, membership) = fresh.applied_state().await.expect("applied state");
+    assert_eq!(applied, snapshot.meta.last_log_id);
+    assert_eq!(membership, snapshot.meta.last_membership);
+    let current = fresh
+        .get_current_snapshot()
+        .await
+        .expect("current snapshot")
+        .expect("a snapshot");
+    assert_eq!(current.meta, snapshot.meta);
+}
