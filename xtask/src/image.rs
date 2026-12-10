@@ -54,6 +54,7 @@ impl Arch {
 }
 
 /// The files `cargo xtask image` produces for one CPU type.
+#[derive(Clone)]
 pub(crate) struct ImagePaths {
     pub(crate) kernel: PathBuf,
     pub(crate) initramfs: PathBuf,

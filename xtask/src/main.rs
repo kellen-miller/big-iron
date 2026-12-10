@@ -32,7 +32,7 @@ enum Task {
         #[arg(long, value_enum, default_value_t = ImageArch::All)]
         arch: ImageArch,
     },
-    /// Build both images, boot an ARM and an Intel virtual machine, and check both report ready.
+    /// Build both images and `bi`, and form a mainframe of three virtual machines of two CPU types.
     Acceptance,
 }
 
