@@ -30,7 +30,7 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const VALIDITY: Duration = Duration::from_secs(3652 * 24 * 60 * 60);
 
 /// What a certificate holder is.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Machine { node: u64 },
     Operator { name: String },
@@ -69,7 +69,8 @@ pub fn is_operator_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// The DER bytes of the authority's self-signed certificate.
+/// The DER bytes of the authority's self-signed certificate. Serialized, as part of an
+/// [`Identity`] in the operator's file, as URL-safe base64.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AuthorityCertificate(#[serde(with = "crate::base64url")] pub(crate) Vec<u8>);
@@ -93,7 +94,8 @@ impl fmt::Debug for AuthorityCertificate {
 }
 
 /// The SHA-256 of the authority's certificate. A machine prints it when it founds a mainframe.
-/// Its one text form, also in JSON, is 64 lowercase hex digits; reading accepts either case.
+/// Its one text form, also in the operator's file and the status `bi` prints, is 64 lowercase hex
+/// digits; reading accepts either case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AuthorityFingerprint(pub(crate) [u8; 32]);
 
@@ -125,9 +127,8 @@ impl<'de> Deserialize<'de> for AuthorityFingerprint {
 
 /// A raw ML-DSA-65 public key, exactly 1952 bytes. A joiner sends this instead of a signing
 /// request; a certificate for a key the sender does not hold is useless to it.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PublicKey(#[serde(with = "crate::base64url")] pub(crate) [u8; PUBLIC_KEY_LEN]);
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicKey(pub(crate) [u8; PUBLIC_KEY_LEN]);
 
 impl PublicKey {
     /// The SHA-256 of the key, which the mainframe records when it admits the key.
@@ -157,8 +158,8 @@ impl PublicKeyData for BareKey<'_> {
     }
 }
 
-/// The SHA-256 of a public key: the key's fingerprint. Its one text form, also in JSON, is 64
-/// lowercase hex digits; reading accepts either case. Its first 100 bits are the key's join code.
+/// The SHA-256 of a public key: the key's fingerprint. Its one text form is 64 lowercase hex
+/// digits; reading accepts either case. Its first 100 bits are the key's join code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyDigest(pub(crate) [u8; 32]);
 
@@ -176,19 +177,8 @@ impl FromStr for KeyDigest {
     }
 }
 
-impl Serialize for KeyDigest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for KeyDigest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserialize_text(deserializer)
-    }
-}
-
-/// The DER bytes of a certificate the authority issued.
+/// The DER bytes of a certificate the authority issued. Serialized, as part of an [`Identity`] in
+/// the operator's file, as URL-safe base64.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct IssuedCertificate(#[serde(with = "crate::base64url")] pub(crate) Vec<u8>);
@@ -205,7 +195,9 @@ impl fmt::Debug for IssuedCertificate {
     }
 }
 
-/// An ML-DSA-65 private key in PKCS#8 form. Its `Debug` output never includes the bytes.
+/// An ML-DSA-65 private key in PKCS#8 form. Its `Debug` output never includes the bytes. It is
+/// serialized, as URL-safe base64, only as the key of a [`PendingIdentity`] or an [`Identity`] in
+/// the operator's file.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct PrivateKey(#[serde(with = "crate::base64url")] pub(crate) Vec<u8>);
@@ -277,7 +269,7 @@ fn authority_params() -> Result<CertificateParams, IdentityError> {
 
 /// The mainframe's certificate authority: its certificate and its private key. It is stored in
 /// the replicated state, so every machine can issue certificates.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Authority {
     pub(crate) certificate: AuthorityCertificate,
     pub(crate) key: PrivateKey,

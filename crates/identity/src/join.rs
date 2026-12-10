@@ -5,9 +5,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-use crate::{AuthorityFingerprint, IdentityError, KeyDigest, deserialize_text};
+use crate::{AuthorityFingerprint, IdentityError, KeyDigest};
 
 /// The most endpoints one join address lists.
 const MOST_ENDPOINTS: usize = 8;
@@ -85,8 +83,8 @@ impl FromStr for JoinAddress {
 }
 
 /// The first 100 bits of a key's fingerprint. A joining machine shows it on its console and an
-/// operator types it to commission the machine. Its one text form, also in JSON, is 20 symbols of
-/// Crockford base32 in upper case, in groups of four joined by `-`: `K7QF-2M9X-PTRA-4WZC-81DN`.
+/// operator types it to commission the machine. Its one text form is 20 symbols of Crockford
+/// base32 in upper case, in groups of four joined by `-`: `K7QF-2M9X-PTRA-4WZC-81DN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JoinCode(pub(crate) u128);
 
@@ -154,17 +152,5 @@ impl FromStr for JoinCode {
         }
 
         Ok(JoinCode(value))
-    }
-}
-
-impl Serialize for JoinCode {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for JoinCode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserialize_text(deserializer)
     }
 }

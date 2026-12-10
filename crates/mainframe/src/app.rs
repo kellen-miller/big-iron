@@ -4,18 +4,17 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const LONGEST_APP_NAME: usize = 63;
 
 /// An app's name: 1 to 63 lowercase ASCII letters, digits and `-`, starting with a letter. It is
-/// checked when it is built and when it is read from JSON, so every `AppName` follows the rule.
-/// Names sort in byte order, which is the order the placement policy takes apps in.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+/// checked whenever it is built, so every `AppName` follows the rule. Names sort in byte order,
+/// which is the order the placement policy takes apps in. It is serialized as its text, for the
+/// status `bi` prints.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(into = "String")]
 pub struct AppName(String);
 
 impl AppName {
@@ -79,7 +78,7 @@ impl std::error::Error for InvalidAppName {}
 
 /// An app's WebAssembly component and its SHA-256 digest. The bytes are shared: a clone points at
 /// the same bytes, so publishing a new copy of the state does not copy any component. The digest
-/// is computed once, when the component is built or read from JSON. In JSON it is base64 text.
+/// is computed once, when the component is built.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Component {
     bytes: Arc<[u8]>,
@@ -152,22 +151,6 @@ impl fmt::Debug for Component {
             .field("len", &self.bytes.len())
             .field("digest", &self.digest_hex())
             .finish()
-    }
-}
-
-impl Serialize for Component {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(&self.bytes))
-    }
-}
-
-impl<'de> Deserialize<'de> for Component {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Component, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        let bytes = STANDARD
-            .decode(text)
-            .map_err(<D::Error as serde::de::Error>::custom)?;
-        Ok(Component::new(bytes))
     }
 }
 

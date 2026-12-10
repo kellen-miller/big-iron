@@ -16,19 +16,20 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bi::Operator;
+use bi::{Operator, OperatorError};
 use big_iron::machine::{Machine, MachineError};
 use big_iron::transport::{
-    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Listener, Route, RouteTable,
-    Services, json_response,
+    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Listener, RouteTable, Services,
 };
 use big_iron_identity::{Authority, JoinAddress, PendingIdentity, Role};
 use big_iron_mainframe::api::{JoinRequest, JoinResponse, Joined, MainframeStatus};
 use big_iron_mainframe::{Claim, MachineStatus, NodeId, State};
-use big_iron_proto::connect::bigiron::v1::{JOIN_SERVICE_JOIN_SPEC, JoinService};
+use big_iron_proto::connect::bigiron::v1::{
+    JOIN_SERVICE_JOIN_SPEC, JoinService, OPERATOR_SERVICE_GET_STATUS_SPEC, OperatorService,
+};
 use big_iron_proto::generated::bigiron::v1 as proto;
 use connectrpc::{
-    ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
+    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
 };
 use formation::{
     Formation, OPERATOR, TestResult, form, form_on, free_port, hello_component, join, scratch,
@@ -58,6 +59,8 @@ const SETTLED_WITHIN: Duration = Duration::from_secs(60);
 const ELECTION_WATCH: Duration = Duration::from_secs(20);
 /// The longest one request may take, from connecting to the end of the body.
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+/// What a stand-in answers a method it does not list, which the gate never lets through.
+const NOT_LISTED: &str = "the stand-in serves only GetStatus";
 const POLL: Duration = Duration::from_millis(200);
 /// The header that names the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
@@ -396,13 +399,15 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
     )
     .await?;
 
-    // Twice, and a name no machine has: each refused with a sentence that says why.
+    // Twice, and a name no machine has: each refused with a sentence that says why. The first is
+    // the mainframe's rejection, the second a name it does not know.
     let again = on_others
         .decommission(&retired)
         .await
         .err()
         .ok_or("a second decommission is refused")?;
     assert!(again.to_string().contains("is already down"), "{again}");
+    assert!(matches!(again, OperatorError::Rejected(_)), "{again:?}");
     let unknown = on_others
         .decommission("nobody")
         .await
@@ -413,6 +418,16 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
             .to_string()
             .contains("there is no machine named nobody"),
         "{unknown}"
+    );
+    assert!(
+        matches!(
+            unknown,
+            OperatorError::Refused {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ),
+        "{unknown:?}"
     );
 
     for machine in machines.into_iter().flatten() {
@@ -497,9 +512,50 @@ impl JoinService for StandInJoin {
     }
 }
 
+/// The stand-in's `OperatorService`: `GetStatus` answers with `answer`. It is the only method
+/// listed, so the gate never lets the others through.
+struct StandInStatus {
+    answer: proto::GetStatusResponse,
+}
+
+impl OperatorService for StandInStatus {
+    async fn get_status<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::GetStatusRequest>,
+    ) -> ServiceResult<impl Encodable<proto::GetStatusResponse> + Send + use<'a>> {
+        Response::ok(self.answer.clone())
+    }
+
+    async fn commission<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::CommissionRequest>,
+    ) -> ServiceResult<impl Encodable<proto::CommissionResponse> + Send + use<'a>> {
+        Err::<Response<proto::CommissionResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
+    }
+
+    async fn deploy<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::DeployRequest>,
+    ) -> ServiceResult<impl Encodable<proto::DeployResponse> + Send + use<'a>> {
+        Err::<Response<proto::DeployResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
+    }
+
+    async fn decommission<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::DecommissionRequest>,
+    ) -> ServiceResult<impl Encodable<proto::DecommissionResponse> + Send + use<'a>> {
+        Err::<Response<proto::DecommissionResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
+    }
+}
+
 /// A stand-in for a machine of the mainframe of `authority`, on loopback: it gives an operator
-/// key its certificate on `JoinService/Join` and answers `/api/status` with an empty status that
-/// names `leader` and says `connected`. It runs no consensus, so a test can choose what it says.
+/// key its certificate on `JoinService/Join` and answers `OperatorService/GetStatus` with an
+/// empty status that names `leader` and says `connected`. It runs no consensus, so a test can
+/// choose what it says.
 async fn stand_in(
     authority: &Arc<Authority>,
     node: NodeId,
@@ -517,34 +573,36 @@ async fn stand_in(
     let join = Arc::new(StandInJoin {
         authority: Arc::clone(authority),
     });
-    let services = Services::new().add(
-        join,
-        &[GrpcMethod::new(
-            JOIN_SERVICE_JOIN_SPEC.procedure,
-            Access::Anyone,
-            DEFAULT_MESSAGE_LIMIT,
-        )],
-    );
-
     let answer = MainframeStatus {
         status: State::default().status(),
         leader: Some(leader.to_owned()),
         authority: authority.certificate().fingerprint(),
         connected,
     };
-    let status = Route::new(
-        "/api/status",
-        Access::OperatorOnly,
-        0,
-        move |_caller, _request| {
-            let answer = answer.clone();
-            async move { json_response(StatusCode::OK, &answer) }
-        },
-    );
+    let status = Arc::new(StandInStatus {
+        answer: proto::GetStatusResponse::try_from(answer)?,
+    });
+    let services = Services::new()
+        .add(
+            join,
+            &[GrpcMethod::new(
+                JOIN_SERVICE_JOIN_SPEC.procedure,
+                Access::Anyone,
+                DEFAULT_MESSAGE_LIMIT,
+            )],
+        )
+        .add(
+            status,
+            &[GrpcMethod::new(
+                OPERATOR_SERVICE_GET_STATUS_SPEC.procedure,
+                Access::OperatorOnly,
+                DEFAULT_MESSAGE_LIMIT,
+            )],
+        );
 
     let bound = BoundListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let table = RouteTable {
-        routes: vec![status],
+        routes: Vec::new(),
         services,
     };
     Ok(bound.serve(&identity, table)?)

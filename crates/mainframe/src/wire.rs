@@ -106,8 +106,8 @@ fn port(field: &'static str, value: u32) -> Result<u16, WireError> {
     })
 }
 
-/// The one way an `AppName` is built, as when the state is read from JSON: every `AppName` the
-/// leader held follows the rule, so this refuses only a name no leader could have written.
+/// The one way an `AppName` is built, with its rule: every `AppName` the leader held follows the
+/// rule, so this refuses only a name no leader could have written.
 fn app_name(field: &'static str, name: String) -> Result<AppName, WireError> {
     AppName::try_from(name).map_err(|_| WireError {
         field,
@@ -352,8 +352,8 @@ impl From<AppRecord> for proto::AppRecord {
     }
 }
 
-/// The component is rebuilt with [`Component::new`], as when the state is read from JSON, which
-/// takes any bytes and computes their digest again.
+/// The component is rebuilt with [`Component::new`], which takes any bytes and computes their
+/// digest again.
 impl TryFrom<proto::AppRecord> for AppRecord {
     type Error = WireError;
 

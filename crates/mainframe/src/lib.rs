@@ -2,7 +2,8 @@
 //! commands that can change the state, applies them deterministically, and provides the storage
 //! `openraft` needs. It contains the placement, membership and failure policies as pure
 //! functions, and does no networking. [`api`] holds the requests and answers that travel between
-//! a machine and its callers.
+//! a machine and its callers, and [`wire`] converts them, and everything replicated, to and from
+//! protobuf.
 
 pub mod api;
 mod app;
@@ -20,6 +21,6 @@ pub use raft::{LogStore, RaftMessage, StateMachine, TypeConfig};
 pub use state::{
     APPS_BUDGET, AppRecord, AppStatusLine, COMPONENT_LIMIT, Claim, Command, InvalidInfo,
     MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus, MachineStatusLine, NodeId,
-    OVER_BUDGET, OperatorGrant, Outcome, State, Status, StorageStatus,
+    OperatorGrant, Outcome, State, Status, StorageStatus,
 };
 pub use wire::{WireError, WireFault};

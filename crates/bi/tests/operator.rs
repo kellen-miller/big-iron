@@ -12,11 +12,11 @@ use std::time::Duration;
 use bi::Operator;
 use big_iron_identity::{JoinAddress, KeyDigest, PendingIdentity};
 use big_iron_mainframe::OperatorGrant;
-use big_iron_mainframe::api::MainframeStatus;
 use formation::{
     OPERATOR, TestResult, all_up_and_voting, form, found, free_port, hello_component, scratch,
     wait_status,
 };
+use serde_json::Value;
 
 /// An address on loopback where nothing listens.
 fn nothing_listens() -> TestResult<SocketAddr> {
@@ -162,6 +162,95 @@ async fn the_operator_file_keeps_its_key_until_the_founder_answers() -> TestResu
     Ok(())
 }
 
+/// The keys of a JSON object, sorted.
+fn keys(value: &Value) -> TestResult<Vec<String>> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .ok_or_else(|| format!("not an object: {value}"))?
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_json_keeps_its_keys() -> TestResult {
+    let formation = form("status-json").await?;
+    let port = free_port()?;
+    formation
+        .operator
+        .deploy("hello", port, std::fs::read(hello_component()?)?)
+        .await?;
+    wait_status(
+        &formation.operator,
+        Duration::from_secs(20),
+        "hello placed",
+        |status| {
+            status
+                .status
+                .apps
+                .iter()
+                .any(|line| line.placed_on.is_some())
+        },
+    )
+    .await?;
+
+    let json = succeeds(&formation.path, &["mainframe", "status", "--json"]).await?;
+    assert_eq!(json.lines().count(), 1);
+    let status: Value = serde_json::from_str(&json)?;
+    assert_eq!(
+        keys(&status)?,
+        [
+            "apps",
+            "authority",
+            "connected",
+            "leader",
+            "machines",
+            "storage",
+            "voters"
+        ]
+    );
+    assert!(status["authority"].is_string());
+    assert!(status["connected"].is_boolean());
+    assert!(status["leader"].is_string());
+    assert_eq!(keys(&status["storage"])?, ["budget", "used"], "{status}");
+    assert!(status["storage"]["used"].is_u64());
+    assert!(status["storage"]["budget"].is_u64());
+
+    let voters = status["voters"].as_array().ok_or("voters is a list")?;
+    assert_eq!(voters.len(), 3);
+    assert!(voters.iter().all(Value::is_u64));
+
+    let machines = status["machines"].as_array().ok_or("machines is a list")?;
+    assert_eq!(machines.len(), 3);
+    for machine in machines {
+        assert_eq!(
+            keys(machine)?,
+            ["address", "arch", "name", "node", "status", "voter"]
+        );
+        assert!(machine["node"].is_u64());
+        assert!(machine["address"].is_string());
+        assert_eq!(machine["status"], "Up");
+        assert_eq!(machine["voter"], true);
+    }
+
+    let apps = status["apps"].as_array().ok_or("apps is a list")?;
+    assert_eq!(apps.len(), 1);
+    let app = &apps[0];
+    assert_eq!(keys(app)?, ["digest", "name", "placed_on", "port"]);
+    assert_eq!(app["name"], "hello");
+    assert_eq!(app["port"], port);
+    assert!(app["placed_on"].is_string());
+    assert_eq!(app["digest"].as_str().map(str::len), Some(64));
+
+    for machine in formation.machines {
+        machine.stop().await;
+    }
+
+    Ok(())
+}
+
 /// Runs the built `bi` with `--config <config>` and `arguments`, off the async workers.
 async fn bi(config: &Path, arguments: &[&str]) -> TestResult<Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bi"));
@@ -219,9 +308,9 @@ async fn bi_manages_a_mainframe_from_the_command_line() -> TestResult {
 
     let json = succeeds(&config, &["mainframe", "status", "--json"]).await?;
     assert_eq!(json.lines().count(), 1);
-    let status: MainframeStatus = serde_json::from_str(&json)?;
-    assert_eq!(status.status.machines.len(), 1);
-    assert_eq!(status.leader.as_deref(), Some("first"));
+    let status: Value = serde_json::from_str(&json)?;
+    assert_eq!(status["machines"].as_array().map(Vec::len), Some(1));
+    assert_eq!(status["leader"], "first");
     let table = succeeds(&config, &["mainframe", "status"]).await?;
     assert!(
         table.starts_with("MAINFRAME  1 machine up, 1 voter, leader first\n"),
@@ -242,8 +331,8 @@ async fn bi_manages_a_mainframe_from_the_command_line() -> TestResult {
         ["--endpoint", endpoint, "mainframe", "status", "--json"],
         ["mainframe", "status", "--json", "--endpoint", endpoint],
     ] {
-        let status: MainframeStatus = serde_json::from_str(&succeeds(&config, &arguments).await?)?;
-        assert_eq!(status.authority, address.authority);
+        let status: Value = serde_json::from_str(&succeeds(&config, &arguments).await?)?;
+        assert_eq!(status["authority"], address.authority.to_string());
     }
 
     // A code as a person might type it: lower case, without dashes.
@@ -282,15 +371,15 @@ async fn bi_manages_a_mainframe_from_the_command_line() -> TestResult {
     let port = free_port()?.to_string();
     let deployed = succeeds(&config, &["deploy", "hello", component, "--port", &port]).await?;
     assert_eq!(deployed, format!("deployed hello on port {port}\n"));
-    let status: MainframeStatus =
+    let status: Value =
         serde_json::from_str(&succeeds(&config, &["mainframe", "status", "--json"]).await?)?;
-    let apps: Vec<(&str, String)> = status
-        .status
-        .apps
+    let apps: Vec<(String, String)> = status["apps"]
+        .as_array()
+        .ok_or("apps is a list")?
         .iter()
-        .map(|line| (line.name.as_str(), line.port.to_string()))
+        .map(|line| (line["name"].to_string(), line["port"].to_string()))
         .collect();
-    assert_eq!(apps, [("hello", port.clone())]);
+    assert_eq!(apps, [("\"hello\"".to_owned(), port.clone())]);
     let table = succeeds(&config, &["mainframe", "status"]).await?;
     assert!(table.contains("\nAPP    PORT"), "{table}");
     assert!(table.contains("\nSTORAGE  "), "{table}");

@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use big_iron_identity::{Authority, JoinCode, KeyDigest, is_operator_name};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::app::{AppName, Component};
 
@@ -22,16 +22,15 @@ pub const COMPONENT_LIMIT: usize = 16 * 1024 * 1024;
 /// The most bytes the components of all apps may take together. Every machine holds the whole
 /// state in memory and every deploy travels to every machine, so the total is bounded.
 pub const APPS_BUDGET: usize = 32 * 1024 * 1024;
-/// How the reason of a deploy rejected for [`APPS_BUDGET`] begins, so a caller can tell it from
-/// the other rejections.
-pub const OVER_BUDGET: &str = "over the storage budget for apps";
+/// How the reason of a deploy rejected for [`APPS_BUDGET`] begins.
+pub(crate) const OVER_BUDGET: &str = "over the storage budget for apps";
 /// The port a machine serves the mainframe on, which no app may take.
 const MAINFRAME_PORT: u16 = 7443;
 /// Ports below this are not offered to apps.
 const FIRST_APP_PORT: u16 = 1024;
 
 /// What a machine tells the mainframe about itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineInfo {
     pub name: String,
     /// Where the machine serves the mainframe.
@@ -95,7 +94,7 @@ impl fmt::Display for InvalidInfo {
 impl std::error::Error for InvalidInfo {}
 
 /// Where a machine stands in the mainframe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum MachineStatus {
     /// Registered, not yet a member of the consensus group.
     Joining,
@@ -106,7 +105,7 @@ pub enum MachineStatus {
 }
 
 /// What a key asks to be admitted as, and what it was admitted as.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Claim {
     Machine { node: NodeId, info: MachineInfo },
     Operator { name: String },
@@ -114,7 +113,7 @@ pub enum Claim {
 
 /// The first operator, named when the mainframe is founded: their name and the fingerprint of
 /// the key they made.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperatorGrant {
     pub name: String,
     pub key: KeyDigest,
@@ -122,7 +121,7 @@ pub struct OperatorGrant {
 
 /// A change to the replicated state. Every machine applies the same commands in the same order.
 /// Times are seconds since the Unix epoch, read by the machine that proposes the command.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub enum Command {
     /// Creates the mainframe: stores its authority, registers the founding machine and admits
     /// the first operator's key.
@@ -171,7 +170,7 @@ impl fmt::Display for Command {
 }
 
 /// What applying a command did.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Applied,
     /// Nothing changed.
@@ -189,14 +188,14 @@ impl Outcome {
 }
 
 /// A registered machine.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineRecord {
     pub info: MachineInfo,
     pub status: MachineStatus,
 }
 
 /// A deployed app.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppRecord {
     pub port: u16,
     pub component: Component,
@@ -204,8 +203,8 @@ pub struct AppRecord {
 
 /// What `bi mainframe status` shows. It never contains the authority key, a key fingerprint, a
 /// join code or component bytes. It describes what the mainframe intends: whether a unit has
-/// actually loaded on its machine is not part of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// actually loaded on its machine is not part of it. `bi mainframe status --json` prints it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Status {
     /// Sorted by name, then node id.
     pub machines: Vec<MachineStatusLine>,
@@ -217,7 +216,7 @@ pub struct Status {
 }
 
 /// One app in [`Status`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AppStatusLine {
     pub name: AppName,
     pub port: u16,
@@ -228,7 +227,7 @@ pub struct AppStatusLine {
 }
 
 /// How much of [`APPS_BUDGET`] the components use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct StorageStatus {
     /// Bytes of all components together.
     pub used: u64,
@@ -236,7 +235,7 @@ pub struct StorageStatus {
 }
 
 /// One machine in [`Status`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MachineStatusLine {
     pub node: NodeId,
     pub name: String,
@@ -250,7 +249,7 @@ pub struct MachineStatusLine {
 /// The replicated state. Every machine holds an equal copy, changed only by [`State::apply`] and
 /// [`State::set_membership`] as the log is applied in order. The fields are visible to the crate
 /// only so `wire` can rebuild exactly what a snapshot held.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct State {
     pub(crate) authority: Option<Authority>,
     /// The expiry of each commissioned code.

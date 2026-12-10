@@ -3,11 +3,10 @@
 //!
 //! Everything travels over TLS 1.3 and HTTP/2 with the settings from `big_iron_identity`. The
 //! route table has two kinds of entries. A raw [`Route`] names a path, who may call it, how large
-//! a body it accepts and which handler serves it; its requests and answers are JSON, or pass
-//! through as they are for app requests one machine forwards to another with
-//! [`Peers::forward`]. A [`GrpcMethod`] names the full path of a gRPC method of a service in
-//! [`Services`], who may call it and how large a message it accepts. [`gate`] is the only place
-//! that applies either.
+//! a body it accepts and which handler serves it; its requests and answers pass through as they
+//! are, as app requests one machine forwards to another with [`Peers::forward`] do. A
+//! [`GrpcMethod`] names the full path of a gRPC method of a service in [`Services`], who may call
+//! it and how large a message it accepts. [`gate`] is the only place that applies either.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -24,7 +23,7 @@ use big_iron_proto::connect::bigiron::v1::ConsensusServiceClient;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{ConnectRpcService, DeadlinePolicy, Limits, Protocol, Router, ServiceRegister};
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http2::SendRequest;
 use hyper::header::{
@@ -34,8 +33,6 @@ use hyper::http::{HeaderMap, Uri};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::client::TlsStream;
@@ -106,8 +103,8 @@ pub type RequestBody = Limited<Incoming>;
 /// The error type of a response body.
 pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A response body: a JSON document, a gRPC answer, or a stream a route passes through, such as a
-/// unit's answer.
+/// A response body: a gRPC answer, a stream a route passes through, such as a unit's answer, or
+/// a short text.
 pub type ResponseBody = UnsyncBoxBody<Bytes, BodyError>;
 
 /// A request body sent to another machine: a request passed through as it arrives.
@@ -471,11 +468,11 @@ async fn serve_connection(tcp: TcpStream, acceptor: TlsAcceptor, gate_table: Arc
 /// its extensions, only when the path is exactly a listed method with no query (404 otherwise),
 /// the method admits the caller (403), the request is a POST (405), and it is plain gRPC: a
 /// `content-type` of `application/grpc` or `application/grpc+proto`, and no `grpc-encoding` but
-/// `identity` (415). Every refusal has an empty body.
+/// `identity` (415).
 ///
 /// Any other path is a raw route: one that no route matches gets 404, a caller the route does not
 /// admit gets 403, and otherwise the body is limited to the route's size and the request goes to
-/// the route's handler.
+/// the route's handler. Every refusal of the gate has an empty body.
 async fn gate(
     gate_table: &Gate,
     caller: Caller,
@@ -485,14 +482,14 @@ async fn gate(
     if path.starts_with(GRPC_PREFIX) {
         let listed = gate_table.methods.iter().find(|method| method.path == path);
         let Some(method) = listed.filter(|_| request.uri().query().is_none()) else {
-            return empty_refusal(StatusCode::NOT_FOUND);
+            return refusal(StatusCode::NOT_FOUND);
         };
         if !method.access.admits(&caller) {
-            return empty_refusal(StatusCode::FORBIDDEN);
+            return refusal(StatusCode::FORBIDDEN);
         }
 
         if request.method() != Method::POST {
-            return empty_refusal(StatusCode::METHOD_NOT_ALLOWED);
+            return refusal(StatusCode::METHOD_NOT_ALLOWED);
         }
 
         let headers = request.headers();
@@ -506,7 +503,7 @@ async fn gate(
             .iter()
             .all(|encoding| encoding == "identity");
         if !(plain_grpc && uncompressed) {
-            return empty_refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            return refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
 
         request.extensions_mut().insert(caller);
@@ -518,86 +515,20 @@ async fn gate(
     }
 
     let Some(route) = gate_table.routes.iter().find(|route| route.matches(path)) else {
-        return refusal(StatusCode::NOT_FOUND, "no such route");
+        return refusal(StatusCode::NOT_FOUND);
     };
     if !route.access.admits(&caller) {
-        return refusal(StatusCode::FORBIDDEN, "this caller may not use this route");
+        return refusal(StatusCode::FORBIDDEN);
     }
 
     let request = request.map(|body| Limited::new(body, route.limit));
     (route.handler)(caller, request).await
 }
 
-/// The gate's answer to a gRPC call it does not let through: the status alone.
-fn empty_refusal(status: StatusCode) -> Response<ResponseBody> {
+/// The gate's answer to a request it does not let through: the status alone.
+fn refusal(status: StatusCode) -> Response<ResponseBody> {
     let mut response = Response::new(full_body(Vec::new()));
     *response.status_mut() = status;
-    response
-}
-
-/// Reads a JSON request body. The error is the response to send: 413 when the body is larger
-/// than the route allows, 400 when it cannot be read or is not the expected JSON.
-///
-/// # Errors
-///
-/// Returns the refusal described above.
-pub async fn read_json<T: DeserializeOwned>(
-    request: Request<RequestBody>,
-) -> Result<T, Response<ResponseBody>> {
-    let bytes = match request.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(error) if error.is::<LengthLimitError>() => {
-            return Err(refusal(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "the request body is too large for this route",
-            ));
-        }
-
-        Err(error) => {
-            return Err(refusal(
-                StatusCode::BAD_REQUEST,
-                &format!("could not read the request body: {error}"),
-            ));
-        }
-    };
-    serde_json::from_slice(&bytes).map_err(|error| {
-        refusal(
-            StatusCode::BAD_REQUEST,
-            &format!("the request body is not the expected JSON: {error}"),
-        )
-    })
-}
-
-/// A response carrying `value` as JSON.
-pub fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response<ResponseBody> {
-    match serde_json::to_vec(value) {
-        Ok(bytes) => {
-            let mut response = Response::new(full_body(bytes));
-            *response.status_mut() = status;
-            response.headers_mut().insert(
-                CONTENT_TYPE,
-                hyper::header::HeaderValue::from_static("application/json"),
-            );
-            response
-        }
-
-        Err(error) => refusal(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("could not encode the response: {error}"),
-        ),
-    }
-}
-
-/// A refusal with `status` and a message the caller can show.
-#[must_use]
-pub fn refusal(status: StatusCode, message: &str) -> Response<ResponseBody> {
-    let body = serde_json::json!({ "error": message }).to_string();
-    let mut response = Response::new(full_body(body.into_bytes()));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
-    );
     response
 }
 

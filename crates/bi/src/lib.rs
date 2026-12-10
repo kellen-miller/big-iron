@@ -4,36 +4,38 @@
 //! Nothing secret passes between the operator and the mainframe. [`Operator::init`] makes the
 //! operator's key and returns the grant the founder is started with; [`Operator::connect`] then
 //! collects the operator's certificate with the gRPC method `bigiron.v1.JoinService/Join`; every
-//! later call uses that certificate with mutual TLS. Everything the operator holds lives in one
-//! operator file.
+//! later call is a method of `bigiron.v1.OperatorService` with that certificate and mutual TLS.
+//! Everything the operator holds lives in one operator file.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use big_iron_identity::{
     AuthorityFingerprint, Identity, IdentityError, JoinAddress, JoinCode, PendingIdentity,
     is_operator_name, join_tls,
 };
 use big_iron_mainframe::api::{
-    CommissionRequest, Commissioned, DeployRequest, JoinRequest, JoinResponse, MainframeStatus,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
+    JoinResponse, MainframeStatus,
 };
-use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome};
-use connectrpc::ErrorCode;
-use serde::de::DeserializeOwned;
-use tokio_rustls::rustls::ClientConfig;
+use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome, WireError};
+use big_iron_proto::connect::bigiron::v1::{JoinServiceClient, OperatorServiceClient};
+use big_iron_proto::generated::bigiron::v1 as proto;
+use connectrpc::client::{CallOptions, SharedHttp2Connection};
+use connectrpc::{ConnectError, ErrorCode};
 
 mod client;
 mod file;
 
+use client::Dialer;
 use file::OperatorFile;
 
 /// The most endpoints one join address lists.
 const MOST_ENDPOINTS: usize = 8;
-const STATUS_PATH: &str = "/api/status";
-const COMMISSIONS_PATH: &str = "/api/commissions";
-const APPS_PATH: &str = "/api/apps";
-const MACHINES_PATH: &str = "/api/machines/";
+
+/// The client of one machine's `OperatorService`.
+type OperatorClient = OperatorServiceClient<SharedHttp2Connection>;
 
 /// Why an operator action failed. Every message is one plain sentence for a person.
 #[derive(Debug, thiserror::Error)]
@@ -73,9 +75,14 @@ pub enum OperatorError {
     /// Every machine that answered could not serve the request now, such as without a leader.
     #[error("the mainframe could not answer: {0}")]
     Unavailable(String),
-    /// A machine refused the request (a 4xx answer), with the text of its refusal.
+    /// The mainframe said no, with its reason: a command's rejected outcome, or a key it has not
+    /// admitted. Asking another machine would not change it.
     #[error("refused: {0}")]
-    Refused(String),
+    Rejected(String),
+    /// A machine refused the call with `code`, such as `InvalidArgument` for a request that breaks
+    /// a rule or `NotFound` for a machine no one has, with the text of its refusal.
+    #[error("refused: {message}")]
+    Refused { code: ErrorCode, message: String },
     #[error("the machine at {endpoint} gave an unreadable answer: {reason}")]
     Answer {
         endpoint: SocketAddr,
@@ -87,13 +94,14 @@ pub enum OperatorError {
     Identity(#[from] IdentityError),
 }
 
-/// A connected operator: the certificate's TLS settings, the authority's fingerprint and the
-/// addresses at which it reaches the mainframe.
+/// A connected operator: the authority's fingerprint, and a client of `OperatorService` with the
+/// certificate's TLS settings for each address at which it reaches the mainframe.
 pub struct Operator {
     name: String,
     authority: AuthorityFingerprint,
-    endpoints: Vec<SocketAddr>,
-    tls: Arc<ClientConfig>,
+    dialer: Dialer,
+    /// In the order they are asked.
+    clients: Vec<(SocketAddr, OperatorClient)>,
 }
 
 impl Operator {
@@ -169,7 +177,7 @@ impl Operator {
         let (name, key) = match file {
             OperatorFile::Waiting { name, key } => (name, key),
             OperatorFile::Connected { name, identity, .. } => {
-                let operator = Operator::connected(name.clone(), &identity, endpoints.clone())?;
+                let operator = Operator::connected(name.clone(), &identity, &endpoints)?;
                 if operator.authority != address.authority {
                     return Err(OperatorError::OtherMainframe {
                         path: path.to_owned(),
@@ -187,30 +195,45 @@ impl Operator {
 
         // The pinned settings accept only a machine of the mainframe with this authority, so the
         // key and name go to nobody else.
-        let request = JoinRequest {
+        let request = proto::JoinRequest::from(JoinRequest {
             key: key.public_key(),
             claim: Claim::Operator { name: name.clone() },
-        };
-        let answer = client::join(&join_tls(&address.authority)?, &endpoints, request).await?;
-        let joined = match answer {
-            Ok(JoinResponse::Joined(joined)) => joined,
-            Ok(JoinResponse::Waiting(_)) => {
-                return Err(OperatorError::Refused(
+        });
+        let clients = Dialer::new(join_tls(&address.authority)?)?
+            .clients(endpoints.iter().copied(), JoinServiceClient::new);
+        let (endpoint, answer) = client::first_answer(&clients, |client, options| {
+            let request = request.clone();
+            async move {
+                let answer = client.join_with_options(request, options).await?;
+                Ok(answer.into_owned())
+            }
+        })
+        .await?;
+        let joined = match answer.map(JoinResponse::try_from) {
+            Ok(Ok(JoinResponse::Joined(joined))) => joined,
+            Ok(Ok(JoinResponse::Waiting(_))) => {
+                return Err(OperatorError::Rejected(
                     "the mainframe has not admitted this operator key".to_owned(),
                 ));
             }
 
+            Ok(Err(error)) => return Err(unreadable(endpoint, error)),
             Err(refused) if refused.code == ErrorCode::PermissionDenied => {
                 return Err(OperatorError::NotThisOperator {
                     expected: format!("{name}:{}", key.public_key().digest()),
                 });
             }
 
-            Err(refused) => return Err(OperatorError::Refused(refused.to_string())),
+            Err(refused) => {
+                return Err(OperatorError::Refused {
+                    code: refused.code,
+                    message: refused.to_string(),
+                });
+            }
         };
 
         let identity = (*key).complete(joined.certificate, joined.authority, &address.authority)?;
-        let operator = Operator::connected(name.clone(), &identity, endpoints.clone())?;
+        let operator = Operator::connected(name.clone(), &identity, &endpoints)?;
         OperatorFile::connected(name, endpoints, identity).write(path)?;
         Ok(operator)
     }
@@ -233,7 +256,7 @@ impl Operator {
                 endpoints,
                 identity,
                 ..
-            }) => Operator::connected(name, &identity, endpoints),
+            }) => Operator::connected(name, &identity, &endpoints),
         }
     }
 
@@ -241,13 +264,14 @@ impl Operator {
     fn connected(
         name: String,
         identity: &Identity,
-        endpoints: Vec<SocketAddr>,
+        endpoints: &[SocketAddr],
     ) -> Result<Operator, OperatorError> {
+        let dialer = Dialer::new(identity.client_tls()?)?;
         Ok(Operator {
             name,
             authority: identity.authority().fingerprint(),
-            endpoints,
-            tls: identity.client_tls()?,
+            clients: dialer.clients(endpoints.iter().copied(), OperatorServiceClient::new),
+            dialer,
         })
     }
 
@@ -260,10 +284,11 @@ impl Operator {
     /// Reaches the mainframe at `endpoints` instead of the stored ones, without saving them.
     #[must_use]
     pub fn with_endpoints(self, endpoints: Vec<SocketAddr>) -> Operator {
-        Operator { endpoints, ..self }
+        let clients = self.dialer.clients(endpoints, OperatorServiceClient::new);
+        Operator { clients, ..self }
     }
 
-    /// The mainframe's status, from `GET /api/status`, as [`Operator::status_from`] chooses it.
+    /// The mainframe's status, from `GetStatus`, as [`Operator::status_from`] chooses it.
     ///
     /// # Errors
     ///
@@ -283,27 +308,35 @@ impl Operator {
     /// unreadable.
     pub async fn status_from(&self) -> Result<(SocketAddr, MainframeStatus), OperatorError> {
         let mut first = None;
-        let mut rest = self.endpoints.as_slice();
+        let mut rest = self.clients.as_slice();
         while !rest.is_empty() {
-            let answer = match client::send(&self.tls, rest, STATUS_PATH, None).await {
-                Ok(answer) if answer.status.is_success() => answer,
+            let answered = client::first_answer(rest, |client, options| async move {
+                let answer = client
+                    .get_status_with_options(proto::GetStatusRequest::default(), options)
+                    .await?;
+                Ok(answer.into_owned())
+            })
+            .await;
+            let (endpoint, answer) = match answered {
+                Ok((endpoint, Ok(answer))) => (endpoint, answer),
                 // A later machine that cannot answer does not undo an earlier answer.
                 Ok(_) | Err(_) if first.is_some() => break,
-                Ok(refused) => return Err(OperatorError::Refused(refused.message())),
+                Ok((_, Err(refused))) => return Err(refusal(refused)),
                 Err(error) => return Err(error),
             };
-            let status: MainframeStatus = answer.json()?;
+            let status =
+                MainframeStatus::try_from(answer).map_err(|error| unreadable(endpoint, error))?;
             if status.connected {
-                return Ok((answer.endpoint, status));
+                return Ok((endpoint, status));
             }
 
             // Ask the endpoints after the one that answered.
             let answered = rest
                 .iter()
-                .position(|endpoint| *endpoint == answer.endpoint)
+                .position(|(at, _)| *at == endpoint)
                 .unwrap_or(rest.len());
             rest = rest.get(answered + 1..).unwrap_or_default();
-            first.get_or_insert((answer.endpoint, status));
+            first.get_or_insert((endpoint, status));
         }
 
         first.ok_or(OperatorError::NoEndpoint)
@@ -336,19 +369,31 @@ impl Operator {
     }
 
     /// Lets the one machine whose key has `code` join, for the 15 minutes the mainframe allows.
+    /// The answer names the code and when the commission expires; its outcome is `Applied`.
     ///
     /// # Errors
     ///
     /// Fails when no machine answers, the mainframe refuses, or the answer is unreadable.
-    pub async fn commission(&self, code: &JoinCode) -> Result<Commissioned, OperatorError> {
-        let request = CommissionRequest {
+    pub async fn commission(&self, code: &JoinCode) -> Result<CommissionResponse, OperatorError> {
+        let request = proto::CommissionRequest::from(CommissionRequest {
             code: code.to_string(),
-        };
-        let body = serde_json::to_vec(&request).map_err(|error| OperatorError::Encode {
-            what: "the commission",
-            reason: error.to_string(),
-        })?;
-        self.call(COMMISSIONS_PATH, Some(body)).await
+        });
+        let (endpoint, answer) = self
+            .command(|client, options| {
+                let request = request.clone();
+                async move {
+                    let answer = client.commission_with_options(request, options).await?;
+                    Ok(answer.into_owned())
+                }
+            })
+            .await?;
+        let commissioned =
+            CommissionResponse::try_from(answer).map_err(|error| unreadable(endpoint, error))?;
+        if let Outcome::Rejected { reason } = commissioned.outcome {
+            return Err(OperatorError::Rejected(reason));
+        }
+
+        Ok(commissioned)
     }
 
     /// Deploys `component` as the app `name` on `port`, or replaces the component of the app with
@@ -365,17 +410,21 @@ impl Operator {
         port: u16,
         component: Vec<u8>,
     ) -> Result<(), OperatorError> {
-        let request = DeployRequest {
+        let request = proto::DeployRequest::from(DeployRequest {
             name: name.to_owned(),
             port,
             component: Component::new(component),
-        };
-        let body = serde_json::to_vec(&request).map_err(|error| OperatorError::Encode {
-            what: "the deploy",
-            reason: error.to_string(),
-        })?;
-        let _: Outcome = self.call(APPS_PATH, Some(body)).await?;
-        Ok(())
+        });
+        let (endpoint, answer) = self
+            .command(|client, options| {
+                let request = request.clone();
+                async move {
+                    let answer = client.deploy_with_options(request, options).await?;
+                    Ok(answer.into_owned())
+                }
+            })
+            .await?;
+        applied(endpoint, Outcome::try_from(answer))
     }
 
     /// Retires the machine `name` for good: the mainframe marks it down, its units move to other
@@ -387,23 +436,59 @@ impl Operator {
     /// Fails when no machine answers, or the mainframe refuses: no machine has that name, or it
     /// is already down.
     pub async fn decommission(&self, name: &str) -> Result<(), OperatorError> {
-        let path = format!("{MACHINES_PATH}{name}/decommission");
-        let _: Outcome = self.call(&path, Some(Vec::new())).await?;
-        Ok(())
+        let request = proto::DecommissionRequest::from(DecommissionRequest {
+            name: name.to_owned(),
+        });
+        let (endpoint, answer) = self
+            .command(|client, options| {
+                let request = request.clone();
+                async move {
+                    let answer = client.decommission_with_options(request, options).await?;
+                    Ok(answer.into_owned())
+                }
+            })
+            .await?;
+        applied(endpoint, Outcome::try_from(answer))
     }
 
-    /// One operator request with mutual TLS: a POST with `body`, or a GET without one. A refusal
-    /// is returned as it is, not retried on another machine.
-    async fn call<T: DeserializeOwned>(
+    /// Makes one call with `call` at the first machine that answers, and returns that machine's
+    /// endpoint and answer. Only a machine that cannot be reached, does not answer in time or
+    /// answers `Unavailable` is passed over; a refusal is final.
+    async fn command<T, Fut>(
         &self,
-        path: &str,
-        body: Option<Vec<u8>>,
-    ) -> Result<T, OperatorError> {
-        let answer = client::send(&self.tls, &self.endpoints, path, body).await?;
-        if !answer.status.is_success() {
-            return Err(OperatorError::Refused(answer.message()));
+        call: impl Fn(OperatorClient, CallOptions) -> Fut,
+    ) -> Result<(SocketAddr, T), OperatorError>
+    where
+        Fut: Future<Output = Result<T, ConnectError>>,
+    {
+        match client::first_answer(&self.clients, call).await? {
+            (endpoint, Ok(answer)) => Ok((endpoint, answer)),
+            (_, Err(refused)) => Err(refusal(refused)),
         }
+    }
+}
 
-        answer.json()
+/// What a machine's refusal of an operator call tells the operator: its code and its text.
+fn refusal(refused: ConnectError) -> OperatorError {
+    OperatorError::Refused {
+        code: refused.code,
+        message: refused.message.unwrap_or_default(),
+    }
+}
+
+/// An answer from `endpoint` that does not convert.
+fn unreadable(endpoint: SocketAddr, error: WireError) -> OperatorError {
+    OperatorError::Answer {
+        endpoint,
+        reason: error.to_string(),
+    }
+}
+
+/// Succeeds when the command's outcome, from `endpoint`, says it was applied.
+fn applied(endpoint: SocketAddr, outcome: Result<Outcome, WireError>) -> Result<(), OperatorError> {
+    match outcome {
+        Ok(Outcome::Applied) => Ok(()),
+        Ok(Outcome::Rejected { reason }) => Err(OperatorError::Rejected(reason)),
+        Err(error) => Err(unreadable(endpoint, error)),
     }
 }

@@ -4,12 +4,16 @@
 mod formation;
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::process::{Command, Output};
 use std::time::Duration;
 
-use bi::Operator;
+use bi::{Operator, OperatorError};
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{AppStatusLine, COMPONENT_LIMIT, MachineStatus};
+use connectrpc::ErrorCode;
 use formation::{TestResult, form, free_port, hello_component, wait_status};
 
 /// How long a deployed app may take to be placed.
@@ -46,17 +50,40 @@ fn placed_on_up(status: &MainframeStatus, name: &str) -> bool {
         })
 }
 
-/// The message of a refused deploy; an error when it was not refused.
+/// Runs the built `bi` with `--config <config>` and `arguments`, off the async workers.
+async fn bi(config: &Path, arguments: Vec<String>) -> TestResult<Output> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bi"));
+    command.arg("--config").arg(config).args(arguments);
+    Ok(tokio::task::spawn_blocking(move || command.output()).await??)
+}
+
+/// Why a deploy was refused; an error when it was not refused.
 async fn refused(
     operator: &Operator,
     name: &str,
     port: u16,
     component: Vec<u8>,
-) -> TestResult<String> {
+) -> TestResult<OperatorError> {
     match operator.deploy(name, port, component).await {
         Ok(()) => Err(format!("deploying {name} on port {port} was not refused").into()),
-        Err(error) => Ok(error.to_string()),
+        Err(error) => Ok(error),
     }
+}
+
+/// Whether a machine refused the call as invalid, before anything was proposed.
+fn invalid(error: &OperatorError) -> bool {
+    matches!(
+        error,
+        OperatorError::Refused {
+            code: ErrorCode::InvalidArgument,
+            ..
+        }
+    )
+}
+
+/// Whether the mainframe applied the command and rejected it.
+fn rejected(error: &OperatorError) -> bool {
+    matches!(error, OperatorError::Rejected(_))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -123,36 +150,52 @@ async fn what_is_not_an_app_is_refused() -> TestResult {
     let formation = form("deploy-refused").await?;
     let operator = &formation.operator;
 
-    let message = refused(
+    // What a machine can tell by itself is refused as invalid, before it is proposed.
+    let error = refused(
         operator,
         "notes",
         free_port()?,
         b"just some text\n".to_vec(),
     )
     .await?;
-    assert!(message.contains("not a WebAssembly component"), "{message}");
+    assert!(
+        error.to_string().contains("not a WebAssembly component"),
+        "{error}"
+    );
+    assert!(invalid(&error), "{error:?}");
     // A core module is WebAssembly but not a component.
     let module = b"\0asm\x01\0\0\0".to_vec();
-    let message = refused(operator, "module", free_port()?, module).await?;
-    assert!(message.contains("not a WebAssembly component"), "{message}");
+    let error = refused(operator, "module", free_port()?, module).await?;
+    assert!(
+        error.to_string().contains("not a WebAssembly component"),
+        "{error}"
+    );
+    assert!(invalid(&error), "{error:?}");
     assert!(operator.status().await?.status.apps.is_empty());
 
-    let message = refused(operator, "hello", 7443, hello.clone()).await?;
-    assert!(message.contains("7443"), "{message}");
-    let message = refused(operator, "hello", 80, hello.clone()).await?;
-    assert!(message.contains("1024"), "{message}");
+    // What depends on the state is the mainframe's rejection.
+    let error = refused(operator, "hello", 7443, hello.clone()).await?;
+    assert!(error.to_string().contains("7443"), "{error}");
+    assert!(rejected(&error), "{error:?}");
+    let error = refused(operator, "hello", 80, hello.clone()).await?;
+    assert!(error.to_string().contains("1024"), "{error}");
+    assert!(rejected(&error), "{error:?}");
     for name in ["Hello", "1hello", "hello_world", "", &"a".repeat(64)] {
-        let message = refused(operator, name, free_port()?, hello.clone()).await?;
-        assert!(message.contains("app name"), "{name:?}: {message}");
+        let error = refused(operator, name, free_port()?, hello.clone()).await?;
+        assert!(error.to_string().contains("app name"), "{name:?}: {error}");
+        assert!(invalid(&error), "{name:?}: {error:?}");
     }
 
     let port = free_port()?;
     operator.deploy("hello", port, hello.clone()).await?;
-    let message = refused(operator, "other", port, hello.clone()).await?;
+    let error = refused(operator, "other", port, hello.clone()).await?;
     assert!(
-        message.contains("another app already uses this port"),
-        "{message}"
+        error
+            .to_string()
+            .contains("another app already uses this port"),
+        "{error}"
     );
+    assert!(rejected(&error), "{error:?}");
     let status = operator.status().await?;
     let names: Vec<&str> = status
         .status
@@ -200,25 +243,64 @@ async fn the_largest_app_reaches_every_machine_and_the_budget_holds() -> TestRes
         .await?;
     }
 
-    let message = refused(
+    // One byte more is refused by the machine asked, as invalid, and never proposed.
+    let error = refused(
         operator,
         "larger",
         free_port()?,
         padded_component(COMPONENT_LIMIT + 1, 1),
     )
     .await?;
-    assert!(message.contains("16 MiB"), "{message}");
+    assert!(error.to_string().contains("16 MiB"), "{error}");
+    assert!(invalid(&error), "{error:?}");
+    assert!(app(&operator.status().await?, "larger").is_none());
 
-    // A second app of 16 MiB fills the 32 MiB budget; nothing more fits.
+    // A second app of 16 MiB fills the 32 MiB budget; nothing more fits, which the mainframe
+    // rejects like any other command.
     let second_port = free_port()?;
     operator
         .deploy("second", second_port, padded_component(COMPONENT_LIMIT, 2))
         .await?;
-    let message = refused(operator, "hello", free_port()?, hello).await?;
-    assert!(message.contains("storage budget"), "{message}");
+    let error = refused(operator, "hello", free_port()?, hello).await?;
+    assert!(
+        matches!(&error, OperatorError::Rejected(reason) if reason.contains("storage budget")),
+        "{error:?}"
+    );
     let storage = operator.status().await?.status.storage;
     assert_eq!(storage.used, 32 * 1024 * 1024);
     assert_eq!(storage.budget, 32 * 1024 * 1024);
+
+    // `bi deploy` prints the rejection and stops after the first machine: the listener named as
+    // the second endpoint never sees a connection.
+    let watched = TcpListener::bind("127.0.0.1:0")?;
+    watched.set_nonblocking(true)?;
+    let component = hello_component()?;
+    let output = bi(
+        &formation.path,
+        vec![
+            "--endpoint".to_owned(),
+            follower.to_string(),
+            "--endpoint".to_owned(),
+            watched.local_addr()?.to_string(),
+            "deploy".to_owned(),
+            "hello".to_owned(),
+            component.to_str().ok_or("a path in UTF-8")?.to_owned(),
+            "--port".to_owned(),
+            free_port()?.to_string(),
+        ],
+    )
+    .await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("refused: "), "{stderr}");
+    assert!(stderr.contains("storage budget"), "{stderr}");
+    let accepted = watched.accept();
+    assert!(
+        matches!(&accepted, Err(error) if error.kind() == ErrorKind::WouldBlock),
+        "bi asked a second machine: {accepted:?}"
+    );
 
     // Replacing one of them with another 16 MiB file still fits.
     operator
