@@ -8,14 +8,17 @@ use std::sync::Arc;
 use big_iron_identity::{
     AuthorityFingerprint, IdentityError, JoinAddress, JoinCode, PendingIdentity,
 };
-use big_iron_mainframe::{Command, MachineInfo, NodeId, OperatorGrant, Outcome};
+use big_iron_mainframe::{Command, InvalidInfo, MachineInfo, NodeId, OperatorGrant, Outcome};
+use big_iron_units::{UnitError, Units};
+use hyper::header::HeaderValue;
 use tokio::task::JoinHandle;
 
 use crate::config::{ConfigError, MachineConfig};
 use crate::consensus::{Consensus, ConsensusError};
+use crate::ingress::Ingress;
 pub use crate::join::JoinError;
 use crate::transport::{BoundListener, Listener, Peers, Routes, TransportError};
-use crate::{join, leader, operator};
+use crate::{ingress, join, leader, operator};
 
 /// Why a machine could not start or can no longer run.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +39,8 @@ pub enum MachineError {
     Join(#[from] JoinError),
     #[error("consensus: {0}")]
     Consensus(#[from] ConsensusError),
+    #[error("start the engine that runs units: {0}")]
+    Units(#[from] UnitError),
     #[error("the new mainframe refused to be founded: {0}")]
     FoundRejected(String),
 }
@@ -69,6 +74,7 @@ pub struct Machine {
     consensus: Arc<Consensus>,
     listener: Listener,
     duties: JoinHandle<()>,
+    ingress: JoinHandle<()>,
 }
 
 impl Machine {
@@ -155,13 +161,16 @@ impl Machine {
         Err(self.consensus.failed().await.into())
     }
 
-    /// Stops the leader duties, closes the listener with every connection, and stops consensus.
+    /// Stops the ingress, which closes every app's port, and the leader duties, closes the
+    /// listener with every connection, and stops consensus.
     pub async fn stop(self) {
-        self.duties.abort();
-        if let Err(error) = self.duties.await
-            && !error.is_cancelled()
-        {
-            tracing::warn!(%error, "the leader duties task failed");
+        for (task, handle) in [("ingress", self.ingress), ("leader duties", self.duties)] {
+            handle.abort();
+            if let Err(error) = handle.await
+                && !error.is_cancelled()
+            {
+                tracing::warn!(task, %error, "a machine task failed");
+            }
         }
 
         self.listener.stop().await;
@@ -180,13 +189,13 @@ impl Prepared {
     }
 
     /// Gets an identity, starts consensus, serves every route, founds the mainframe when told
-    /// to, and starts the leader duties. A joiner returns only once an operator has
-    /// commissioned it.
+    /// to, and starts the leader duties and the ingress. A joiner returns only once an operator
+    /// has commissioned it.
     ///
     /// # Errors
     ///
-    /// Fails when the identity, consensus or listener cannot be set up, a joiner's request is
-    /// unreadable to the mainframe, or founding fails.
+    /// Fails when the identity, the unit engine, consensus or listener cannot be set up, a
+    /// joiner's request is unreadable to the mainframe, or founding fails.
     pub async fn start(self) -> Result<Machine, MachineError> {
         let Prepared {
             bound,
@@ -196,7 +205,7 @@ impl Prepared {
         } = self;
 
         // 1. An identity. A joiner is registered with the mainframe here, and the leader's
-        //    attempts to reach it fail until step 3, which is expected: they are retried.
+        //    attempts to reach it fail until step 4, which is expected: they are retried.
         let (identity, founding) = match entry {
             Entry::Found { operator } => {
                 let founding = join::found(node)?;
@@ -208,14 +217,23 @@ impl Prepared {
             }
         };
 
-        // 2. Consensus, empty until it is initialized or the leader adds this machine.
-        let peers = Peers::new(&identity)?;
-        let consensus = Arc::new(Consensus::start(node, info.clone(), peers).await?);
+        // 2. The engine that runs units, with nothing loaded yet.
+        let units = Units::start()?;
 
-        // 3. Accepting connections, with the complete route table.
-        let listener = bound.serve(&identity, routes(&consensus))?;
+        // 3. Consensus, empty until it is initialized or the leader adds this machine. Its
+        //    connections to other machines also carry the app requests forwarded to them.
+        let peers = Arc::new(Peers::new(&identity)?);
+        let consensus = Arc::new(Consensus::start(node, info.clone(), Arc::clone(&peers)).await?);
+        let name = HeaderValue::from_str(&info.name)
+            .map_err(|_| ConfigError::Details(InvalidInfo::Name))?;
+        let ingress = Arc::new(Ingress::new(node, name, units, consensus.state(), peers));
 
-        // 4. A founder makes a group of one and records the authority, itself and the first
+        // 4. Accepting connections, with the complete route table. App ports listen on the same
+        //    address as the mainframe's port.
+        let listen_ip = bound.address().ip();
+        let listener = bound.serve(&identity, routes(&consensus, &ingress))?;
+
+        // 5. A founder makes a group of one and records the authority, itself and the first
         //    operator. As the only member it leads as soon as it has voted for itself, and
         //    `propose_through_leader` waits for that.
         if let Some((authority, operator)) = founding {
@@ -241,8 +259,12 @@ impl Prepared {
             }
         }
 
-        // 5. The leader duties, which act only while this machine leads.
+        // 6. The leader duties, which act only while this machine leads.
         let duties = tokio::spawn(leader::run(Arc::clone(&consensus), node));
+
+        // 7. The ingress: a listener on every app's port, the units placed here loaded, and
+        //    requests answered here or passed to the machine that has the unit.
+        let ingress = tokio::spawn(ingress::run(ingress, listen_ip));
 
         Ok(Machine {
             node,
@@ -251,14 +273,16 @@ impl Prepared {
             consensus,
             listener,
             duties,
+            ingress,
         })
     }
 }
 
-/// Everything a machine serves: the consensus routes for machines, `/join` for anyone, and the
-/// operator's routes.
-fn routes(consensus: &Arc<Consensus>) -> Routes {
+/// Everything a machine serves: the consensus routes and `/unit/` for machines, `/join` for
+/// anyone, and the operator's routes.
+fn routes(consensus: &Arc<Consensus>, ingress: &Arc<Ingress>) -> Routes {
     let mut routes = consensus.routes();
+    routes.push(ingress.route());
     routes.push(join::route(consensus));
     routes.extend(operator::routes(consensus));
     routes
@@ -266,15 +290,21 @@ fn routes(consensus: &Arc<Consensus>) -> Routes {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use big_iron_identity::{Authority, PendingIdentity, Role};
     use big_iron_mainframe::MachineInfo;
+    use big_iron_units::Units;
+    use hyper::header::HeaderValue;
 
     use super::routes;
     use crate::consensus::Consensus;
+    use crate::ingress::Ingress;
     use crate::transport::{Access, Peers};
 
     /// The security rule, on the real table: `/join` is the only route open to anyone, every
-    /// route under `/api/` is for operators, and every other route is for machines.
+    /// route under `/api/` is for operators, and every other route, `/unit/` among them, is for
+    /// machines.
     #[tokio::test]
     async fn only_join_is_open_and_only_api_routes_are_for_operators() {
         let authority = Authority::create().expect("authority");
@@ -294,14 +324,23 @@ mod tests {
             address: "127.0.0.1:7443".parse().expect("address"),
             arch: "test".to_owned(),
         };
-        let consensus = std::sync::Arc::new(
-            Consensus::start(1, info, Peers::new(&identity).expect("peers"))
+        let peers = Arc::new(Peers::new(&identity).expect("peers"));
+        let consensus = Arc::new(
+            Consensus::start(1, info, Arc::clone(&peers))
                 .await
                 .expect("consensus"),
         );
+        let ingress = Arc::new(Ingress::new(
+            1,
+            HeaderValue::from_static("one"),
+            Units::start().expect("units"),
+            consensus.state(),
+            peers,
+        ));
 
-        let table = routes(&consensus);
+        let table = routes(&consensus, &ingress);
         assert!(table.iter().any(|route| route.prefix() == "/join"));
+        assert!(table.iter().any(|route| route.prefix() == "/unit/"));
         assert!(
             table
                 .iter()

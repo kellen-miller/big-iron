@@ -4,7 +4,7 @@
 //! them only through [`Operator`].
 
 use std::error::Error;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -17,7 +17,8 @@ use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{MachineStatus, OperatorGrant};
 use tokio::time::Instant;
 
-pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+/// A test's result. Its error can travel to another task, so a test can spawn its requests.
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// The operator name every formation uses.
 pub(crate) const OPERATOR: &str = "ada";
@@ -39,39 +40,45 @@ pub(crate) fn scratch(test: &str) -> TestResult<PathBuf> {
 }
 
 /// The demo component in `apps/hello`, built once per test run with the command a person uses.
-/// The child gets none of the flags or target directory Cargo set for these tests, so it builds
-/// in the app's own directory for WebAssembly.
 pub(crate) fn hello_component() -> TestResult<PathBuf> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    let built = BUILT.get_or_init(|| {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let output = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--release",
-                "--locked",
-                "--target",
-                "wasm32-wasip2",
-                "--manifest-path",
-                "apps/hello/Cargo.toml",
-            ])
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_TARGET_DIR")
-            .current_dir(&root)
-            .output()
-            .map_err(|error| format!("cannot run cargo: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "building apps/hello failed with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
+    Ok(BUILT
+        .get_or_init(|| build_component("apps/hello", "hello"))
+        .clone()?)
+}
 
-        Ok(root.join("apps/hello/target/wasm32-wasip2/release/hello.wasm"))
-    });
-    Ok(built.clone()?)
+/// Builds the WebAssembly component of the package in `package`, a directory relative to the
+/// repository, and returns the path of its `<name>.wasm`. The child gets none of the flags or
+/// target directory Cargo set for these tests, so it builds in the package's own directory.
+pub(crate) fn build_component(package: &str, name: &str) -> Result<PathBuf, String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--target",
+            "wasm32-wasip2",
+            "--manifest-path",
+        ])
+        .arg(format!("{package}/Cargo.toml"))
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .current_dir(&root)
+        .output()
+        .map_err(|error| format!("cannot run cargo: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "building {package} failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    Ok(root.join(format!(
+        "{package}/target/wasm32-wasip2/release/{name}.wasm"
+    )))
 }
 
 /// A port no app uses yet: the system picks a free one, and it is closed again at once.
@@ -80,11 +87,11 @@ pub(crate) fn free_port() -> TestResult<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-/// A machine on loopback with a port the system picks.
-fn machine_config(name: &str) -> MachineConfig {
+/// A machine on the loopback address `ip` with a port the system picks.
+fn machine_config(name: &str, ip: Ipv4Addr) -> MachineConfig {
     MachineConfig {
         name: name.to_owned(),
-        listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        listen: SocketAddr::from((ip, 0)),
         advertise: None,
         found: false,
         join: None,
@@ -93,22 +100,22 @@ fn machine_config(name: &str) -> MachineConfig {
     }
 }
 
-/// Starts a machine that founds a new mainframe with `grant` as its first operator.
-pub(crate) async fn found(name: &str, grant: &OperatorGrant) -> TestResult<Machine> {
+/// Starts a machine on `ip` that founds a new mainframe with `grant` as its first operator.
+pub(crate) async fn found(name: &str, ip: Ipv4Addr, grant: &OperatorGrant) -> TestResult<Machine> {
     let config = MachineConfig {
         found: true,
         operator: Some(grant.clone()),
-        ..machine_config(name)
+        ..machine_config(name, ip)
     };
     Ok(Machine::prepare(config).await?.start().await?)
 }
 
-/// Prepares a machine with the operator's join address, commissions the code it shows, and
-/// starts it.
-pub(crate) async fn join(operator: &Operator, name: &str) -> TestResult<Machine> {
+/// Prepares a machine on `ip` with the operator's join address, commissions the code it shows,
+/// and starts it.
+pub(crate) async fn join(operator: &Operator, name: &str, ip: Ipv4Addr) -> TestResult<Machine> {
     let config = MachineConfig {
         join: Some(operator.join_address().await?),
-        ..machine_config(name)
+        ..machine_config(name, ip)
     };
     let prepared = Machine::prepare(config).await?;
     let code = prepared
@@ -160,15 +167,21 @@ pub(crate) struct Formation {
     pub(crate) machines: Vec<Machine>,
 }
 
-/// Initializes an operator in a fresh directory for `test`, founds a mainframe with its grant,
-/// connects, lets two more machines in, and waits until all three are up and voting.
+/// [`form_on`] with every machine on `127.0.0.1`.
 pub(crate) async fn form(test: &str) -> TestResult<Formation> {
+    form_on(test, [Ipv4Addr::LOCALHOST; 3]).await
+}
+
+/// Initializes an operator in a fresh directory for `test`, founds a mainframe with its grant,
+/// connects, lets two more machines in, and waits until all three are up and voting. The
+/// machines `first`, `second` and `third` listen on the loopback addresses `ips`, in order.
+pub(crate) async fn form_on(test: &str, ips: [Ipv4Addr; 3]) -> TestResult<Formation> {
     let path = scratch(test)?.join("operator.toml");
     let grant = Operator::init(&path, OPERATOR)?;
-    let founder = found("first", &grant).await?;
+    let founder = found("first", ips[0], &grant).await?;
     let operator = Operator::connect(&path, &founder.join_address(), Vec::new()).await?;
-    let second = join(&operator, "second").await?;
-    let third = join(&operator, "third").await?;
+    let second = join(&operator, "second", ips[1]).await?;
+    let third = join(&operator, "third", ips[2]).await?;
     wait_status(
         &operator,
         FORMED_WITHIN,

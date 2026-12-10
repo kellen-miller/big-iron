@@ -4,7 +4,8 @@
 //! Everything travels over TLS 1.3 and HTTP/2 with the settings from `big_iron_identity`. A route
 //! table names, per path, who may call it, how large a body it accepts and which handler serves
 //! it; [`gate`] is the only place that applies it. Requests and answers are JSON, and a refusal is
-//! a JSON [`Refusal`] with a non-2xx status.
+//! a JSON [`Refusal`] with a non-2xx status, except for app requests that one machine forwards to
+//! another with [`Peers::forward`], which pass through as they are.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -18,11 +19,14 @@ use std::time::Duration;
 use big_iron_identity::{Identity, IdentityError, Role, SERVER_NAME, peer_role};
 use big_iron_mainframe::NodeId;
 use big_iron_mainframe::api::Refusal;
-use http_body_util::combinators::BoxBody;
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http2::SendRequest;
-use hyper::header::CONTENT_TYPE;
+use hyper::header::{
+    CONNECTION, CONTENT_TYPE, HeaderName, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+};
+use hyper::http::HeaderMap;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -70,8 +74,12 @@ pub type RequestBody = Limited<Incoming>;
 /// The error type of a response body.
 pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A response body: a JSON document, or a stream a later route passes through.
-pub type ResponseBody = BoxBody<Bytes, BodyError>;
+/// A response body: a JSON document, or a stream a route passes through, such as a unit's answer.
+pub type ResponseBody = UnsyncBoxBody<Bytes, BodyError>;
+
+/// A request body sent to another machine: a JSON document, or a request passed through as it
+/// arrives.
+type OutgoingBody = UnsyncBoxBody<Bytes, BodyError>;
 
 type HandlerFuture = Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send>>;
 type Handler = Box<dyn Fn(Caller, Request<RequestBody>) -> HandlerFuture + Send + Sync>;
@@ -374,10 +382,36 @@ pub fn refusal(status: StatusCode, message: &str) -> Response<ResponseBody> {
     response
 }
 
-fn full_body(bytes: Vec<u8>) -> ResponseBody {
+/// A body of `bytes`, sent whole.
+pub(crate) fn full_body(bytes: Vec<u8>) -> UnsyncBoxBody<Bytes, BodyError> {
     Full::new(Bytes::from(bytes))
         .map_err(|never| match never {})
-        .boxed()
+        .boxed_unsync()
+}
+
+/// Removes the headers that describe one connection rather than the message: those that the
+/// message's own `connection` header names, then `connection`, `keep-alive`, `transfer-encoding`,
+/// `upgrade`, `te`, `trailer` and every `proxy-*` header. A message passed from one connection to
+/// another, here from HTTP/1.1 to HTTP/2 or back, must not carry them.
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    let proxy: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("proxy-"))
+        .cloned()
+        .collect();
+    let fixed = [CONNECTION, TRANSFER_ENCODING, UPGRADE, TE, TRAILER];
+    for name in named.into_iter().chain(proxy).chain(fixed) {
+        headers.remove(name);
+    }
+
+    headers.remove("keep-alive");
 }
 
 /// The machine a call is meant for, and where to dial it.
@@ -390,7 +424,7 @@ pub struct Peer {
 /// An open connection to a machine whose certificate was checked to name its node id.
 struct Connection {
     address: SocketAddr,
-    sender: SendRequest<Full<Bytes>>,
+    sender: SendRequest<OutgoingBody>,
 }
 
 /// Calls other machines. Keeps one HTTP/2 connection per node id and opens a new one when the
@@ -436,7 +470,7 @@ impl Peers {
             .map_err(|error| TransportError::Encode(error.to_string()))?;
         let request = Request::post(format!("https://{SERVER_NAME}{path}"))
             .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body)))
+            .body(full_body(body))
             .map_err(|error| TransportError::Encode(error.to_string()))?;
         let exchange = async {
             let mut sender = self.connection(to).await?;
@@ -476,10 +510,62 @@ impl Peers {
             })
     }
 
+    /// Passes `request` on to `path` on the machine `to`, with its method, headers and body, and
+    /// returns that machine's response as it arrives, whatever its status. Both bodies stream.
+    /// The headers that belong to one connection are removed from the request before it is sent
+    /// and from the response before it is returned. `limit` bounds the time until the response's
+    /// status and headers arrive.
+    ///
+    /// # Errors
+    ///
+    /// `Unreachable` if it cannot connect, the connection breaks or `limit` passes before the
+    /// response begins; `WrongMachine` if the machine at the address is not `to.node`; `Encode`
+    /// if `path` does not make a URI.
+    pub async fn forward(
+        &self,
+        to: &Peer,
+        path: &str,
+        request: Request<Incoming>,
+        limit: Duration,
+    ) -> Result<Response<ResponseBody>, TransportError> {
+        let (mut parts, body) = request.into_parts();
+        parts.uri = format!("https://{SERVER_NAME}{path}").parse().map_err(
+            |error: hyper::http::uri::InvalidUri| TransportError::Encode(error.to_string()),
+        )?;
+        strip_hop_by_hop(&mut parts.headers);
+        let request = Request::from_parts(parts, body.map_err(BodyError::from).boxed_unsync());
+        let exchange = async {
+            let mut sender = self.connection(to).await?;
+            sender.send_request(request).await.map_err(|error| {
+                // A request whose own body failed breaks only its stream, not the connection.
+                if sender.is_closed() {
+                    self.forget(to);
+                }
+
+                unreachable(to, &error)
+            })
+        };
+        let response = tokio::time::timeout(limit, exchange)
+            .await
+            .unwrap_or_else(|_| {
+                Err(TransportError::Unreachable {
+                    node: to.node,
+                    address: to.address,
+                    reason: format!("no answer within {limit:?}"),
+                })
+            })?;
+        let (mut parts, body) = response.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        Ok(Response::from_parts(
+            parts,
+            body.map_err(BodyError::from).boxed_unsync(),
+        ))
+    }
+
     /// The open connection to `to`, or a new one. A new connection is used only after the
     /// server's certificate proved to name `to.node`: every machine's certificate carries the same
     /// server name, so the name alone does not tell which machine answered.
-    async fn connection(&self, to: &Peer) -> Result<SendRequest<Full<Bytes>>, TransportError> {
+    async fn connection(&self, to: &Peer) -> Result<SendRequest<OutgoingBody>, TransportError> {
         if let Some(open) = self.lock().get(&to.node)
             && open.address == to.address
             && !open.sender.is_closed()
@@ -553,5 +639,40 @@ fn unreachable(to: &Peer, error: &dyn std::fmt::Display) -> TransportError {
         node: to.node,
         address: to.address,
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::http::{HeaderMap, HeaderValue};
+
+    use super::strip_hop_by_hop;
+
+    #[test]
+    fn only_the_message_headers_are_passed_on() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("connection", "x-hop, Keep-Alive"),
+            ("connection", "x-other"),
+            ("x-hop", "1"),
+            ("x-other", "1"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "h2c"),
+            ("te", "trailers"),
+            ("trailer", "x-sum"),
+            ("proxy-authorization", "secret"),
+            ("proxy-connection", "keep-alive"),
+            ("host", "app.test"),
+            ("content-length", "3"),
+            ("x-ordinary", "yes"),
+        ] {
+            headers.append(name, HeaderValue::from_static(value));
+        }
+
+        strip_hop_by_hop(&mut headers);
+        let mut left: Vec<&str> = headers.keys().map(|name| name.as_str()).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["content-length", "host", "x-ordinary"]);
     }
 }

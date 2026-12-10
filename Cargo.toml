@@ -27,7 +27,8 @@ futures = "0.3"
 getrandom = "0.4"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1.13", features = ["http2", "server", "client"] }
+# HTTP/2 between machines and to operators; HTTP/1.1 on the plain app ports.
+hyper = { version = "1.13", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 nix = { version = "0.32", default-features = false, features = ["kmod"] }
 # Exact pin: openraft changes its API between minor releases before 1.0.

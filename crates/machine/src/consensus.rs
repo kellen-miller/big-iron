@@ -128,7 +128,7 @@ impl Consensus {
     pub async fn start(
         node: NodeId,
         info: MachineInfo,
-        peers: Peers,
+        peers: Arc<Peers>,
     ) -> Result<Consensus, ConsensusError> {
         let config = Config {
             cluster_name: "big-iron".to_owned(),
@@ -144,7 +144,6 @@ impl Consensus {
         .validate()
         .map_err(|error| ConsensusError::Config(error.to_string()))?;
 
-        let peers = Arc::new(peers);
         let (state_machine, state) = StateMachine::new();
         let network = Network {
             peers: Arc::clone(&peers),
