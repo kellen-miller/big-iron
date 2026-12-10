@@ -14,9 +14,13 @@ jobs:
   cleanup-evidence:
     name: Complexity and clone audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Deburr keeps one comment on the pull request listing what got worse.
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Audit against the base commit
-        uses: kellen-miller/deburr@7772fd64e1065f93286bb1f6abc4ab47f4af8a94 # v1.1.3
+        uses: kellen-miller/deburr@6a68781e1eab21771d20024496b72689fb20be1f # v1.2.0
