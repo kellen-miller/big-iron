@@ -148,17 +148,25 @@ pub use self::__buffa::view::AppRecordView;
 #[doc(inline)]
 pub use self::__buffa::view::AppRecordOwnedView;
 #[doc(inline)]
-pub use self::__buffa::view::CommissionRecordView;
+pub use self::__buffa::view::CommissionEntryView;
 #[doc(inline)]
-pub use self::__buffa::view::CommissionRecordOwnedView;
+pub use self::__buffa::view::CommissionEntryOwnedView;
 #[doc(inline)]
-pub use self::__buffa::view::AdmissionRecordView;
+pub use self::__buffa::view::AdmissionEntryView;
 #[doc(inline)]
-pub use self::__buffa::view::AdmissionRecordOwnedView;
+pub use self::__buffa::view::AdmissionEntryOwnedView;
 #[doc(inline)]
-pub use self::__buffa::view::PlacementRecordView;
+pub use self::__buffa::view::MachineEntryView;
 #[doc(inline)]
-pub use self::__buffa::view::PlacementRecordOwnedView;
+pub use self::__buffa::view::MachineEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::AppEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::PlacementEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::PlacementEntryOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::StateView;
 #[doc(inline)]

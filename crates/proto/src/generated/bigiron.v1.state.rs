@@ -2586,14 +2586,12 @@ impl ::buffa::ExtensionSet for Rejected {
         &mut self.__buffa_unknown_fields
     }
 }
-/// A registered machine and its node id: one entry of the state's machines.
+/// A registered machine.
 #[derive(Clone, PartialEq, Default)]
 pub struct MachineRecord {
-    /// Field 1: `node`
-    pub node: u64,
-    /// Field 2: `info`
+    /// Field 1: `info`
     pub info: ::buffa::MessageField<MachineInfo, ::buffa::Inline<MachineInfo>>,
-    /// Field 3: `status`
+    /// Field 2: `status`
     pub status: ::buffa::EnumValue<MachineStatus>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2601,7 +2599,6 @@ pub struct MachineRecord {
 impl ::core::fmt::Debug for MachineRecord {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("MachineRecord")
-            .field("node", &self.node)
             .field("info", &self.info)
             .field("status", &self.status)
             .finish()
@@ -2634,9 +2631,6 @@ impl ::buffa::Message for MachineRecord {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        if self.node != 0u64 {
-            size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
-        }
         if self.info.is_set() {
             let __slot = __cache.reserve();
             let inner_size = self.info.compute_size(__cache);
@@ -2661,12 +2655,9 @@ impl ::buffa::Message for MachineRecord {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        if self.node != 0u64 {
-            ::buffa::types::put_uint64_field(1u32, self.node, buf);
-        }
         if self.info.is_set() {
             ::buffa::types::put_len_delimited_header(
-                2u32,
+                1u32,
                 u64::from(__cache.consume_next()),
                 buf,
             );
@@ -2675,7 +2666,7 @@ impl ::buffa::Message for MachineRecord {
         {
             let val = self.status.to_i32();
             if val != 0 {
-                ::buffa::types::put_int32_field(3u32, val, buf);
+                ::buffa::types::put_int32_field(2u32, val, buf);
             }
         }
         self.__buffa_unknown_fields.write_to(buf);
@@ -2694,13 +2685,6 @@ impl ::buffa::Message for MachineRecord {
             1u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
-                self.node = ::buffa::types::decode_uint64(buf)?;
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 ::buffa::Message::merge_length_delimited(
@@ -2709,7 +2693,7 @@ impl ::buffa::Message for MachineRecord {
                     ctx,
                 )?;
             }
-            3u32 => {
+            2u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::Varint,
@@ -2726,7 +2710,6 @@ impl ::buffa::Message for MachineRecord {
         ::core::result::Result::Ok(())
     }
     fn clear(&mut self) {
-        self.node = 0u64;
         self.info = ::buffa::MessageField::none();
         self.status = ::buffa::EnumValue::from(0);
         self.__buffa_unknown_fields.clear();
@@ -2741,18 +2724,16 @@ impl ::buffa::ExtensionSet for MachineRecord {
         &mut self.__buffa_unknown_fields
     }
 }
-/// A deployed app and its name: one entry of the state's apps.
+/// A deployed app.
 #[derive(Clone, PartialEq, Default)]
 pub struct AppRecord {
-    /// Field 1: `name`
-    pub name: ::buffa::alloc::string::String,
     /// Fits in 16 bits.
     ///
-    /// Field 2: `port`
+    /// Field 1: `port`
     pub port: u32,
     /// The WebAssembly component.
     ///
-    /// Field 3: `component`
+    /// Field 2: `component`
     pub component: ::buffa::alloc::vec::Vec<u8>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2760,7 +2741,6 @@ pub struct AppRecord {
 impl ::core::fmt::Debug for AppRecord {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("AppRecord")
-            .field("name", &self.name)
             .field("port", &self.port)
             .field("component", &self.component)
             .finish()
@@ -2793,9 +2773,6 @@ impl ::buffa::Message for AppRecord {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        if !self.name.is_empty() {
-            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
-        }
         if self.port != 0u32 {
             size += 1u64 + ::buffa::types::uint32_encoded_len(self.port) as u64;
         }
@@ -2812,14 +2789,11 @@ impl ::buffa::Message for AppRecord {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        if !self.name.is_empty() {
-            ::buffa::types::put_string_field(1u32, &self.name, buf);
-        }
         if self.port != 0u32 {
-            ::buffa::types::put_uint32_field(2u32, self.port, buf);
+            ::buffa::types::put_uint32_field(1u32, self.port, buf);
         }
         if !self.component.is_empty() {
-            ::buffa::types::put_shared_bytes_field(3u32, &self.component, buf);
+            ::buffa::types::put_shared_bytes_field(2u32, &self.component, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2837,18 +2811,11 @@ impl ::buffa::Message for AppRecord {
             1u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                ::buffa::types::merge_string(&mut self.name, buf)?;
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
                     ::buffa::encoding::WireType::Varint,
                 )?;
                 self.port = ::buffa::types::decode_uint32(buf)?;
             }
-            3u32 => {
+            2u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
@@ -2863,7 +2830,6 @@ impl ::buffa::Message for AppRecord {
         ::core::result::Result::Ok(())
     }
     fn clear(&mut self) {
-        self.name.clear();
         self.port = 0u32;
         self.component.clear();
         self.__buffa_unknown_fields.clear();
@@ -2878,9 +2844,9 @@ impl ::buffa::ExtensionSet for AppRecord {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The expiry of one commissioned code.
+/// The expiry of one commissioned code: one entry of the state's commissions.
 #[derive(Clone, PartialEq, Default)]
-pub struct CommissionRecord {
+pub struct CommissionEntry {
     /// Field 1: `code`
     pub code: ::buffa::MessageField<JoinCode, ::buffa::Inline<JoinCode>>,
     /// Field 2: `expires_at`
@@ -2888,29 +2854,29 @@ pub struct CommissionRecord {
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for CommissionRecord {
+impl ::core::fmt::Debug for CommissionEntry {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("CommissionRecord")
+        f.debug_struct("CommissionEntry")
             .field("code", &self.code)
             .field("expires_at", &self.expires_at)
             .finish()
     }
 }
-impl CommissionRecord {
+impl CommissionEntry {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CommissionRecord";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CommissionEntry";
 }
-::buffa::impl_default_instance!(CommissionRecord);
-impl ::buffa::MessageName for CommissionRecord {
+::buffa::impl_default_instance!(CommissionEntry);
+impl ::buffa::MessageName for CommissionEntry {
     const PACKAGE: &'static str = "bigiron.v1";
-    const NAME: &'static str = "CommissionRecord";
-    const FULL_NAME: &'static str = "bigiron.v1.CommissionRecord";
-    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CommissionRecord";
+    const NAME: &'static str = "CommissionEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.CommissionEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CommissionEntry";
 }
-impl ::buffa::Message for CommissionRecord {
+impl ::buffa::Message for CommissionEntry {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -2999,8 +2965,8 @@ impl ::buffa::Message for CommissionRecord {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for CommissionRecord {
-    const PROTO_FQN: &'static str = "bigiron.v1.CommissionRecord";
+impl ::buffa::ExtensionSet for CommissionEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.CommissionEntry";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3008,9 +2974,9 @@ impl ::buffa::ExtensionSet for CommissionRecord {
         &mut self.__buffa_unknown_fields
     }
 }
-/// What one admitted key was admitted as.
+/// What one admitted key was admitted as: one entry of the state's admissions.
 #[derive(Clone, PartialEq, Default)]
-pub struct AdmissionRecord {
+pub struct AdmissionEntry {
     /// Field 1: `key`
     pub key: ::buffa::MessageField<KeyDigest, ::buffa::Inline<KeyDigest>>,
     /// Field 2: `claim`
@@ -3018,29 +2984,29 @@ pub struct AdmissionRecord {
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for AdmissionRecord {
+impl ::core::fmt::Debug for AdmissionEntry {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("AdmissionRecord")
+        f.debug_struct("AdmissionEntry")
             .field("key", &self.key)
             .field("claim", &self.claim)
             .finish()
     }
 }
-impl AdmissionRecord {
+impl AdmissionEntry {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AdmissionRecord";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AdmissionEntry";
 }
-::buffa::impl_default_instance!(AdmissionRecord);
-impl ::buffa::MessageName for AdmissionRecord {
+::buffa::impl_default_instance!(AdmissionEntry);
+impl ::buffa::MessageName for AdmissionEntry {
     const PACKAGE: &'static str = "bigiron.v1";
-    const NAME: &'static str = "AdmissionRecord";
-    const FULL_NAME: &'static str = "bigiron.v1.AdmissionRecord";
-    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AdmissionRecord";
+    const NAME: &'static str = "AdmissionEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.AdmissionEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AdmissionEntry";
 }
-impl ::buffa::Message for AdmissionRecord {
+impl ::buffa::Message for AdmissionEntry {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -3143,8 +3109,8 @@ impl ::buffa::Message for AdmissionRecord {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for AdmissionRecord {
-    const PROTO_FQN: &'static str = "bigiron.v1.AdmissionRecord";
+impl ::buffa::ExtensionSet for AdmissionEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.AdmissionEntry";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3152,9 +3118,269 @@ impl ::buffa::ExtensionSet for AdmissionRecord {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The machine one app's unit is placed on.
+/// A registered machine and its node id: one entry of the state's machines.
 #[derive(Clone, PartialEq, Default)]
-pub struct PlacementRecord {
+pub struct MachineEntry {
+    /// Field 1: `node`
+    pub node: u64,
+    /// Field 2: `record`
+    pub record: ::buffa::MessageField<MachineRecord, ::buffa::Inline<MachineRecord>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MachineEntry {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MachineEntry")
+            .field("node", &self.node)
+            .field("record", &self.record)
+            .finish()
+    }
+}
+impl MachineEntry {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MachineEntry";
+}
+::buffa::impl_default_instance!(MachineEntry);
+impl ::buffa::MessageName for MachineEntry {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "MachineEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.MachineEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MachineEntry";
+}
+impl ::buffa::Message for MachineEntry {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.node != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
+        }
+        if self.record.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.record.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.node != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.node, buf);
+        }
+        if self.record.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.record.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.node = ::buffa::types::decode_uint64(buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.record.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.node = 0u64;
+        self.record = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MachineEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.MachineEntry";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// A deployed app and its name: one entry of the state's apps.
+#[derive(Clone, PartialEq, Default)]
+pub struct AppEntry {
+    /// Field 1: `name`
+    pub name: ::buffa::alloc::string::String,
+    /// Field 2: `record`
+    pub record: ::buffa::MessageField<AppRecord, ::buffa::Inline<AppRecord>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AppEntry {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AppEntry")
+            .field("name", &self.name)
+            .field("record", &self.record)
+            .finish()
+    }
+}
+impl AppEntry {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppEntry";
+}
+::buffa::impl_default_instance!(AppEntry);
+impl ::buffa::MessageName for AppEntry {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "AppEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.AppEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppEntry";
+}
+impl ::buffa::Message for AppEntry {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+        }
+        if self.record.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.record.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.name, buf);
+        }
+        if self.record.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.record.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.record.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.name.clear();
+        self.record = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AppEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.AppEntry";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// The machine one app's unit is placed on: one entry of the state's placements.
+#[derive(Clone, PartialEq, Default)]
+pub struct PlacementEntry {
     /// Field 1: `app`
     pub app: ::buffa::alloc::string::String,
     /// Field 2: `node`
@@ -3162,29 +3388,29 @@ pub struct PlacementRecord {
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for PlacementRecord {
+impl ::core::fmt::Debug for PlacementEntry {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("PlacementRecord")
+        f.debug_struct("PlacementEntry")
             .field("app", &self.app)
             .field("node", &self.node)
             .finish()
     }
 }
-impl PlacementRecord {
+impl PlacementEntry {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.PlacementRecord";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.PlacementEntry";
 }
-::buffa::impl_default_instance!(PlacementRecord);
-impl ::buffa::MessageName for PlacementRecord {
+::buffa::impl_default_instance!(PlacementEntry);
+impl ::buffa::MessageName for PlacementEntry {
     const PACKAGE: &'static str = "bigiron.v1";
-    const NAME: &'static str = "PlacementRecord";
-    const FULL_NAME: &'static str = "bigiron.v1.PlacementRecord";
-    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.PlacementRecord";
+    const NAME: &'static str = "PlacementEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.PlacementEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.PlacementEntry";
 }
-impl ::buffa::Message for PlacementRecord {
+impl ::buffa::Message for PlacementEntry {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -3259,8 +3485,8 @@ impl ::buffa::Message for PlacementRecord {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for PlacementRecord {
-    const PROTO_FQN: &'static str = "bigiron.v1.PlacementRecord";
+impl ::buffa::ExtensionSet for PlacementEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.PlacementEntry";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3268,8 +3494,8 @@ impl ::buffa::ExtensionSet for PlacementRecord {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The replicated state, and the content of a snapshot. Every repeated field is in ascending key
-/// order.
+/// The replicated state, and the content of a snapshot. Every repeated field is in strictly
+/// ascending key order, and a message that is not is refused.
 #[derive(Clone, PartialEq, Default)]
 pub struct State {
     /// Absent until the mainframe is founded.
@@ -3277,11 +3503,11 @@ pub struct State {
     /// Field 1: `authority`
     pub authority: ::buffa::MessageField<Authority, ::buffa::Inline<Authority>>,
     /// Field 2: `commissions`
-    pub commissions: ::buffa::alloc::vec::Vec<CommissionRecord>,
+    pub commissions: ::buffa::alloc::vec::Vec<CommissionEntry>,
     /// Field 3: `admissions`
-    pub admissions: ::buffa::alloc::vec::Vec<AdmissionRecord>,
+    pub admissions: ::buffa::alloc::vec::Vec<AdmissionEntry>,
     /// Field 4: `machines`
-    pub machines: ::buffa::alloc::vec::Vec<MachineRecord>,
+    pub machines: ::buffa::alloc::vec::Vec<MachineEntry>,
     /// Field 5: `voters`
     pub voters: ::buffa::alloc::vec::Vec<u64>,
     /// Present while a change of voters is half done: the set being replaced.
@@ -3291,9 +3517,9 @@ pub struct State {
     /// Field 7: `learners`
     pub learners: ::buffa::alloc::vec::Vec<u64>,
     /// Field 8: `apps`
-    pub apps: ::buffa::alloc::vec::Vec<AppRecord>,
+    pub apps: ::buffa::alloc::vec::Vec<AppEntry>,
     /// Field 9: `placements`
-    pub placements: ::buffa::alloc::vec::Vec<PlacementRecord>,
+    pub placements: ::buffa::alloc::vec::Vec<PlacementEntry>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }

@@ -138,52 +138,62 @@ message Rejected {
   string reason = 1;
 }
 
-// A registered machine and its node id: one entry of the state's machines.
+// A registered machine.
 message MachineRecord {
-  uint64 node = 1;
-  MachineInfo info = 2;
-  MachineStatus status = 3;
+  MachineInfo info = 1;
+  MachineStatus status = 2;
 }
 
-// A deployed app and its name: one entry of the state's apps.
+// A deployed app.
 message AppRecord {
-  string name = 1;
   // Fits in 16 bits.
-  uint32 port = 2;
+  uint32 port = 1;
   // The WebAssembly component.
-  bytes component = 3;
+  bytes component = 2;
 }
 
-// The expiry of one commissioned code.
-message CommissionRecord {
+// The expiry of one commissioned code: one entry of the state's commissions.
+message CommissionEntry {
   JoinCode code = 1;
   uint64 expires_at = 2;
 }
 
-// What one admitted key was admitted as.
-message AdmissionRecord {
+// What one admitted key was admitted as: one entry of the state's admissions.
+message AdmissionEntry {
   KeyDigest key = 1;
   Claim claim = 2;
 }
 
-// The machine one app's unit is placed on.
-message PlacementRecord {
+// A registered machine and its node id: one entry of the state's machines.
+message MachineEntry {
+  uint64 node = 1;
+  MachineRecord record = 2;
+}
+
+// A deployed app and its name: one entry of the state's apps.
+message AppEntry {
+  string name = 1;
+  AppRecord record = 2;
+}
+
+// The machine one app's unit is placed on: one entry of the state's placements.
+message PlacementEntry {
   string app = 1;
   uint64 node = 2;
 }
 
-// The replicated state, and the content of a snapshot. Every repeated field is in ascending key
-// order.
+// The replicated state, and the content of a snapshot. Every repeated field is in strictly
+// ascending key order, and a message that is not is refused.
 message State {
   // Absent until the mainframe is founded.
   Authority authority = 1;
-  repeated CommissionRecord commissions = 2;
-  repeated AdmissionRecord admissions = 3;
-  repeated MachineRecord machines = 4;
+  repeated CommissionEntry commissions = 2;
+  repeated AdmissionEntry admissions = 3;
+  repeated MachineEntry machines = 4;
   repeated uint64 voters = 5;
   // Present while a change of voters is half done: the set being replaced.
   NodeSet replaced_voters = 6;
   repeated uint64 learners = 7;
-  repeated AppRecord apps = 8;
-  repeated PlacementRecord placements = 9;
+  repeated AppEntry apps = 8;
+  repeated PlacementEntry placements = 9;
 }

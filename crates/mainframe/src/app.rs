@@ -109,15 +109,40 @@ impl Component {
     /// The digest as 64 lowercase hex digits.
     #[must_use]
     pub fn digest_hex(&self) -> String {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut hex = String::with_capacity(64);
-        for byte in self.digest {
-            hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
-            hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-        }
-
-        hex
+        digest_to_hex(&self.digest)
     }
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// A component's digest as 64 lowercase hex digits, the form the status shows.
+pub(crate) fn digest_to_hex(digest: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    }
+
+    hex
+}
+
+/// Reads back exactly what [`digest_to_hex`] writes; `None` for any other text, upper case
+/// included.
+pub(crate) fn digest_from_hex(text: &str) -> Option<[u8; 32]> {
+    let digit = |symbol: u8| HEX_DIGITS.iter().position(|known| *known == symbol);
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    if pairs.len() != 32 {
+        return None;
+    }
+
+    let mut digest = [0; 32];
+    for (byte, [high, low]) in digest.iter_mut().zip(pairs) {
+        *byte = u8::try_from(digit(*high)? * 16 + digit(*low)?).ok()?;
+    }
+
+    Some(digest)
 }
 
 /// The length and digest only: a component can be megabytes.
