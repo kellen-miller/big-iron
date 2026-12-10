@@ -1,12 +1,15 @@
-//! The operator's routes: the mainframe's status, commissioning a join code, and deploying an
-//! app. Any machine answers them; a command goes to the leader through [`Consensus::propose_through_leader`],
-//! because the operator may not be able to reach the leader's own address.
+//! The operator's routes: the mainframe's status, commissioning a join code, deploying an app,
+//! and decommissioning a machine. Any machine answers them; a command goes to the leader through
+//! [`Consensus::propose_through_leader`], because the operator may not be able to reach the
+//! leader's own address.
 
 use std::sync::Arc;
 
 use big_iron_identity::JoinCode;
 use big_iron_mainframe::api::{CommissionRequest, Commissioned, DeployRequest, MainframeStatus};
-use big_iron_mainframe::{AppName, COMPONENT_LIMIT, Command, OVER_BUDGET, Outcome};
+use big_iron_mainframe::{
+    AppName, COMPONENT_LIMIT, Command, MachineStatus, NodeId, OVER_BUDGET, Outcome,
+};
 use hyper::StatusCode;
 
 use crate::consensus::Consensus;
@@ -16,7 +19,10 @@ use crate::transport::{Access, Route, Routes, json_response, read_json, refusal}
 const STATUS_PATH: &str = "/api/status";
 const COMMISSIONS_PATH: &str = "/api/commissions";
 const APPS_PATH: &str = "/api/apps";
-/// The largest `/api/commissions` body.
+/// `/api/machines/<name>/decommission`.
+const MACHINES_PATH: &str = "/api/machines/";
+const DECOMMISSION: &str = "/decommission";
+/// The largest `/api/commissions` and `/api/machines/` body.
 const BODY_LIMIT: usize = 64 * 1024;
 /// The largest `/api/apps` body: a component of 16 MiB is about 21.4 MiB as base64 in JSON.
 const DEPLOY_LIMIT: usize = 24 * 1024 * 1024;
@@ -26,11 +32,13 @@ const COMPONENT_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x0
 /// How long a commission lasts: 15 minutes.
 const COMMISSION_LIFETIME: u64 = 15 * 60;
 
-/// `GET /api/status`, `POST /api/commissions` and `POST /api/apps`, all for operators only.
+/// `GET /api/status`, `POST /api/commissions`, `POST /api/apps` and
+/// `POST /api/machines/<name>/decommission`, all for operators only.
 pub(crate) fn routes(consensus: &Arc<Consensus>) -> Routes {
     let for_status = Arc::clone(consensus);
     let for_commissions = Arc::clone(consensus);
     let for_apps = Arc::clone(consensus);
+    let for_machines = Arc::clone(consensus);
 
     // The status from this machine's copy of the state. The body is never read.
     let status = Route::new(
@@ -57,6 +65,7 @@ pub(crate) fn routes(consensus: &Arc<Consensus>) -> Routes {
                         status: state.status(),
                         leader,
                         authority: authority.certificate().fingerprint(),
+                        connected: consensus.connected(),
                     },
                 )
             }
@@ -152,5 +161,64 @@ pub(crate) fn routes(consensus: &Arc<Consensus>) -> Routes {
         },
     );
 
-    vec![status, commissions, apps]
+    // Retires the machine with a name for good: `POST /api/machines/<name>/decommission` marks it
+    // down. From there it is what happens to any machine marked down: its units move, it stops
+    // itself, and its vote goes to a spare if there is one. The body is never read.
+    let machines = Route::new(
+        MACHINES_PATH,
+        Access::OperatorOnly,
+        BODY_LIMIT,
+        move |_caller, request| {
+            let consensus = Arc::clone(&for_machines);
+            async move {
+                let Some(name) = request
+                    .uri()
+                    .path()
+                    .strip_prefix(MACHINES_PATH)
+                    .and_then(|rest| rest.strip_suffix(DECOMMISSION))
+                else {
+                    return refusal(StatusCode::NOT_FOUND, "no such route");
+                };
+                // A machine started again joins under a new node id, so a name can belong to
+                // machines that are down as well as to the one that is not.
+                let state = Arc::clone(&consensus.state().borrow());
+                let named: Vec<(NodeId, MachineStatus)> = state
+                    .machines()
+                    .filter(|(_, record)| record.info.name == name)
+                    .map(|(node, record)| (node, record.status))
+                    .collect();
+                if named.is_empty() {
+                    return refusal(
+                        StatusCode::NOT_FOUND,
+                        &format!("there is no machine named {name}"),
+                    );
+                }
+
+                let live: Vec<NodeId> = named
+                    .into_iter()
+                    .filter(|(_, status)| *status != MachineStatus::Down)
+                    .map(|(node, _)| node)
+                    .collect();
+                let [node] = live[..] else {
+                    let reason = if live.is_empty() {
+                        format!("the machine {name} is already down")
+                    } else {
+                        format!("more than one machine that is not down is named {name}")
+                    };
+                    return refusal(StatusCode::CONFLICT, &reason);
+                };
+
+                match consensus
+                    .propose_through_leader(Command::MarkMachineDown { node })
+                    .await
+                {
+                    Ok(outcome @ Outcome::Applied) => json_response(StatusCode::OK, &outcome),
+                    Ok(Outcome::Rejected { reason }) => refusal(StatusCode::CONFLICT, &reason),
+                    Err(error) => refusal(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
+                }
+            }
+        },
+    );
+
+    vec![status, commissions, apps, machines]
 }

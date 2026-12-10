@@ -8,7 +8,9 @@ use std::sync::Arc;
 use big_iron_identity::{
     AuthorityFingerprint, IdentityError, JoinAddress, JoinCode, PendingIdentity,
 };
-use big_iron_mainframe::{Command, InvalidInfo, MachineInfo, NodeId, OperatorGrant, Outcome};
+use big_iron_mainframe::{
+    Command, InvalidInfo, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome,
+};
 use big_iron_units::{UnitError, Units};
 use hyper::header::HeaderValue;
 use tokio::task::JoinHandle;
@@ -43,6 +45,10 @@ pub enum MachineError {
     Units(#[from] UnitError),
     #[error("the new mainframe refused to be founded: {0}")]
     FoundRejected(String),
+    /// The replicated state shows this machine down: the leader found it silent for too long, or
+    /// an operator decommissioned it. It never comes back under its node id.
+    #[error("marked down by the mainframe")]
+    MarkedDown,
 }
 
 /// How this machine comes into a mainframe.
@@ -152,13 +158,32 @@ impl Machine {
         }
     }
 
-    /// Resolves when the machine can no longer run, with the reason.
+    /// Resolves when the machine can no longer run, with the reason: consensus failed, or the
+    /// replicated state shows this machine down. The second is `SelfStop(m)` of
+    /// `specs/Placement.tla` for a machine that can still hear the mainframe.
     ///
     /// # Errors
     ///
-    /// Always: it resolves only with the fatal consensus error that stopped the machine.
+    /// Always: `MarkedDown`, or the fatal consensus error that stopped the machine.
     pub async fn stopped(&mut self) -> Result<(), MachineError> {
-        Err(self.consensus.failed().await.into())
+        let node = self.node;
+        let mut state = self.consensus.state();
+        let marked_down = async {
+            let down = state.wait_for(|state| {
+                state
+                    .machine(node)
+                    .is_some_and(|record| record.status == MachineStatus::Down)
+            });
+            // A closed channel means consensus has stopped, which `failed` reports.
+            if down.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            failed = self.consensus.failed() => Err(failed.into()),
+            () = marked_down => Err(MachineError::MarkedDown),
+        }
     }
 
     /// Stops the ingress, which closes every app's port, and the leader duties, closes the
@@ -226,7 +251,13 @@ impl Prepared {
         let consensus = Arc::new(Consensus::start(node, info.clone(), Arc::clone(&peers)).await?);
         let name = HeaderValue::from_str(&info.name)
             .map_err(|_| ConfigError::Details(InvalidInfo::Name))?;
-        let ingress = Arc::new(Ingress::new(node, name, units, consensus.state(), peers));
+        let ingress = Arc::new(Ingress::new(
+            node,
+            name,
+            units,
+            Arc::clone(&consensus),
+            peers,
+        ));
 
         // 4. Accepting connections, with the complete route table. App ports listen on the same
         //    address as the mainframe's port.
@@ -334,7 +365,7 @@ mod tests {
             1,
             HeaderValue::from_static("one"),
             Units::start().expect("units"),
-            consensus.state(),
+            Arc::clone(&consensus),
             peers,
         ));
 

@@ -80,6 +80,12 @@ enum MachineCommand {
         #[arg(value_name = "join code")]
         code: String,
     },
+    /// Retire a machine for good: it is marked down, its apps move, and it stops itself. To bring
+    /// it back, start it again and commission its new join code.
+    Decommission {
+        /// The machine's name.
+        name: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -134,7 +140,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
 
         Command::Mainframe(MainframeCommand::Status { json }) => {
-            let status = load(&path, cli.endpoints)?.status().await?;
+            let (endpoint, status) = load(&path, cli.endpoints)?.status_from().await?;
+            if !status.connected {
+                eprintln!(
+                    "warning: {endpoint} is disconnected from the mainframe; this may be out of date"
+                );
+            }
+
             if json {
                 println!("{}", serde_json::to_string(&status)?);
             } else {
@@ -158,6 +170,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 "commissioned {}, valid for {minutes} minutes",
                 commissioned.code
             );
+        }
+
+        Command::Machine(MachineCommand::Decommission { name }) => {
+            load(&path, cli.endpoints)?.decommission(&name).await?;
+            println!("decommissioned {name}");
         }
 
         Command::Deploy { name, file, port } => {

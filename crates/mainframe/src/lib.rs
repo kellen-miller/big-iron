@@ -13,7 +13,7 @@ mod raft;
 mod state;
 
 pub use app::{AppName, Component, InvalidAppName};
-pub use failure::{FAILURE_GRACE, suspects};
+pub use failure::{FAILURE_GRACE, SERVE_LEASE, suspects};
 pub use membership::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
 pub use raft::{LogStore, StateMachine, TypeConfig};
 pub use state::{

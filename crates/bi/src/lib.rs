@@ -33,6 +33,7 @@ const JOIN_PATH: &str = "/join";
 const STATUS_PATH: &str = "/api/status";
 const COMMISSIONS_PATH: &str = "/api/commissions";
 const APPS_PATH: &str = "/api/apps";
+const MACHINES_PATH: &str = "/api/machines/";
 
 /// Why an operator action failed. Every message is one plain sentence for a person.
 #[derive(Debug, thiserror::Error)]
@@ -267,13 +268,50 @@ impl Operator {
         Operator { endpoints, ..self }
     }
 
-    /// The mainframe's status, from `GET /api/status`.
+    /// The mainframe's status, from `GET /api/status`, as [`Operator::status_from`] chooses it.
     ///
     /// # Errors
     ///
-    /// Fails when no machine answers, a machine refuses, or the answer is unreadable.
+    /// Fails as [`Operator::status_from`] does.
     pub async fn status(&self) -> Result<MainframeStatus, OperatorError> {
-        self.call(STATUS_PATH, None).await
+        Ok(self.status_from().await?.1)
+    }
+
+    /// The mainframe's status and the endpoint that gave it. A machine cut off from the
+    /// mainframe may answer with what it last knew, so the endpoints are asked in order until
+    /// one answers with `connected: true`. When every machine that answers is disconnected, the
+    /// first answer is used.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no machine answers, the first machine that answers refuses, or an answer is
+    /// unreadable.
+    pub async fn status_from(&self) -> Result<(SocketAddr, MainframeStatus), OperatorError> {
+        let mut first = None;
+        let mut rest = self.endpoints.as_slice();
+        while !rest.is_empty() {
+            let answer = match client::send(&self.tls, rest, STATUS_PATH, None).await {
+                Ok(answer) if answer.status.is_success() => answer,
+                // A later machine that cannot answer does not undo an earlier answer.
+                Ok(_) | Err(_) if first.is_some() => break,
+                Ok(refused) => return Err(OperatorError::Refused(refused.message())),
+                Err(error) => return Err(error),
+            };
+            let status: MainframeStatus = answer.json()?;
+            if status.connected {
+                return Ok((answer.endpoint, status));
+            }
+
+            // Ask the endpoints after the one that answered.
+            let answered = rest
+                .iter()
+                .position(|endpoint| *endpoint == answer.endpoint)
+                .unwrap_or(rest.len());
+            rest = rest.get(answered + 1..).unwrap_or_default();
+            first.get_or_insert((answer.endpoint, status));
+        }
+
+        first.ok_or(OperatorError::NoEndpoint)
     }
 
     /// The join address a new machine is given: the authority's fingerprint and the addresses of
@@ -342,6 +380,20 @@ impl Operator {
             reason: error.to_string(),
         })?;
         let _: Outcome = self.call(APPS_PATH, Some(body)).await?;
+        Ok(())
+    }
+
+    /// Retires the machine `name` for good: the mainframe marks it down, its units move to other
+    /// machines, and it stops itself. To come back it is started again and commissioned like any
+    /// new machine.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no machine answers, or the mainframe refuses: no machine has that name, or it
+    /// is already down.
+    pub async fn decommission(&self, name: &str) -> Result<(), OperatorError> {
+        let path = format!("{MACHINES_PATH}{name}/decommission");
+        let _: Outcome = self.call(&path, Some(Vec::new())).await?;
         Ok(())
     }
 

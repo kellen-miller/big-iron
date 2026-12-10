@@ -12,6 +12,18 @@ use crate::state::{MachineStatus, NodeId, State};
 /// stall for seconds at a time, and a wrong verdict costs a machine.
 pub const FAILURE_GRACE: Duration = Duration::from_secs(15);
 
+/// A machine serves apps only while it was in contact with the mainframe at most this long ago.
+/// It backs `SelfStop(m)` of `specs/Placement.tla` for a machine that cannot hear the mainframe,
+/// and so cannot learn that it was marked down. It is shorter than [`FAILURE_GRACE`] so that a
+/// machine cut off from the mainframe stops serving before the leader can mark it down and start
+/// its units elsewhere: otherwise an app could answer from two places, one of them stale.
+pub const SERVE_LEASE: Duration = Duration::from_secs(10);
+
+const _: () = assert!(
+    SERVE_LEASE.as_nanos() < FAILURE_GRACE.as_nanos(),
+    "a machine must stop serving before the leader gives its units away"
+);
+
 /// The machines `leader` marks down now, in node id order, given what it sees of the other
 /// members in `seen`: every `Up` or `Joining` machine in `seen` that has been silent for longer
 /// than [`FAILURE_GRACE`]. Implements both `Detect(m)` and `Suspect(m)` of `specs/Placement.tla`,
