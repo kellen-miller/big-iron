@@ -4961,16 +4961,14 @@ impl ::buffa::HasMessageView for super::super::Rejected {
     type View<'a> = RejectedView<'a>;
     type ViewHandle = RejectedOwnedView;
 }
-/// A registered machine and its node id: one entry of the state's machines.
+/// A registered machine.
 #[derive(Clone, Debug, Default)]
 pub struct MachineRecordView<'a> {
-    /// Field 1: `node`
-    pub node: u64,
-    /// Field 2: `info`
+    /// Field 1: `info`
     pub info: ::buffa::MessageFieldView<
         super::super::__buffa::view::MachineInfoView<'a>,
     >,
-    /// Field 3: `status`
+    /// Field 2: `status`
     pub status: ::buffa::EnumValue<super::super::MachineStatus>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
@@ -5007,13 +5005,6 @@ impl<'a> ::buffa::MessageView<'a> for MachineRecordView<'a> {
             1u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
-                view.node = ::buffa::types::decode_uint64(&mut cur)?;
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 let __sub_ctx = ctx.descend()?;
@@ -5032,7 +5023,7 @@ impl<'a> ::buffa::MessageView<'a> for MachineRecordView<'a> {
                     }
                 }
             }
-            3u32 => {
+            2u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::Varint,
@@ -5063,7 +5054,6 @@ impl<'a> ::buffa::MessageView<'a> for MachineRecordView<'a> {
         use ::buffa::alloc::string::ToString as _;
         let _ = __buffa_src;
         ::core::result::Result::Ok(super::super::MachineRecord {
-            node: self.node,
             info: match self.info.as_option() {
                 Some(v) => {
                     ::buffa::MessageField::<
@@ -5085,9 +5075,6 @@ impl<'a> ::buffa::ViewEncode<'a> for MachineRecordView<'a> {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        if self.node != 0u64 {
-            size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
-        }
         if self.info.is_set() {
             let __slot = __cache.reserve();
             let inner_size = self.info.compute_size(__cache);
@@ -5113,12 +5100,9 @@ impl<'a> ::buffa::ViewEncode<'a> for MachineRecordView<'a> {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        if self.node != 0u64 {
-            ::buffa::types::put_uint64_field(1u32, self.node, buf);
-        }
         if self.info.is_set() {
             ::buffa::types::put_len_delimited_header(
-                2u32,
+                1u32,
                 u64::from(__cache.consume_next()),
                 buf,
             );
@@ -5127,7 +5111,7 @@ impl<'a> ::buffa::ViewEncode<'a> for MachineRecordView<'a> {
         {
             let val = self.status.to_i32();
             if val != 0 {
-                ::buffa::types::put_int32_field(3u32, val, buf);
+                ::buffa::types::put_int32_field(2u32, val, buf);
             }
         }
         self.__buffa_unknown_fields.write_to(buf);
@@ -5221,19 +5205,14 @@ impl MachineRecordOwnedView {
     pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
         self.0.into_bytes()
     }
-    /// Field 1: `node`
-    #[must_use]
-    pub fn node(&self) -> u64 {
-        self.0.reborrow().node
-    }
-    /// Field 2: `info`
+    /// Field 1: `info`
     #[must_use]
     pub fn info(
         &self,
     ) -> &::buffa::MessageFieldView<super::super::__buffa::view::MachineInfoView<'_>> {
         &self.0.reborrow().info
     }
-    /// Field 3: `status`
+    /// Field 2: `status`
     #[must_use]
     pub fn status(&self) -> ::buffa::EnumValue<super::super::MachineStatus> {
         self.0.reborrow().status
@@ -5261,18 +5240,16 @@ impl ::buffa::HasMessageView for super::super::MachineRecord {
     type View<'a> = MachineRecordView<'a>;
     type ViewHandle = MachineRecordOwnedView;
 }
-/// A deployed app and its name: one entry of the state's apps.
+/// A deployed app.
 #[derive(Clone, Debug, Default)]
 pub struct AppRecordView<'a> {
-    /// Field 1: `name`
-    pub name: &'a str,
     /// Fits in 16 bits.
     ///
-    /// Field 2: `port`
+    /// Field 1: `port`
     pub port: u32,
     /// The WebAssembly component.
     ///
-    /// Field 3: `component`
+    /// Field 2: `component`
     pub component: &'a [u8],
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
@@ -5309,18 +5286,11 @@ impl<'a> ::buffa::MessageView<'a> for AppRecordView<'a> {
             1u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                view.name = ::buffa::types::borrow_str(&mut cur)?;
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
                     ::buffa::encoding::WireType::Varint,
                 )?;
                 view.port = ::buffa::types::decode_uint32(&mut cur)?;
             }
-            3u32 => {
+            2u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
@@ -5349,7 +5319,6 @@ impl<'a> ::buffa::MessageView<'a> for AppRecordView<'a> {
         use ::buffa::alloc::string::ToString as _;
         let _ = __buffa_src;
         ::core::result::Result::Ok(super::super::AppRecord {
-            name: self.name.to_string(),
             port: self.port,
             component: (self.component).to_vec(),
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
@@ -5363,9 +5332,6 @@ impl<'a> ::buffa::ViewEncode<'a> for AppRecordView<'a> {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
-        if !self.name.is_empty() {
-            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
-        }
         if self.port != 0u32 {
             size += 1u64 + ::buffa::types::uint32_encoded_len(self.port) as u64;
         }
@@ -5383,14 +5349,11 @@ impl<'a> ::buffa::ViewEncode<'a> for AppRecordView<'a> {
     ) {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
-        if !self.name.is_empty() {
-            ::buffa::types::put_string_field(1u32, &self.name, buf);
-        }
         if self.port != 0u32 {
-            ::buffa::types::put_uint32_field(2u32, self.port, buf);
+            ::buffa::types::put_uint32_field(1u32, self.port, buf);
         }
         if !self.component.is_empty() {
-            ::buffa::types::put_shared_bytes_field(3u32, &self.component, buf);
+            ::buffa::types::put_shared_bytes_field(2u32, &self.component, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -5483,21 +5446,16 @@ impl AppRecordOwnedView {
     pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
         self.0.into_bytes()
     }
-    /// Field 1: `name`
-    #[must_use]
-    pub fn name(&self) -> &'_ str {
-        self.0.reborrow().name
-    }
     /// Fits in 16 bits.
     ///
-    /// Field 2: `port`
+    /// Field 1: `port`
     #[must_use]
     pub fn port(&self) -> u32 {
         self.0.reborrow().port
     }
     /// The WebAssembly component.
     ///
-    /// Field 3: `component`
+    /// Field 2: `component`
     #[must_use]
     pub fn component(&self) -> &'_ [u8] {
         self.0.reborrow().component
@@ -5525,17 +5483,17 @@ impl ::buffa::HasMessageView for super::super::AppRecord {
     type View<'a> = AppRecordView<'a>;
     type ViewHandle = AppRecordOwnedView;
 }
-/// The expiry of one commissioned code.
+/// The expiry of one commissioned code: one entry of the state's commissions.
 #[derive(Clone, Debug, Default)]
-pub struct CommissionRecordView<'a> {
+pub struct CommissionEntryView<'a> {
     /// Field 1: `code`
     pub code: ::buffa::MessageFieldView<super::super::__buffa::view::JoinCodeView<'a>>,
     /// Field 2: `expires_at`
     pub expires_at: u64,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
-impl<'a> ::buffa::MessageView<'a> for CommissionRecordView<'a> {
-    type Owned = super::super::CommissionRecord;
+impl<'a> ::buffa::MessageView<'a> for CommissionEntryView<'a> {
+    type Owned = super::super::CommissionEntry;
     fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
         let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
@@ -5602,18 +5560,18 @@ impl<'a> ::buffa::MessageView<'a> for CommissionRecordView<'a> {
     }
     fn to_owned_message(
         &self,
-    ) -> ::core::result::Result<super::super::CommissionRecord, ::buffa::DecodeError> {
+    ) -> ::core::result::Result<super::super::CommissionEntry, ::buffa::DecodeError> {
         self.to_owned_from_source(None)
     }
     #[allow(clippy::useless_conversion, clippy::needless_update)]
     fn to_owned_from_source(
         &self,
         __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
-    ) -> ::core::result::Result<super::super::CommissionRecord, ::buffa::DecodeError> {
+    ) -> ::core::result::Result<super::super::CommissionEntry, ::buffa::DecodeError> {
         #[allow(unused_imports)]
         use ::buffa::alloc::string::ToString as _;
         let _ = __buffa_src;
-        ::core::result::Result::Ok(super::super::CommissionRecord {
+        ::core::result::Result::Ok(super::super::CommissionEntry {
             code: match self.code.as_option() {
                 Some(v) => {
                     ::buffa::MessageField::<
@@ -5629,7 +5587,7 @@ impl<'a> ::buffa::MessageView<'a> for CommissionRecordView<'a> {
         })
     }
 }
-impl<'a> ::buffa::ViewEncode<'a> for CommissionRecordView<'a> {
+impl<'a> ::buffa::ViewEncode<'a> for CommissionEntryView<'a> {
     #[allow(clippy::needless_borrow, clippy::let_and_return)]
     fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
@@ -5671,22 +5629,22 @@ impl<'a> ::buffa::ViewEncode<'a> for CommissionRecordView<'a> {
         self.__buffa_unknown_fields.write_to(buf);
     }
 }
-impl<'a> ::buffa::MessageName for CommissionRecordView<'a> {
+impl<'a> ::buffa::MessageName for CommissionEntryView<'a> {
     const PACKAGE: &'static str = "bigiron.v1";
-    const NAME: &'static str = "CommissionRecord";
-    const FULL_NAME: &'static str = "bigiron.v1.CommissionRecord";
-    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CommissionRecord";
+    const NAME: &'static str = "CommissionEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.CommissionEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CommissionEntry";
 }
-::buffa::impl_default_view_instance!(CommissionRecordView);
-::buffa::impl_view_reborrow!(CommissionRecordView);
-/** Self-contained, `'static` owned view of a `CommissionRecord` message.
+::buffa::impl_default_view_instance!(CommissionEntryView);
+::buffa::impl_view_reborrow!(CommissionEntryView);
+/** Self-contained, `'static` owned view of a `CommissionEntry` message.
 
- Wraps [`::buffa::OwnedView`]`<`[`CommissionRecordView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+ Wraps [`::buffa::OwnedView`]`<`[`CommissionEntryView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
 
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`CommissionRecordView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`CommissionEntryView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
 #[derive(Clone, Debug)]
-pub struct CommissionRecordOwnedView(::buffa::OwnedView<CommissionRecordView<'static>>);
-impl CommissionRecordOwnedView {
+pub struct CommissionEntryOwnedView(::buffa::OwnedView<CommissionEntryView<'static>>);
+impl CommissionEntryOwnedView {
     /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
     ///
     /// The view borrows directly from the buffer's data; the buffer is
@@ -5700,7 +5658,7 @@ impl CommissionRecordOwnedView {
         bytes: ::buffa::bytes::Bytes,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            CommissionRecordOwnedView(::buffa::OwnedView::decode(bytes)?),
+            CommissionEntryOwnedView(::buffa::OwnedView::decode(bytes)?),
         )
     }
     /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
@@ -5715,7 +5673,7 @@ impl CommissionRecordOwnedView {
         opts: &::buffa::DecodeOptions,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            CommissionRecordOwnedView(
+            CommissionEntryOwnedView(
                 ::buffa::OwnedView::decode_with_options(bytes, opts)?,
             ),
         )
@@ -5729,15 +5687,15 @@ impl CommissionRecordOwnedView {
     /// another [`::buffa::DecodeError`] if the re-encoded bytes are
     /// somehow invalid (should not happen for well-formed messages).
     pub fn from_owned(
-        msg: &super::super::CommissionRecord,
+        msg: &super::super::CommissionEntry,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            CommissionRecordOwnedView(::buffa::OwnedView::from_owned(msg)?),
+            CommissionEntryOwnedView(::buffa::OwnedView::from_owned(msg)?),
         )
     }
-    /// Borrow the full [`CommissionRecordView`] with its lifetime tied to `&self`.
+    /// Borrow the full [`CommissionEntryView`] with its lifetime tied to `&self`.
     #[must_use]
-    pub fn view(&self) -> &CommissionRecordView<'_> {
+    pub fn view(&self) -> &CommissionEntryView<'_> {
         self.0.reborrow()
     }
     /// Convert to the owned message type.
@@ -5748,7 +5706,7 @@ impl CommissionRecordOwnedView {
     /// whose contract also governs handles converted from a raw
     /// [`::buffa::OwnedView`].
     #[must_use]
-    pub fn to_owned_message(&self) -> super::super::CommissionRecord {
+    pub fn to_owned_message(&self) -> super::super::CommissionEntry {
         self.0.to_owned_message()
     }
     /// The underlying bytes buffer.
@@ -5774,39 +5732,39 @@ impl CommissionRecordOwnedView {
         self.0.reborrow().expires_at
     }
 }
-impl ::core::convert::From<::buffa::OwnedView<CommissionRecordView<'static>>>
-for CommissionRecordOwnedView {
-    fn from(inner: ::buffa::OwnedView<CommissionRecordView<'static>>) -> Self {
-        CommissionRecordOwnedView(inner)
+impl ::core::convert::From<::buffa::OwnedView<CommissionEntryView<'static>>>
+for CommissionEntryOwnedView {
+    fn from(inner: ::buffa::OwnedView<CommissionEntryView<'static>>) -> Self {
+        CommissionEntryOwnedView(inner)
     }
 }
-impl ::core::convert::From<CommissionRecordOwnedView>
-for ::buffa::OwnedView<CommissionRecordView<'static>> {
-    fn from(wrapper: CommissionRecordOwnedView) -> Self {
+impl ::core::convert::From<CommissionEntryOwnedView>
+for ::buffa::OwnedView<CommissionEntryView<'static>> {
+    fn from(wrapper: CommissionEntryOwnedView) -> Self {
         wrapper.0
     }
 }
-impl ::core::convert::AsRef<::buffa::OwnedView<CommissionRecordView<'static>>>
-for CommissionRecordOwnedView {
-    fn as_ref(&self) -> &::buffa::OwnedView<CommissionRecordView<'static>> {
+impl ::core::convert::AsRef<::buffa::OwnedView<CommissionEntryView<'static>>>
+for CommissionEntryOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<CommissionEntryView<'static>> {
         &self.0
     }
 }
-impl ::buffa::HasMessageView for super::super::CommissionRecord {
-    type View<'a> = CommissionRecordView<'a>;
-    type ViewHandle = CommissionRecordOwnedView;
+impl ::buffa::HasMessageView for super::super::CommissionEntry {
+    type View<'a> = CommissionEntryView<'a>;
+    type ViewHandle = CommissionEntryOwnedView;
 }
-/// What one admitted key was admitted as.
+/// What one admitted key was admitted as: one entry of the state's admissions.
 #[derive(Clone, Debug, Default)]
-pub struct AdmissionRecordView<'a> {
+pub struct AdmissionEntryView<'a> {
     /// Field 1: `key`
     pub key: ::buffa::MessageFieldView<super::super::__buffa::view::KeyDigestView<'a>>,
     /// Field 2: `claim`
     pub claim: ::buffa::MessageFieldView<super::super::__buffa::view::ClaimView<'a>>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
-impl<'a> ::buffa::MessageView<'a> for AdmissionRecordView<'a> {
-    type Owned = super::super::AdmissionRecord;
+impl<'a> ::buffa::MessageView<'a> for AdmissionEntryView<'a> {
+    type Owned = super::super::AdmissionEntry;
     fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
         let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
@@ -5887,18 +5845,18 @@ impl<'a> ::buffa::MessageView<'a> for AdmissionRecordView<'a> {
     }
     fn to_owned_message(
         &self,
-    ) -> ::core::result::Result<super::super::AdmissionRecord, ::buffa::DecodeError> {
+    ) -> ::core::result::Result<super::super::AdmissionEntry, ::buffa::DecodeError> {
         self.to_owned_from_source(None)
     }
     #[allow(clippy::useless_conversion, clippy::needless_update)]
     fn to_owned_from_source(
         &self,
         __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
-    ) -> ::core::result::Result<super::super::AdmissionRecord, ::buffa::DecodeError> {
+    ) -> ::core::result::Result<super::super::AdmissionEntry, ::buffa::DecodeError> {
         #[allow(unused_imports)]
         use ::buffa::alloc::string::ToString as _;
         let _ = __buffa_src;
-        ::core::result::Result::Ok(super::super::AdmissionRecord {
+        ::core::result::Result::Ok(super::super::AdmissionEntry {
             key: match self.key.as_option() {
                 Some(v) => {
                     ::buffa::MessageField::<
@@ -5922,7 +5880,7 @@ impl<'a> ::buffa::MessageView<'a> for AdmissionRecordView<'a> {
         })
     }
 }
-impl<'a> ::buffa::ViewEncode<'a> for AdmissionRecordView<'a> {
+impl<'a> ::buffa::ViewEncode<'a> for AdmissionEntryView<'a> {
     #[allow(clippy::needless_borrow, clippy::let_and_return)]
     fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
@@ -5974,22 +5932,22 @@ impl<'a> ::buffa::ViewEncode<'a> for AdmissionRecordView<'a> {
         self.__buffa_unknown_fields.write_to(buf);
     }
 }
-impl<'a> ::buffa::MessageName for AdmissionRecordView<'a> {
+impl<'a> ::buffa::MessageName for AdmissionEntryView<'a> {
     const PACKAGE: &'static str = "bigiron.v1";
-    const NAME: &'static str = "AdmissionRecord";
-    const FULL_NAME: &'static str = "bigiron.v1.AdmissionRecord";
-    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AdmissionRecord";
+    const NAME: &'static str = "AdmissionEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.AdmissionEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AdmissionEntry";
 }
-::buffa::impl_default_view_instance!(AdmissionRecordView);
-::buffa::impl_view_reborrow!(AdmissionRecordView);
-/** Self-contained, `'static` owned view of a `AdmissionRecord` message.
+::buffa::impl_default_view_instance!(AdmissionEntryView);
+::buffa::impl_view_reborrow!(AdmissionEntryView);
+/** Self-contained, `'static` owned view of a `AdmissionEntry` message.
 
- Wraps [`::buffa::OwnedView`]`<`[`AdmissionRecordView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+ Wraps [`::buffa::OwnedView`]`<`[`AdmissionEntryView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
 
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`AdmissionRecordView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`AdmissionEntryView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
 #[derive(Clone, Debug)]
-pub struct AdmissionRecordOwnedView(::buffa::OwnedView<AdmissionRecordView<'static>>);
-impl AdmissionRecordOwnedView {
+pub struct AdmissionEntryOwnedView(::buffa::OwnedView<AdmissionEntryView<'static>>);
+impl AdmissionEntryOwnedView {
     /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
     ///
     /// The view borrows directly from the buffer's data; the buffer is
@@ -6003,7 +5961,7 @@ impl AdmissionRecordOwnedView {
         bytes: ::buffa::bytes::Bytes,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            AdmissionRecordOwnedView(::buffa::OwnedView::decode(bytes)?),
+            AdmissionEntryOwnedView(::buffa::OwnedView::decode(bytes)?),
         )
     }
     /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
@@ -6018,7 +5976,7 @@ impl AdmissionRecordOwnedView {
         opts: &::buffa::DecodeOptions,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            AdmissionRecordOwnedView(
+            AdmissionEntryOwnedView(
                 ::buffa::OwnedView::decode_with_options(bytes, opts)?,
             ),
         )
@@ -6032,15 +5990,15 @@ impl AdmissionRecordOwnedView {
     /// another [`::buffa::DecodeError`] if the re-encoded bytes are
     /// somehow invalid (should not happen for well-formed messages).
     pub fn from_owned(
-        msg: &super::super::AdmissionRecord,
+        msg: &super::super::AdmissionEntry,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            AdmissionRecordOwnedView(::buffa::OwnedView::from_owned(msg)?),
+            AdmissionEntryOwnedView(::buffa::OwnedView::from_owned(msg)?),
         )
     }
-    /// Borrow the full [`AdmissionRecordView`] with its lifetime tied to `&self`.
+    /// Borrow the full [`AdmissionEntryView`] with its lifetime tied to `&self`.
     #[must_use]
-    pub fn view(&self) -> &AdmissionRecordView<'_> {
+    pub fn view(&self) -> &AdmissionEntryView<'_> {
         self.0.reborrow()
     }
     /// Convert to the owned message type.
@@ -6051,7 +6009,7 @@ impl AdmissionRecordOwnedView {
     /// whose contract also governs handles converted from a raw
     /// [`::buffa::OwnedView`].
     #[must_use]
-    pub fn to_owned_message(&self) -> super::super::AdmissionRecord {
+    pub fn to_owned_message(&self) -> super::super::AdmissionEntry {
         self.0.to_owned_message()
     }
     /// The underlying bytes buffer.
@@ -6079,39 +6037,579 @@ impl AdmissionRecordOwnedView {
         &self.0.reborrow().claim
     }
 }
-impl ::core::convert::From<::buffa::OwnedView<AdmissionRecordView<'static>>>
-for AdmissionRecordOwnedView {
-    fn from(inner: ::buffa::OwnedView<AdmissionRecordView<'static>>) -> Self {
-        AdmissionRecordOwnedView(inner)
+impl ::core::convert::From<::buffa::OwnedView<AdmissionEntryView<'static>>>
+for AdmissionEntryOwnedView {
+    fn from(inner: ::buffa::OwnedView<AdmissionEntryView<'static>>) -> Self {
+        AdmissionEntryOwnedView(inner)
     }
 }
-impl ::core::convert::From<AdmissionRecordOwnedView>
-for ::buffa::OwnedView<AdmissionRecordView<'static>> {
-    fn from(wrapper: AdmissionRecordOwnedView) -> Self {
+impl ::core::convert::From<AdmissionEntryOwnedView>
+for ::buffa::OwnedView<AdmissionEntryView<'static>> {
+    fn from(wrapper: AdmissionEntryOwnedView) -> Self {
         wrapper.0
     }
 }
-impl ::core::convert::AsRef<::buffa::OwnedView<AdmissionRecordView<'static>>>
-for AdmissionRecordOwnedView {
-    fn as_ref(&self) -> &::buffa::OwnedView<AdmissionRecordView<'static>> {
+impl ::core::convert::AsRef<::buffa::OwnedView<AdmissionEntryView<'static>>>
+for AdmissionEntryOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<AdmissionEntryView<'static>> {
         &self.0
     }
 }
-impl ::buffa::HasMessageView for super::super::AdmissionRecord {
-    type View<'a> = AdmissionRecordView<'a>;
-    type ViewHandle = AdmissionRecordOwnedView;
+impl ::buffa::HasMessageView for super::super::AdmissionEntry {
+    type View<'a> = AdmissionEntryView<'a>;
+    type ViewHandle = AdmissionEntryOwnedView;
 }
-/// The machine one app's unit is placed on.
+/// A registered machine and its node id: one entry of the state's machines.
 #[derive(Clone, Debug, Default)]
-pub struct PlacementRecordView<'a> {
+pub struct MachineEntryView<'a> {
+    /// Field 1: `node`
+    pub node: u64,
+    /// Field 2: `record`
+    pub record: ::buffa::MessageFieldView<
+        super::super::__buffa::view::MachineRecordView<'a>,
+    >,
+    pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+}
+impl<'a> ::buffa::MessageView<'a> for MachineEntryView<'a> {
+    type Owned = super::super::MachineEntry;
+    fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
+        let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
+        <Self as ::buffa::MessageView>::decode_view_ctx(
+            buf,
+            ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                .with_element_memory(&__elem),
+        )
+    }
+    fn decode_view_with_ctx(
+        buf: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+    }
+    #[inline]
+    fn merge_view_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        cur: &'a [u8],
+        before_tag: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+        let _ = ctx;
+        #[allow(unused_variables)]
+        let view = self;
+        let mut cur = cur;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.node = ::buffa::types::decode_uint64(&mut cur)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                match view.record.as_mut() {
+                    Some(existing) => {
+                        ::buffa::MessageView::merge_into_view(existing, sub, __sub_ctx)?
+                    }
+                    None => {
+                        view.record = ::buffa::MessageFieldView::set(
+                            <super::super::__buffa::view::MachineRecordView as ::buffa::MessageView>::decode_view_ctx(
+                                sub,
+                                __sub_ctx,
+                            )?,
+                        );
+                    }
+                }
+            }
+            _ => {
+                ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                let span_len = before_tag.len() - cur.len();
+                view.__buffa_unknown_fields.push_record(before_tag, span_len, ctx)?;
+            }
+        }
+        ::core::result::Result::Ok(cur)
+    }
+    fn to_owned_message(
+        &self,
+    ) -> ::core::result::Result<super::super::MachineEntry, ::buffa::DecodeError> {
+        self.to_owned_from_source(None)
+    }
+    #[allow(clippy::useless_conversion, clippy::needless_update)]
+    fn to_owned_from_source(
+        &self,
+        __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+    ) -> ::core::result::Result<super::super::MachineEntry, ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::alloc::string::ToString as _;
+        let _ = __buffa_src;
+        ::core::result::Result::Ok(super::super::MachineEntry {
+            node: self.node,
+            record: match self.record.as_option() {
+                Some(v) => {
+                    ::buffa::MessageField::<
+                        super::super::MachineRecord,
+                        ::buffa::Inline<super::super::MachineRecord>,
+                    >::some(v.to_owned_from_source(__buffa_src)?)
+                }
+                None => ::buffa::MessageField::none(),
+            },
+            __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
+            ..::core::default::Default::default()
+        })
+    }
+}
+impl<'a> ::buffa::ViewEncode<'a> for MachineEntryView<'a> {
+    #[allow(clippy::needless_borrow, clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.node != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
+        }
+        if self.record.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.record.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    #[allow(clippy::needless_borrow)]
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.node != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.node, buf);
+        }
+        if self.record.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.record.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+}
+impl<'a> ::buffa::MessageName for MachineEntryView<'a> {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "MachineEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.MachineEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MachineEntry";
+}
+::buffa::impl_default_view_instance!(MachineEntryView);
+::buffa::impl_view_reborrow!(MachineEntryView);
+/** Self-contained, `'static` owned view of a `MachineEntry` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`MachineEntryView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`MachineEntryView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+#[derive(Clone, Debug)]
+pub struct MachineEntryOwnedView(::buffa::OwnedView<MachineEntryView<'static>>);
+impl MachineEntryOwnedView {
+    /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+    ///
+    /// The view borrows directly from the buffer's data; the buffer is
+    /// retained inside the returned handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+    /// protobuf data.
+    pub fn decode(
+        bytes: ::buffa::bytes::Bytes,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            MachineEntryOwnedView(::buffa::OwnedView::decode(bytes)?),
+        )
+    }
+    /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+    /// max message size).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+    /// exceeds the configured limits.
+    pub fn decode_with_options(
+        bytes: ::buffa::bytes::Bytes,
+        opts: &::buffa::DecodeOptions,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            MachineEntryOwnedView(::buffa::OwnedView::decode_with_options(bytes, opts)?),
+        )
+    }
+    /// Build from an owned message via an encode → decode round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+    /// message's encoded size exceeds the 2 GiB protobuf limit, or
+    /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+    /// somehow invalid (should not happen for well-formed messages).
+    pub fn from_owned(
+        msg: &super::super::MachineEntry,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            MachineEntryOwnedView(::buffa::OwnedView::from_owned(msg)?),
+        )
+    }
+    /// Borrow the full [`MachineEntryView`] with its lifetime tied to `&self`.
+    #[must_use]
+    pub fn view(&self) -> &MachineEntryView<'_> {
+        self.0.reborrow()
+    }
+    /// Convert to the owned message type.
+    ///
+    /// Infallible: this type's constructors wire-decode their
+    /// buffer, and a view produced by wire decoding always
+    /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+    /// whose contract also governs handles converted from a raw
+    /// [`::buffa::OwnedView`].
+    #[must_use]
+    pub fn to_owned_message(&self) -> super::super::MachineEntry {
+        self.0.to_owned_message()
+    }
+    /// The underlying bytes buffer.
+    #[must_use]
+    pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+        self.0.bytes()
+    }
+    /// Consume the handle, returning the underlying bytes buffer.
+    #[must_use]
+    pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+        self.0.into_bytes()
+    }
+    /// Field 1: `node`
+    #[must_use]
+    pub fn node(&self) -> u64 {
+        self.0.reborrow().node
+    }
+    /// Field 2: `record`
+    #[must_use]
+    pub fn record(
+        &self,
+    ) -> &::buffa::MessageFieldView<super::super::__buffa::view::MachineRecordView<'_>> {
+        &self.0.reborrow().record
+    }
+}
+impl ::core::convert::From<::buffa::OwnedView<MachineEntryView<'static>>>
+for MachineEntryOwnedView {
+    fn from(inner: ::buffa::OwnedView<MachineEntryView<'static>>) -> Self {
+        MachineEntryOwnedView(inner)
+    }
+}
+impl ::core::convert::From<MachineEntryOwnedView>
+for ::buffa::OwnedView<MachineEntryView<'static>> {
+    fn from(wrapper: MachineEntryOwnedView) -> Self {
+        wrapper.0
+    }
+}
+impl ::core::convert::AsRef<::buffa::OwnedView<MachineEntryView<'static>>>
+for MachineEntryOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<MachineEntryView<'static>> {
+        &self.0
+    }
+}
+impl ::buffa::HasMessageView for super::super::MachineEntry {
+    type View<'a> = MachineEntryView<'a>;
+    type ViewHandle = MachineEntryOwnedView;
+}
+/// A deployed app and its name: one entry of the state's apps.
+#[derive(Clone, Debug, Default)]
+pub struct AppEntryView<'a> {
+    /// Field 1: `name`
+    pub name: &'a str,
+    /// Field 2: `record`
+    pub record: ::buffa::MessageFieldView<
+        super::super::__buffa::view::AppRecordView<'a>,
+    >,
+    pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+}
+impl<'a> ::buffa::MessageView<'a> for AppEntryView<'a> {
+    type Owned = super::super::AppEntry;
+    fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
+        let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
+        <Self as ::buffa::MessageView>::decode_view_ctx(
+            buf,
+            ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                .with_element_memory(&__elem),
+        )
+    }
+    fn decode_view_with_ctx(
+        buf: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+    }
+    #[inline]
+    fn merge_view_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        cur: &'a [u8],
+        before_tag: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+        let _ = ctx;
+        #[allow(unused_variables)]
+        let view = self;
+        let mut cur = cur;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                view.name = ::buffa::types::borrow_str(&mut cur)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                match view.record.as_mut() {
+                    Some(existing) => {
+                        ::buffa::MessageView::merge_into_view(existing, sub, __sub_ctx)?
+                    }
+                    None => {
+                        view.record = ::buffa::MessageFieldView::set(
+                            <super::super::__buffa::view::AppRecordView as ::buffa::MessageView>::decode_view_ctx(
+                                sub,
+                                __sub_ctx,
+                            )?,
+                        );
+                    }
+                }
+            }
+            _ => {
+                ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                let span_len = before_tag.len() - cur.len();
+                view.__buffa_unknown_fields.push_record(before_tag, span_len, ctx)?;
+            }
+        }
+        ::core::result::Result::Ok(cur)
+    }
+    fn to_owned_message(
+        &self,
+    ) -> ::core::result::Result<super::super::AppEntry, ::buffa::DecodeError> {
+        self.to_owned_from_source(None)
+    }
+    #[allow(clippy::useless_conversion, clippy::needless_update)]
+    fn to_owned_from_source(
+        &self,
+        __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+    ) -> ::core::result::Result<super::super::AppEntry, ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::alloc::string::ToString as _;
+        let _ = __buffa_src;
+        ::core::result::Result::Ok(super::super::AppEntry {
+            name: self.name.to_string(),
+            record: match self.record.as_option() {
+                Some(v) => {
+                    ::buffa::MessageField::<
+                        super::super::AppRecord,
+                        ::buffa::Inline<super::super::AppRecord>,
+                    >::some(v.to_owned_from_source(__buffa_src)?)
+                }
+                None => ::buffa::MessageField::none(),
+            },
+            __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
+            ..::core::default::Default::default()
+        })
+    }
+}
+impl<'a> ::buffa::ViewEncode<'a> for AppEntryView<'a> {
+    #[allow(clippy::needless_borrow, clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+        }
+        if self.record.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.record.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    #[allow(clippy::needless_borrow)]
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.name, buf);
+        }
+        if self.record.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.record.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+}
+impl<'a> ::buffa::MessageName for AppEntryView<'a> {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "AppEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.AppEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppEntry";
+}
+::buffa::impl_default_view_instance!(AppEntryView);
+::buffa::impl_view_reborrow!(AppEntryView);
+/** Self-contained, `'static` owned view of a `AppEntry` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`AppEntryView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`AppEntryView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+#[derive(Clone, Debug)]
+pub struct AppEntryOwnedView(::buffa::OwnedView<AppEntryView<'static>>);
+impl AppEntryOwnedView {
+    /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+    ///
+    /// The view borrows directly from the buffer's data; the buffer is
+    /// retained inside the returned handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+    /// protobuf data.
+    pub fn decode(
+        bytes: ::buffa::bytes::Bytes,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(AppEntryOwnedView(::buffa::OwnedView::decode(bytes)?))
+    }
+    /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+    /// max message size).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+    /// exceeds the configured limits.
+    pub fn decode_with_options(
+        bytes: ::buffa::bytes::Bytes,
+        opts: &::buffa::DecodeOptions,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            AppEntryOwnedView(::buffa::OwnedView::decode_with_options(bytes, opts)?),
+        )
+    }
+    /// Build from an owned message via an encode → decode round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+    /// message's encoded size exceeds the 2 GiB protobuf limit, or
+    /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+    /// somehow invalid (should not happen for well-formed messages).
+    pub fn from_owned(
+        msg: &super::super::AppEntry,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            AppEntryOwnedView(::buffa::OwnedView::from_owned(msg)?),
+        )
+    }
+    /// Borrow the full [`AppEntryView`] with its lifetime tied to `&self`.
+    #[must_use]
+    pub fn view(&self) -> &AppEntryView<'_> {
+        self.0.reborrow()
+    }
+    /// Convert to the owned message type.
+    ///
+    /// Infallible: this type's constructors wire-decode their
+    /// buffer, and a view produced by wire decoding always
+    /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+    /// whose contract also governs handles converted from a raw
+    /// [`::buffa::OwnedView`].
+    #[must_use]
+    pub fn to_owned_message(&self) -> super::super::AppEntry {
+        self.0.to_owned_message()
+    }
+    /// The underlying bytes buffer.
+    #[must_use]
+    pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+        self.0.bytes()
+    }
+    /// Consume the handle, returning the underlying bytes buffer.
+    #[must_use]
+    pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+        self.0.into_bytes()
+    }
+    /// Field 1: `name`
+    #[must_use]
+    pub fn name(&self) -> &'_ str {
+        self.0.reborrow().name
+    }
+    /// Field 2: `record`
+    #[must_use]
+    pub fn record(
+        &self,
+    ) -> &::buffa::MessageFieldView<super::super::__buffa::view::AppRecordView<'_>> {
+        &self.0.reborrow().record
+    }
+}
+impl ::core::convert::From<::buffa::OwnedView<AppEntryView<'static>>>
+for AppEntryOwnedView {
+    fn from(inner: ::buffa::OwnedView<AppEntryView<'static>>) -> Self {
+        AppEntryOwnedView(inner)
+    }
+}
+impl ::core::convert::From<AppEntryOwnedView>
+for ::buffa::OwnedView<AppEntryView<'static>> {
+    fn from(wrapper: AppEntryOwnedView) -> Self {
+        wrapper.0
+    }
+}
+impl ::core::convert::AsRef<::buffa::OwnedView<AppEntryView<'static>>>
+for AppEntryOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<AppEntryView<'static>> {
+        &self.0
+    }
+}
+impl ::buffa::HasMessageView for super::super::AppEntry {
+    type View<'a> = AppEntryView<'a>;
+    type ViewHandle = AppEntryOwnedView;
+}
+/// The machine one app's unit is placed on: one entry of the state's placements.
+#[derive(Clone, Debug, Default)]
+pub struct PlacementEntryView<'a> {
     /// Field 1: `app`
     pub app: &'a str,
     /// Field 2: `node`
     pub node: u64,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
-impl<'a> ::buffa::MessageView<'a> for PlacementRecordView<'a> {
-    type Owned = super::super::PlacementRecord;
+impl<'a> ::buffa::MessageView<'a> for PlacementEntryView<'a> {
+    type Owned = super::super::PlacementEntry;
     fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
         let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
@@ -6164,18 +6662,18 @@ impl<'a> ::buffa::MessageView<'a> for PlacementRecordView<'a> {
     }
     fn to_owned_message(
         &self,
-    ) -> ::core::result::Result<super::super::PlacementRecord, ::buffa::DecodeError> {
+    ) -> ::core::result::Result<super::super::PlacementEntry, ::buffa::DecodeError> {
         self.to_owned_from_source(None)
     }
     #[allow(clippy::useless_conversion, clippy::needless_update)]
     fn to_owned_from_source(
         &self,
         __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
-    ) -> ::core::result::Result<super::super::PlacementRecord, ::buffa::DecodeError> {
+    ) -> ::core::result::Result<super::super::PlacementEntry, ::buffa::DecodeError> {
         #[allow(unused_imports)]
         use ::buffa::alloc::string::ToString as _;
         let _ = __buffa_src;
-        ::core::result::Result::Ok(super::super::PlacementRecord {
+        ::core::result::Result::Ok(super::super::PlacementEntry {
             app: self.app.to_string(),
             node: self.node,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
@@ -6183,7 +6681,7 @@ impl<'a> ::buffa::MessageView<'a> for PlacementRecordView<'a> {
         })
     }
 }
-impl<'a> ::buffa::ViewEncode<'a> for PlacementRecordView<'a> {
+impl<'a> ::buffa::ViewEncode<'a> for PlacementEntryView<'a> {
     #[allow(clippy::needless_borrow, clippy::let_and_return)]
     fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
@@ -6215,22 +6713,22 @@ impl<'a> ::buffa::ViewEncode<'a> for PlacementRecordView<'a> {
         self.__buffa_unknown_fields.write_to(buf);
     }
 }
-impl<'a> ::buffa::MessageName for PlacementRecordView<'a> {
+impl<'a> ::buffa::MessageName for PlacementEntryView<'a> {
     const PACKAGE: &'static str = "bigiron.v1";
-    const NAME: &'static str = "PlacementRecord";
-    const FULL_NAME: &'static str = "bigiron.v1.PlacementRecord";
-    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.PlacementRecord";
+    const NAME: &'static str = "PlacementEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.PlacementEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.PlacementEntry";
 }
-::buffa::impl_default_view_instance!(PlacementRecordView);
-::buffa::impl_view_reborrow!(PlacementRecordView);
-/** Self-contained, `'static` owned view of a `PlacementRecord` message.
+::buffa::impl_default_view_instance!(PlacementEntryView);
+::buffa::impl_view_reborrow!(PlacementEntryView);
+/** Self-contained, `'static` owned view of a `PlacementEntry` message.
 
- Wraps [`::buffa::OwnedView`]`<`[`PlacementRecordView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+ Wraps [`::buffa::OwnedView`]`<`[`PlacementEntryView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
 
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`PlacementRecordView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`PlacementEntryView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
 #[derive(Clone, Debug)]
-pub struct PlacementRecordOwnedView(::buffa::OwnedView<PlacementRecordView<'static>>);
-impl PlacementRecordOwnedView {
+pub struct PlacementEntryOwnedView(::buffa::OwnedView<PlacementEntryView<'static>>);
+impl PlacementEntryOwnedView {
     /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
     ///
     /// The view borrows directly from the buffer's data; the buffer is
@@ -6244,7 +6742,7 @@ impl PlacementRecordOwnedView {
         bytes: ::buffa::bytes::Bytes,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            PlacementRecordOwnedView(::buffa::OwnedView::decode(bytes)?),
+            PlacementEntryOwnedView(::buffa::OwnedView::decode(bytes)?),
         )
     }
     /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
@@ -6259,7 +6757,7 @@ impl PlacementRecordOwnedView {
         opts: &::buffa::DecodeOptions,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            PlacementRecordOwnedView(
+            PlacementEntryOwnedView(
                 ::buffa::OwnedView::decode_with_options(bytes, opts)?,
             ),
         )
@@ -6273,15 +6771,15 @@ impl PlacementRecordOwnedView {
     /// another [`::buffa::DecodeError`] if the re-encoded bytes are
     /// somehow invalid (should not happen for well-formed messages).
     pub fn from_owned(
-        msg: &super::super::PlacementRecord,
+        msg: &super::super::PlacementEntry,
     ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
         ::core::result::Result::Ok(
-            PlacementRecordOwnedView(::buffa::OwnedView::from_owned(msg)?),
+            PlacementEntryOwnedView(::buffa::OwnedView::from_owned(msg)?),
         )
     }
-    /// Borrow the full [`PlacementRecordView`] with its lifetime tied to `&self`.
+    /// Borrow the full [`PlacementEntryView`] with its lifetime tied to `&self`.
     #[must_use]
-    pub fn view(&self) -> &PlacementRecordView<'_> {
+    pub fn view(&self) -> &PlacementEntryView<'_> {
         self.0.reborrow()
     }
     /// Convert to the owned message type.
@@ -6292,7 +6790,7 @@ impl PlacementRecordOwnedView {
     /// whose contract also governs handles converted from a raw
     /// [`::buffa::OwnedView`].
     #[must_use]
-    pub fn to_owned_message(&self) -> super::super::PlacementRecord {
+    pub fn to_owned_message(&self) -> super::super::PlacementEntry {
         self.0.to_owned_message()
     }
     /// The underlying bytes buffer.
@@ -6316,30 +6814,30 @@ impl PlacementRecordOwnedView {
         self.0.reborrow().node
     }
 }
-impl ::core::convert::From<::buffa::OwnedView<PlacementRecordView<'static>>>
-for PlacementRecordOwnedView {
-    fn from(inner: ::buffa::OwnedView<PlacementRecordView<'static>>) -> Self {
-        PlacementRecordOwnedView(inner)
+impl ::core::convert::From<::buffa::OwnedView<PlacementEntryView<'static>>>
+for PlacementEntryOwnedView {
+    fn from(inner: ::buffa::OwnedView<PlacementEntryView<'static>>) -> Self {
+        PlacementEntryOwnedView(inner)
     }
 }
-impl ::core::convert::From<PlacementRecordOwnedView>
-for ::buffa::OwnedView<PlacementRecordView<'static>> {
-    fn from(wrapper: PlacementRecordOwnedView) -> Self {
+impl ::core::convert::From<PlacementEntryOwnedView>
+for ::buffa::OwnedView<PlacementEntryView<'static>> {
+    fn from(wrapper: PlacementEntryOwnedView) -> Self {
         wrapper.0
     }
 }
-impl ::core::convert::AsRef<::buffa::OwnedView<PlacementRecordView<'static>>>
-for PlacementRecordOwnedView {
-    fn as_ref(&self) -> &::buffa::OwnedView<PlacementRecordView<'static>> {
+impl ::core::convert::AsRef<::buffa::OwnedView<PlacementEntryView<'static>>>
+for PlacementEntryOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<PlacementEntryView<'static>> {
         &self.0
     }
 }
-impl ::buffa::HasMessageView for super::super::PlacementRecord {
-    type View<'a> = PlacementRecordView<'a>;
-    type ViewHandle = PlacementRecordOwnedView;
+impl ::buffa::HasMessageView for super::super::PlacementEntry {
+    type View<'a> = PlacementEntryView<'a>;
+    type ViewHandle = PlacementEntryOwnedView;
 }
-/// The replicated state, and the content of a snapshot. Every repeated field is in ascending key
-/// order.
+/// The replicated state, and the content of a snapshot. Every repeated field is in strictly
+/// ascending key order, and a message that is not is refused.
 #[derive(Clone, Debug, Default)]
 pub struct StateView<'a> {
     /// Absent until the mainframe is founded.
@@ -6351,17 +6849,17 @@ pub struct StateView<'a> {
     /// Field 2: `commissions`
     pub commissions: ::buffa::RepeatedView<
         'a,
-        super::super::__buffa::view::CommissionRecordView<'a>,
+        super::super::__buffa::view::CommissionEntryView<'a>,
     >,
     /// Field 3: `admissions`
     pub admissions: ::buffa::RepeatedView<
         'a,
-        super::super::__buffa::view::AdmissionRecordView<'a>,
+        super::super::__buffa::view::AdmissionEntryView<'a>,
     >,
     /// Field 4: `machines`
     pub machines: ::buffa::RepeatedView<
         'a,
-        super::super::__buffa::view::MachineRecordView<'a>,
+        super::super::__buffa::view::MachineEntryView<'a>,
     >,
     /// Field 5: `voters`
     pub voters: ::buffa::RepeatedView<'a, u64>,
@@ -6374,11 +6872,11 @@ pub struct StateView<'a> {
     /// Field 7: `learners`
     pub learners: ::buffa::RepeatedView<'a, u64>,
     /// Field 8: `apps`
-    pub apps: ::buffa::RepeatedView<'a, super::super::__buffa::view::AppRecordView<'a>>,
+    pub apps: ::buffa::RepeatedView<'a, super::super::__buffa::view::AppEntryView<'a>>,
     /// Field 9: `placements`
     pub placements: ::buffa::RepeatedView<
         'a,
-        super::super::__buffa::view::PlacementRecordView<'a>,
+        super::super::__buffa::view::PlacementEntryView<'a>,
     >,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
@@ -6463,12 +6961,12 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                 let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                 ctx.register_element_memory(
                     ::core::mem::size_of::<
-                        super::super::__buffa::view::CommissionRecordView,
+                        super::super::__buffa::view::CommissionEntryView,
                     >(),
                 )?;
                 view.commissions
                     .push(
-                        <super::super::__buffa::view::CommissionRecordView as ::buffa::MessageView>::decode_view_ctx(
+                        <super::super::__buffa::view::CommissionEntryView as ::buffa::MessageView>::decode_view_ctx(
                             sub,
                             __sub_ctx,
                         )?,
@@ -6483,12 +6981,12 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                 let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                 ctx.register_element_memory(
                     ::core::mem::size_of::<
-                        super::super::__buffa::view::AdmissionRecordView,
+                        super::super::__buffa::view::AdmissionEntryView,
                     >(),
                 )?;
                 view.admissions
                     .push(
-                        <super::super::__buffa::view::AdmissionRecordView as ::buffa::MessageView>::decode_view_ctx(
+                        <super::super::__buffa::view::AdmissionEntryView as ::buffa::MessageView>::decode_view_ctx(
                             sub,
                             __sub_ctx,
                         )?,
@@ -6503,12 +7001,12 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                 let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                 ctx.register_element_memory(
                     ::core::mem::size_of::<
-                        super::super::__buffa::view::MachineRecordView,
+                        super::super::__buffa::view::MachineEntryView,
                     >(),
                 )?;
                 view.machines
                     .push(
-                        <super::super::__buffa::view::MachineRecordView as ::buffa::MessageView>::decode_view_ctx(
+                        <super::super::__buffa::view::MachineEntryView as ::buffa::MessageView>::decode_view_ctx(
                             sub,
                             __sub_ctx,
                         )?,
@@ -6560,11 +7058,11 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                 let __sub_ctx = ctx.descend()?;
                 let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                 ctx.register_element_memory(
-                    ::core::mem::size_of::<super::super::__buffa::view::AppRecordView>(),
+                    ::core::mem::size_of::<super::super::__buffa::view::AppEntryView>(),
                 )?;
                 view.apps
                     .push(
-                        <super::super::__buffa::view::AppRecordView as ::buffa::MessageView>::decode_view_ctx(
+                        <super::super::__buffa::view::AppEntryView as ::buffa::MessageView>::decode_view_ctx(
                             sub,
                             __sub_ctx,
                         )?,
@@ -6579,12 +7077,12 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                 let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                 ctx.register_element_memory(
                     ::core::mem::size_of::<
-                        super::super::__buffa::view::PlacementRecordView,
+                        super::super::__buffa::view::PlacementEntryView,
                     >(),
                 )?;
                 view.placements
                     .push(
-                        <super::super::__buffa::view::PlacementRecordView as ::buffa::MessageView>::decode_view_ctx(
+                        <super::super::__buffa::view::PlacementEntryView as ::buffa::MessageView>::decode_view_ctx(
                             sub,
                             __sub_ctx,
                         )?,
@@ -6931,7 +7429,7 @@ impl StateOwnedView {
         &self,
     ) -> &::buffa::RepeatedView<
         '_,
-        super::super::__buffa::view::CommissionRecordView<'_>,
+        super::super::__buffa::view::CommissionEntryView<'_>,
     > {
         &self.0.reborrow().commissions
     }
@@ -6941,7 +7439,7 @@ impl StateOwnedView {
         &self,
     ) -> &::buffa::RepeatedView<
         '_,
-        super::super::__buffa::view::AdmissionRecordView<'_>,
+        super::super::__buffa::view::AdmissionEntryView<'_>,
     > {
         &self.0.reborrow().admissions
     }
@@ -6949,7 +7447,7 @@ impl StateOwnedView {
     #[must_use]
     pub fn machines(
         &self,
-    ) -> &::buffa::RepeatedView<'_, super::super::__buffa::view::MachineRecordView<'_>> {
+    ) -> &::buffa::RepeatedView<'_, super::super::__buffa::view::MachineEntryView<'_>> {
         &self.0.reborrow().machines
     }
     /// Field 5: `voters`
@@ -6975,7 +7473,7 @@ impl StateOwnedView {
     #[must_use]
     pub fn apps(
         &self,
-    ) -> &::buffa::RepeatedView<'_, super::super::__buffa::view::AppRecordView<'_>> {
+    ) -> &::buffa::RepeatedView<'_, super::super::__buffa::view::AppEntryView<'_>> {
         &self.0.reborrow().apps
     }
     /// Field 9: `placements`
@@ -6984,7 +7482,7 @@ impl StateOwnedView {
         &self,
     ) -> &::buffa::RepeatedView<
         '_,
-        super::super::__buffa::view::PlacementRecordView<'_>,
+        super::super::__buffa::view::PlacementEntryView<'_>,
     > {
         &self.0.reborrow().placements
     }

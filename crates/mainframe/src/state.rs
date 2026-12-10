@@ -248,21 +248,22 @@ pub struct MachineStatusLine {
 }
 
 /// The replicated state. Every machine holds an equal copy, changed only by [`State::apply`] and
-/// [`State::set_membership`] as the log is applied in order.
+/// [`State::set_membership`] as the log is applied in order. The fields are visible to the crate
+/// only so `wire` can rebuild exactly what a snapshot held.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
-    authority: Option<Authority>,
+    pub(crate) authority: Option<Authority>,
     /// The expiry of each commissioned code.
-    commissions: BTreeMap<JoinCode, u64>,
+    pub(crate) commissions: BTreeMap<JoinCode, u64>,
     /// What each admitted key was admitted as. Never removed.
-    admissions: BTreeMap<KeyDigest, Claim>,
-    machines: BTreeMap<NodeId, MachineRecord>,
-    voters: BTreeSet<NodeId>,
-    replaced_voters: Option<BTreeSet<NodeId>>,
-    learners: BTreeSet<NodeId>,
-    apps: BTreeMap<AppName, AppRecord>,
+    pub(crate) admissions: BTreeMap<KeyDigest, Claim>,
+    pub(crate) machines: BTreeMap<NodeId, MachineRecord>,
+    pub(crate) voters: BTreeSet<NodeId>,
+    pub(crate) replaced_voters: Option<BTreeSet<NodeId>>,
+    pub(crate) learners: BTreeSet<NodeId>,
+    pub(crate) apps: BTreeMap<AppName, AppRecord>,
     /// The machine each placed app's unit is placed on. An app that is not here has no placement.
-    placements: BTreeMap<AppName, NodeId>,
+    pub(crate) placements: BTreeMap<AppName, NodeId>,
 }
 
 impl State {

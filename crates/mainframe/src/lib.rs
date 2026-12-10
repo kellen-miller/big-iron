@@ -11,6 +11,7 @@ mod membership;
 pub mod placement;
 mod raft;
 mod state;
+mod wire;
 
 pub use app::{AppName, Component, InvalidAppName};
 pub use failure::{FAILURE_GRACE, SERVE_LEASE, suspects};
@@ -21,3 +22,4 @@ pub use state::{
     MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus, MachineStatusLine, NodeId,
     OVER_BUDGET, OperatorGrant, Outcome, State, Status, StorageStatus,
 };
+pub use wire::{WireError, WireFault};
