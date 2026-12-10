@@ -1,0 +1,39 @@
+// Joining the mainframe: a key asks to be admitted, and gets a certificate once its join code is
+// commissioned.
+edition = "2023";
+
+package bigiron.v1;
+
+import "bigiron/v1/identity.proto";
+import "bigiron/v1/state.proto";
+
+option features.field_presence = IMPLICIT;
+
+// Anyone may call it.
+service JoinService {
+  rpc Join(JoinRequest) returns (JoinResponse);
+}
+
+// A key and what it asks to be admitted as.
+message JoinRequest {
+  PublicKey key = 1;
+  Claim claim = 2;
+}
+
+// The key is admitted.
+message Joined {
+  IssuedCertificate certificate = 1;
+  AuthorityCertificate authority = 2;
+}
+
+// Nothing has changed: the key's code is not commissioned yet.
+message Waiting {
+  JoinCode code = 1;
+}
+
+message JoinResponse {
+  oneof result {
+    Joined joined = 1;
+    Waiting waiting = 2;
+  }
+}

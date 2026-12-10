@@ -1,0 +1,26 @@
+# Run through `cargo xtask generate`, which fetches the pinned plugins into target/tools and
+# formats the generated mod.rs files. The paths are relative to the repository root.
+version: v2
+clean: true
+plugins:
+  # Messages and their borrowed views.
+  - local: target/tools/protoc-gen-buffa
+    out: crates/proto/src/generated
+    strategy: all
+    opt:
+      - views=true
+  # mod.rs files that include the message files.
+  - local: target/tools/protoc-gen-buffa-packaging
+    out: crates/proto/src/generated
+    strategy: all
+  # Service traits and clients, which name the messages under crate::generated.
+  - local: target/tools/protoc-gen-connect-rust
+    out: crates/proto/src/generated/connect
+    opt:
+      - buffa_module=crate::generated
+  # mod.rs files that include the service files.
+  - local: target/tools/protoc-gen-buffa-packaging
+    out: crates/proto/src/generated/connect
+    strategy: all
+    opt:
+      - filter=services

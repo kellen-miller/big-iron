@@ -1,0 +1,46 @@
+// Keys, certificates, digests and the authority, as crates/identity defines them. Each bytes
+// field holds content with its own format, or a value of an exact length.
+edition = "2023";
+
+package bigiron.v1;
+
+option features.field_presence = IMPLICIT;
+
+// The DER bytes of the authority's self-signed certificate.
+message AuthorityCertificate {
+  bytes der = 1;
+}
+
+// The SHA-256 of the authority's certificate: exactly 32 bytes.
+message AuthorityFingerprint {
+  bytes sha256 = 1;
+}
+
+// A raw ML-DSA-65 public key: exactly 1952 bytes.
+message PublicKey {
+  bytes raw = 1;
+}
+
+// The SHA-256 of a public key: exactly 32 bytes.
+message KeyDigest {
+  bytes sha256 = 1;
+}
+
+// The DER bytes of a certificate the authority issued.
+message IssuedCertificate {
+  bytes der = 1;
+}
+
+// The mainframe's certificate authority. It travels only inside the replicated state and the
+// command that founds the mainframe.
+message Authority {
+  AuthorityCertificate certificate = 1;
+  // The ML-DSA-65 private key in PKCS#8 DER form.
+  bytes private_key = 2;
+}
+
+// The first 100 bits of a key's digest: the code's value as 16 big-endian bytes, of which the
+// top 28 bits are zero.
+message JoinCode {
+  bytes value = 1;
+}
