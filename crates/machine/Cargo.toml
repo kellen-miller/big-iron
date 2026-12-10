@@ -9,5 +9,18 @@ license-file.workspace = true
 name = "big-iron"
 path = "src/main.rs"
 
+[dependencies]
+clap.workspace = true
+thiserror.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures.workspace = true
+nix.workspace = true
+rtnetlink.workspace = true
+rustix.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
 [lints]
 workspace = true
