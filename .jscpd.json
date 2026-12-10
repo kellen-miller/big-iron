@@ -1,6 +1,7 @@
 {
   "path": [
-    "src"
+    "crates",
+    "xtask"
   ],
   "format": [
     "rust"
@@ -18,5 +19,5 @@
   ],
   "gitignore": true,
   "mode": "mild",
-  "failOnEmpty": false
+  "failOnEmpty": true
 }
