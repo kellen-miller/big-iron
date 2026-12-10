@@ -10,8 +10,20 @@ name = "big-iron"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+big-iron-identity = { path = "../identity" }
+big-iron-mainframe = { path = "../mainframe" }
 clap.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+openraft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -19,8 +31,6 @@ futures.workspace = true
 nix.workspace = true
 rtnetlink.workspace = true
 rustix.workspace = true
-tokio.workspace = true
-tracing.workspace = true
 
 [lints]
 workspace = true
