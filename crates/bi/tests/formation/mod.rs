@@ -1,0 +1,140 @@
+//! The steps every end-to-end test repeats, done the way a person does them: make an operator
+//! key, start a founder with its grant, connect, and let more machines in by commissioning the
+//! join code each one shows. Machines run on loopback in the test's process; the test reaches
+//! them only through [`Operator`].
+
+use std::error::Error;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use bi::Operator;
+use big_iron::config::MachineConfig;
+use big_iron::machine::Machine;
+use big_iron_mainframe::api::MainframeStatus;
+use big_iron_mainframe::{MachineStatus, OperatorGrant};
+use tokio::time::Instant;
+
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// The operator name every formation uses.
+pub(crate) const OPERATOR: &str = "ada";
+/// How long three machines may take to be up and voting.
+const FORMED_WITHIN: Duration = Duration::from_secs(60);
+/// How long a commissioned machine may take to get its certificate and start.
+const STARTED_WITHIN: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(200);
+
+/// A fresh, empty directory for one test's files, under Cargo's directory for test files.
+pub(crate) fn scratch(test: &str) -> TestResult<PathBuf> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// A machine on loopback with a port the system picks.
+fn machine_config(name: &str) -> MachineConfig {
+    MachineConfig {
+        name: name.to_owned(),
+        listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        advertise: None,
+        found: false,
+        join: None,
+        operator: None,
+        interfaces: Vec::new(),
+    }
+}
+
+/// Starts a machine that founds a new mainframe with `grant` as its first operator.
+pub(crate) async fn found(name: &str, grant: &OperatorGrant) -> TestResult<Machine> {
+    let config = MachineConfig {
+        found: true,
+        operator: Some(grant.clone()),
+        ..machine_config(name)
+    };
+    Ok(Machine::prepare(config).await?.start().await?)
+}
+
+/// Prepares a machine with the operator's join address, commissions the code it shows, and
+/// starts it.
+pub(crate) async fn join(operator: &Operator, name: &str) -> TestResult<Machine> {
+    let config = MachineConfig {
+        join: Some(operator.join_address().await?),
+        ..machine_config(name)
+    };
+    let prepared = Machine::prepare(config).await?;
+    let code = prepared
+        .join_code()
+        .ok_or("a joining machine shows a join code")?;
+    operator.commission(&code).await?;
+    Ok(tokio::time::timeout(STARTED_WITHIN, prepared.start()).await??)
+}
+
+/// Asks for the status until `check` holds, tolerating failed answers until `limit`.
+pub(crate) async fn wait_status(
+    operator: &Operator,
+    limit: Duration,
+    what: &str,
+    check: impl Fn(&MainframeStatus) -> bool,
+) -> TestResult<MainframeStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let last = match operator.status().await {
+            Ok(status) if check(&status) => return Ok(status),
+            Ok(status) => format!("{status:?}"),
+            Err(error) => error.to_string(),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {what}; last: {last}").into());
+        }
+
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Whether the status lists `machines` machines, all up, and as many voters.
+pub(crate) fn all_up_and_voting(status: &MainframeStatus, machines: usize) -> bool {
+    status.status.machines.len() == machines
+        && status
+            .status
+            .machines
+            .iter()
+            .all(|line| line.status == MachineStatus::Up)
+        && status.status.voters.len() == machines
+}
+
+/// A mainframe of three machines and its operator.
+pub(crate) struct Formation {
+    /// The operator file.
+    pub(crate) path: PathBuf,
+    pub(crate) operator: Operator,
+    /// The founder first, then the machines in the order they joined.
+    pub(crate) machines: Vec<Machine>,
+}
+
+/// Initializes an operator in a fresh directory for `test`, founds a mainframe with its grant,
+/// connects, lets two more machines in, and waits until all three are up and voting.
+pub(crate) async fn form(test: &str) -> TestResult<Formation> {
+    let path = scratch(test)?.join("operator.toml");
+    let grant = Operator::init(&path, OPERATOR)?;
+    let founder = found("first", &grant).await?;
+    let operator = Operator::connect(&path, &founder.join_address(), Vec::new()).await?;
+    let second = join(&operator, "second").await?;
+    let third = join(&operator, "third").await?;
+    wait_status(
+        &operator,
+        FORMED_WITHIN,
+        "three machines up and voting",
+        |status| all_up_and_voting(status, 3),
+    )
+    .await?;
+    Ok(Formation {
+        path,
+        operator,
+        machines: vec![founder, second, third],
+    })
+}
