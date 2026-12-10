@@ -1,0 +1,9 @@
+[package]
+name = "big-iron-units"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
