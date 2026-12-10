@@ -6,4 +6,8 @@
 pub mod boot;
 pub mod config;
 pub mod consensus;
+mod join;
+mod leader;
+pub mod machine;
+mod operator;
 pub mod transport;

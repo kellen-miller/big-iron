@@ -179,6 +179,7 @@ dependencies = [
  "big-iron-mainframe",
  "clap",
  "futures",
+ "getrandom 0.4.4",
  "http-body-util",
  "hyper",
  "hyper-util",

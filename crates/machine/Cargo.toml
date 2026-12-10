@@ -14,6 +14,7 @@ base64.workspace = true
 big-iron-identity = { path = "../identity" }
 big-iron-mainframe = { path = "../mainframe" }
 clap.workspace = true
+getrandom.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
