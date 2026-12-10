@@ -13,7 +13,7 @@ use crate::{AuthorityFingerprint, IdentityError, KeyDigest, deserialize_text};
 const MOST_ENDPOINTS: usize = 8;
 /// A join code holds 100 bits, 5 to a symbol.
 const CODE_SYMBOLS: usize = 20;
-const CODE_BITS: u32 = 100;
+pub(crate) const CODE_BITS: u32 = 100;
 /// Crockford's base32 alphabet: no `I`, `L`, `O` or `U`.
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -88,7 +88,7 @@ impl FromStr for JoinAddress {
 /// operator types it to commission the machine. Its one text form, also in JSON, is 20 symbols of
 /// Crockford base32 in upper case, in groups of four joined by `-`: `K7QF-2M9X-PTRA-4WZC-81DN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct JoinCode(u128);
+pub struct JoinCode(pub(crate) u128);
 
 impl KeyDigest {
     /// This key's join code: the first 12 bytes of the digest and the high 4 bits of the 13th.
