@@ -692,3 +692,5 @@ fn status_json_has_no_key_material() {
 
     assert!(json.contains("joiner"));
 }
+
+mod apps;

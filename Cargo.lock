@@ -264,11 +264,13 @@ dependencies = [
 name = "big-iron-mainframe"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "big-iron-identity",
  "futures",
  "openraft",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
 ]
 

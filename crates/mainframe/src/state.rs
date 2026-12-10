@@ -7,6 +7,8 @@ use std::net::SocketAddr;
 use big_iron_identity::{Authority, JoinCode, KeyDigest, is_operator_name};
 use serde::{Deserialize, Serialize};
 
+use crate::app::{AppName, Component};
+
 /// A machine's id in the consensus group. It is never reused: a machine that boots again joins
 /// under a fresh id.
 pub type NodeId = u64;
@@ -15,6 +17,18 @@ pub type NodeId = u64;
 pub const MAX_COMMISSIONS: usize = 64;
 const LONGEST_MACHINE_NAME: usize = 64;
 const LONGEST_ARCH: usize = 16;
+/// The largest component one app may have, in bytes.
+pub const COMPONENT_LIMIT: usize = 16 * 1024 * 1024;
+/// The most bytes the components of all apps may take together. Every machine holds the whole
+/// state in memory and every deploy travels to every machine, so the total is bounded.
+pub const APPS_BUDGET: usize = 32 * 1024 * 1024;
+/// How the reason of a deploy rejected for [`APPS_BUDGET`] begins, so a caller can tell it from
+/// the other rejections.
+pub const OVER_BUDGET: &str = "over the storage budget for apps";
+/// The port a machine serves the mainframe on, which no app may take.
+const MAINFRAME_PORT: u16 = 7443;
+/// Ports below this are not offered to apps.
+const FIRST_APP_PORT: u16 = 1024;
 
 /// What a machine tells the mainframe about itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,8 +145,16 @@ pub enum Command {
         info: MachineInfo,
         now: u64,
     },
-    /// Marks a machine down for good.
+    /// Marks a machine down for good, and clears every placement on it.
     MarkMachineDown { node: NodeId },
+    /// Deploys a new app, or replaces the component of a deployed one.
+    DeployApp {
+        name: AppName,
+        port: u16,
+        component: Component,
+    },
+    /// Places the unit of `app` on `node`.
+    PlaceUnit { app: AppName, node: NodeId },
 }
 
 impl fmt::Display for Command {
@@ -142,6 +164,8 @@ impl fmt::Display for Command {
             Command::Commission { code, .. } => write!(f, "commission join code {code}"),
             Command::AdmitMachine { node, .. } => write!(f, "admit node {node}"),
             Command::MarkMachineDown { node } => write!(f, "mark node {node} down"),
+            Command::DeployApp { name, port, .. } => write!(f, "deploy app {name} on port {port}"),
+            Command::PlaceUnit { app, node } => write!(f, "place app {app} on node {node}"),
         }
     }
 }
@@ -171,14 +195,44 @@ pub struct MachineRecord {
     pub status: MachineStatus,
 }
 
-/// What `bi mainframe status` shows. It never contains the authority key, a key fingerprint or a
-/// join code.
+/// A deployed app.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRecord {
+    pub port: u16,
+    pub component: Component,
+}
+
+/// What `bi mainframe status` shows. It never contains the authority key, a key fingerprint, a
+/// join code or component bytes. It describes what the mainframe intends: whether a unit has
+/// actually loaded on its machine is not part of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// Sorted by name, then node id.
     pub machines: Vec<MachineStatusLine>,
     /// The newest voter set, in ascending order.
     pub voters: Vec<NodeId>,
+    /// Sorted by name.
+    pub apps: Vec<AppStatusLine>,
+    pub storage: StorageStatus,
+}
+
+/// One app in [`Status`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStatusLine {
+    pub name: AppName,
+    pub port: u16,
+    /// The name of the machine the app's unit is placed on.
+    pub placed_on: Option<String>,
+    /// The SHA-256 digest of the component, as hex.
+    pub digest: String,
+}
+
+/// How much of [`APPS_BUDGET`] the components use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageStatus {
+    /// Bytes of all components together.
+    pub used: u64,
+    pub budget: u64,
 }
 
 /// One machine in [`Status`].
@@ -206,6 +260,9 @@ pub struct State {
     voters: BTreeSet<NodeId>,
     replaced_voters: Option<BTreeSet<NodeId>>,
     learners: BTreeSet<NodeId>,
+    apps: BTreeMap<AppName, AppRecord>,
+    /// The machine each placed app's unit is placed on. An app that is not here has no placement.
+    placements: BTreeMap<AppName, NodeId>,
 }
 
 impl State {
@@ -256,18 +313,114 @@ impl State {
                 info,
                 now,
             } => self.admit_machine(key, *node, info, *now),
-            Command::MarkMachineDown { node } => match self.machines.get_mut(node) {
-                None => Outcome::rejected("no such machine"),
-                Some(record) if record.status == MachineStatus::Down => {
-                    Outcome::rejected("the machine is already down")
-                }
-
-                Some(record) => {
-                    record.status = MachineStatus::Down;
-                    Outcome::Applied
-                }
-            },
+            Command::MarkMachineDown { node } => self.mark_down(*node),
+            Command::DeployApp {
+                name,
+                port,
+                component,
+            } => self.deploy(name, *port, component),
+            Command::PlaceUnit { app, node } => self.place(app, *node),
         }
+    }
+
+    /// Implements `MarkDown(m)` of `specs/Placement.tla`, the effect `Detect` and `Suspect`
+    /// share: marks the machine down and clears every placement on it.
+    fn mark_down(&mut self, node: NodeId) -> Outcome {
+        match self.machines.get_mut(&node) {
+            None => Outcome::rejected("no such machine"),
+            Some(record) if record.status == MachineStatus::Down => {
+                Outcome::rejected("the machine is already down")
+            }
+
+            Some(record) => {
+                record.status = MachineStatus::Down;
+                self.placements.retain(|_, placed| *placed != node);
+                Outcome::Applied
+            }
+        }
+    }
+
+    /// Implements `Deploy(a)` of `specs/Placement.tla`: a new app is recorded with no placement.
+    /// Deploying an app again on the same port replaces its component and keeps its placement;
+    /// changing its port is not supported. The components of all apps, as they would be after
+    /// this deploy, must fit in [`APPS_BUDGET`].
+    fn deploy(&mut self, name: &AppName, port: u16, component: &Component) -> Outcome {
+        if port < FIRST_APP_PORT || port == MAINFRAME_PORT {
+            return Outcome::rejected("an app port must be 1024 or above and not 7443");
+        }
+
+        let size = component.bytes().len();
+        if size == 0 {
+            return Outcome::rejected("the component is empty");
+        }
+
+        if size > COMPONENT_LIMIT {
+            return Outcome::rejected("the component is larger than 16 MiB");
+        }
+
+        if self
+            .apps
+            .iter()
+            .any(|(other, record)| other != name && record.port == port)
+        {
+            return Outcome::rejected("another app already uses this port");
+        }
+
+        let replaced = match self.apps.get(name) {
+            Some(record) if record.port != port => {
+                return Outcome::rejected("an app cannot change its port");
+            }
+
+            Some(record) => record.component.bytes().len(),
+            None => 0,
+        };
+        let used = self.apps_bytes();
+        let after = used - replaced + size;
+        if after > APPS_BUDGET {
+            return Outcome::Rejected {
+                reason: format!(
+                    "{OVER_BUDGET}: {used} of {APPS_BUDGET} bytes are in use, and this deploy \
+                     would make it {after}"
+                ),
+            };
+        }
+
+        self.apps.insert(
+            name.clone(),
+            AppRecord {
+                port,
+                component: component.clone(),
+            },
+        );
+        Outcome::Applied
+    }
+
+    /// Implements `Place(a, m)` of `specs/Placement.tla`: the app is deployed and has no
+    /// placement. The spec asks only that the machine is not marked down; here it must also be
+    /// `Up`, so a machine still joining is not chosen.
+    fn place(&mut self, app: &AppName, node: NodeId) -> Outcome {
+        if !self.apps.contains_key(app) {
+            return Outcome::rejected("no such app");
+        }
+
+        if self.placements.contains_key(app) {
+            return Outcome::rejected("the app is already placed");
+        }
+
+        if self.machines.get(&node).map(|record| record.status) != Some(MachineStatus::Up) {
+            return Outcome::rejected("the machine is not up");
+        }
+
+        self.placements.insert(app.clone(), node);
+        Outcome::Applied
+    }
+
+    /// Bytes of all components together.
+    fn apps_bytes(&self) -> usize {
+        self.apps
+            .values()
+            .map(|record| record.component.bytes().len())
+            .sum()
     }
 
     /// Records or renews the commission for `code`. A commission is live while its expiry is
@@ -429,7 +582,24 @@ impl State {
         self.machines.iter().map(|(node, record)| (*node, record))
     }
 
-    /// The machines sorted by name then node id, and the newest voters in ascending order.
+    #[must_use]
+    pub fn app(&self, name: &AppName) -> Option<&AppRecord> {
+        self.apps.get(name)
+    }
+
+    /// Every deployed app, in name order.
+    pub fn apps(&self) -> impl Iterator<Item = (&AppName, &AppRecord)> {
+        self.apps.iter()
+    }
+
+    /// The machine the app's unit is placed on.
+    #[must_use]
+    pub fn placement(&self, app: &AppName) -> Option<NodeId> {
+        self.placements.get(app).copied()
+    }
+
+    /// The machines sorted by name then node id, the newest voters in ascending order, the apps
+    /// in name order and the bytes their components use.
     #[must_use]
     pub fn status(&self) -> Status {
         let mut machines: Vec<MachineStatusLine> = self
@@ -444,9 +614,26 @@ impl State {
             })
             .collect();
         machines.sort_by(|a, b| a.name.cmp(&b.name).then(a.node.cmp(&b.node)));
+        let apps = self
+            .apps()
+            .map(|(name, record)| AppStatusLine {
+                name: name.clone(),
+                port: record.port,
+                placed_on: self
+                    .placement(name)
+                    .and_then(|node| self.machine(node))
+                    .map(|machine| machine.info.name.clone()),
+                digest: record.component.digest_hex(),
+            })
+            .collect();
         Status {
             machines,
             voters: self.voters.iter().copied().collect(),
+            apps,
+            storage: StorageStatus {
+                used: u64::try_from(self.apps_bytes()).unwrap_or(u64::MAX),
+                budget: u64::try_from(APPS_BUDGET).unwrap_or(u64::MAX),
+            },
         }
     }
 }
