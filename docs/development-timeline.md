@@ -1,3 +1,5 @@
+> **Historical.** This document describes an earlier idea for Big Iron, a distributed hyperkernel. It is kept as background and does not describe what is being built. See the [roadmap](roadmap.md).
+
 # Development Roadmap for the Big Iron Hyperkernel
 
 Big Iron is a **distributed hyperkernel** project aiming to combine multiple x86 PCs (connected via 1 GbE) into a single

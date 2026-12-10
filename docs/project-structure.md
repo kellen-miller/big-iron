@@ -1,3 +1,5 @@
+> **Historical.** This document describes an earlier idea for Big Iron, a distributed hyperkernel. It is kept as background and does not describe what is being built. See the [roadmap](roadmap.md).
+
 # Project Structure
 
 The following is a basic project structure for the Rust implementation of the distributed hyperkernel. The layout
