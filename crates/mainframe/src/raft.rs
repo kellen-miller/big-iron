@@ -20,6 +20,10 @@ use tokio::sync::{Mutex, watch};
 
 use crate::state::{Command, MachineInfo, NodeId, Outcome, State};
 
+mod wire;
+
+pub use wire::RaftMessage;
+
 openraft::declare_raft_types!(
     /// The types the mainframe's consensus group uses.
     pub TypeConfig:
@@ -149,14 +153,14 @@ struct Machine {
     state: Arc<State>,
     last_applied: Option<LogIdOf<TypeConfig>>,
     membership: StoredMembershipOf<TypeConfig>,
-    snapshot: Option<SnapshotOf<TypeConfig, Vec<u8>>>,
+    snapshot: Option<SnapshotOf<TypeConfig, Arc<State>>>,
     published: watch::Sender<Arc<State>>,
 }
 
 impl Machine {
     /// Replaces the state and tells every receiver.
-    fn publish(&mut self, state: State) {
-        self.state = Arc::new(state);
+    fn publish(&mut self, state: Arc<State>) {
+        self.state = state;
         self.published.send_replace(Arc::clone(&self.state));
     }
 }
@@ -185,9 +189,10 @@ impl StateMachine {
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
-    /// The state serialized as JSON. The snapshot's metadata carries the last applied log id and
-    /// the membership.
-    type SnapshotData = Vec<u8>;
+    /// The state itself, shared with the state machine, so building or installing a snapshot
+    /// serializes nothing. The snapshot's metadata carries the last applied log id and the
+    /// membership.
+    type SnapshotData = Arc<State>;
     type SnapshotBuilder = StateMachine;
 
     async fn applied_state(
@@ -235,7 +240,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             }
         }
 
-        machine.publish(state);
+        machine.publish(Arc::new(state));
         drop(machine);
         for (responder, outcome) in answers {
             responder.send(outcome);
@@ -253,15 +258,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         meta: &SnapshotMetaOf<TypeConfig>,
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
-        let state: State = serde_json::from_slice(&snapshot).map_err(io::Error::other)?;
         let mut machine = self.machine.lock().await;
         machine.last_applied = meta.last_log_id;
         machine.membership = meta.last_membership.clone();
+        machine.publish(Arc::clone(&snapshot));
         machine.snapshot = Some(Snapshot {
             meta: meta.clone(),
             snapshot,
         });
-        machine.publish(state);
         Ok(())
     }
 
@@ -273,19 +277,18 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Arc<State>;
 
     async fn build_snapshot(
         &mut self,
     ) -> Result<SnapshotOf<TypeConfig, Self::SnapshotData>, io::Error> {
         let mut machine = self.machine.lock().await;
-        let data = serde_json::to_vec(&*machine.state).map_err(io::Error::other)?;
         let snapshot = Snapshot {
             meta: SnapshotMeta {
                 last_log_id: machine.last_applied,
                 last_membership: machine.membership.clone(),
             },
-            snapshot: data,
+            snapshot: Arc::clone(&machine.state),
         };
         machine.snapshot = Some(snapshot.clone());
         Ok(snapshot)
