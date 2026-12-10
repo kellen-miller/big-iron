@@ -50,6 +50,21 @@ command to paste, then waits for Ctrl-C and stops everything.
 
 `cargo xtask check` runs every check CI runs.
 
+## How the programs talk
+
+Each machine listens on one port: mutual-TLS HTTP/2. Machines and `bi` talk
+over it in gRPC, with protobuf messages for consensus, joining and the
+operator's commands, defined in `proto/bigiron/v1/`. An app's own HTTP passes
+through unchanged. [docs/wire.md](docs/wire.md) has the rules and how to add
+a method.
+
+After changing a `.proto` file, regenerate the code in
+`crates/proto/src/generated/` and check it in:
+
+    cargo xtask generate
+
+`cargo xtask check` fails when the generated code is stale.
+
 ## A mainframe by hand on one computer
 
 No virtual machines: each machine is the `big-iron` program on its own port.
@@ -90,6 +105,8 @@ port is in use and keep running.
 
 - [docs/roadmap.md](docs/roadmap.md): what is planned, in order, and the
   rules every plan follows (for one, post-quantum cryptography only).
+- [docs/wire.md](docs/wire.md): how machines and `bi` talk, and how to add
+  a method.
 - [GLOSSARY.md](GLOSSARY.md): the words this project uses.
 - [specs/](specs/): TLA+ specifications, checked in CI.
 
