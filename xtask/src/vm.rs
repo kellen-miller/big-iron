@@ -19,6 +19,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How many console lines a failed wait shows.
 const CONSOLE_TAIL_LINES: usize = 40;
 
+/// The longest `-append` value the rig passes. The kernel cuts its command line at about 2000
+/// characters, which would silently drop the last settings.
+const MAX_KERNEL_COMMAND_LINE: usize = 1_900;
+
 /// Everything needed to start one virtual machine.
 pub(crate) struct VmSpec {
     pub(crate) name: String,
@@ -55,7 +59,6 @@ pub(crate) struct Vm {
     child: Child,
     log: PathBuf,
     qemu_log: PathBuf,
-    accelerated: bool,
 }
 
 impl Vm {
@@ -138,6 +141,13 @@ impl Vm {
         }
 
         let append = kernel_arguments.join(" ");
+        if append.len() > MAX_KERNEL_COMMAND_LINE {
+            bail!(
+                "{}: the kernel command line is {} characters, more than the {MAX_KERNEL_COMMAND_LINE} the rig allows: {append}",
+                spec.name,
+                append.len()
+            );
+        }
 
         let mut qemu_log_name = spec.log.as_os_str().to_owned();
         qemu_log_name.push(".qemu");
@@ -174,13 +184,7 @@ impl Vm {
             child,
             log: spec.log.clone(),
             qemu_log,
-            accelerated: host_accel.is_some(),
         })
-    }
-
-    /// Whether the machine runs with hardware acceleration rather than emulation.
-    pub(crate) fn accelerated(&self) -> bool {
-        self.accelerated
     }
 
     /// Waits for the guest console to show a line containing `needle` and returns that line.
