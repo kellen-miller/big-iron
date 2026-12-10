@@ -6,11 +6,13 @@ publish.workspace = true
 license-file.workspace = true
 
 [dependencies]
+base64.workspace = true
 big-iron-identity = { path = "../identity" }
 futures.workspace = true
 openraft.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]

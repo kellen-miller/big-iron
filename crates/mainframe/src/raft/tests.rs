@@ -19,6 +19,8 @@ use openraft::{
 };
 
 use super::{LogStore, StateMachine, TypeConfig};
+use crate::app::{AppName, Component};
+use crate::placement;
 use crate::state::{
     Claim, Command, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome, State,
 };
@@ -148,6 +150,57 @@ async fn a_single_node_raft_applies_writes_and_publishes_the_state() {
     );
     assert_eq!(state.voters(), &[NODE].into());
     assert_eq!(state.replaced_voters(), None);
+
+    raft.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_deployed_app_is_placed_through_raft_and_cleared_when_its_machine_goes_down() {
+    let (state_machine, mut published) = StateMachine::new();
+    let config = Arc::new(Config::default().validate().expect("config"));
+    let raft = Raft::new(NODE, config, NoPeers, LogStore::default(), state_machine)
+        .await
+        .expect("raft");
+    raft.initialize(BTreeMap::from([(NODE, info())]))
+        .await
+        .expect("initialize");
+    let app: AppName = "hello".parse().expect("app name");
+
+    let founded = raft
+        .client_write(found(Authority::create().expect("authority"), key()))
+        .await
+        .expect("write found");
+    let deployed = raft
+        .client_write(Command::DeployApp {
+            name: app.clone(),
+            port: 8080,
+            component: Component::new(b"wasm".to_vec()),
+        })
+        .await
+        .expect("write deploy");
+    assert_eq!(founded.data, Outcome::Applied);
+    assert_eq!(deployed.data, Outcome::Applied);
+
+    let state = published.borrow_and_update().clone();
+    let decided = placement::decide(&state);
+    assert_eq!(decided.len(), 1);
+    for command in decided {
+        let placed = raft.client_write(command).await.expect("write placement");
+        assert_eq!(placed.data, Outcome::Applied);
+    }
+
+    let placed = published.borrow_and_update().clone();
+    assert_eq!(placed.placement(&app), Some(NODE));
+    assert!(placement::decide(&placed).is_empty());
+
+    let marked = raft
+        .client_write(Command::MarkMachineDown { node: NODE })
+        .await
+        .expect("write mark down");
+    assert_eq!(marked.data, Outcome::Applied);
+    let cleared = published.borrow_and_update().clone();
+    assert_eq!(cleared.placement(&app), None);
+    assert!(cleared.app(&app).is_some());
 
     raft.shutdown().await.expect("shutdown");
 }

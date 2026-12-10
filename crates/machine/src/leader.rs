@@ -5,13 +5,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_mainframe::{MembershipChange, NodeId, next_change};
+use big_iron_mainframe::{MembershipChange, NodeId, Outcome, next_change, placement};
 
 use crate::consensus::{Consensus, ConsensusError};
 
 /// The loop wakes at least this often, as well as whenever the replicated state changes.
 const WAKE_EVERY: Duration = Duration::from_secs(1);
-/// How long one membership call may take before the loop gives up on it.
+/// How long one membership call or proposal may take before the loop gives up on it.
 const CALL_LIMIT: Duration = Duration::from_secs(5);
 
 /// Runs the leader duties of machine `node` until the consensus stops. Every command goes through
@@ -43,6 +43,31 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
                 }
 
                 None => {}
+            }
+
+            // Placement: one command per unplaced app. The state may move on while they are
+            // proposed, so a rejection is expected now and then; the next wake decides again.
+            for command in placement::decide(&state) {
+                let description = command.to_string();
+                match tokio::time::timeout(CALL_LIMIT, consensus.propose(command)).await {
+                    Ok(Ok(Outcome::Applied)) => tracing::info!(%description, "placed a unit"),
+                    Ok(Ok(Outcome::Rejected { reason })) => {
+                        tracing::debug!(%description, %reason, "placement rejected");
+                    }
+
+                    Ok(Err(error)) => {
+                        tracing::warn!(%description, %error, "placement failed; trying again");
+                        break;
+                    }
+
+                    Err(_) => {
+                        tracing::warn!(
+                            %description,
+                            "placement did not finish in {CALL_LIMIT:?}; trying again"
+                        );
+                        break;
+                    }
+                }
             }
         }
 

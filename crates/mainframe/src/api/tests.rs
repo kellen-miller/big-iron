@@ -1,7 +1,7 @@
 use big_iron_identity::Authority;
 
 use super::MainframeStatus;
-use crate::state::{MachineStatus, MachineStatusLine, Status};
+use crate::state::{AppStatusLine, MachineStatus, MachineStatusLine, Status, StorageStatus};
 
 #[test]
 fn mainframe_status_has_the_status_fields_at_the_top_level_and_reads_back_equal() {
@@ -16,6 +16,16 @@ fn mainframe_status_has_the_status_fields_at_the_top_level_and_reads_back_equal(
                 voter: true,
             }],
             voters: vec![1],
+            apps: vec![AppStatusLine {
+                name: "hello".parse().expect("app name"),
+                port: 8080,
+                placed_on: Some("first".to_owned()),
+                digest: "ab".repeat(32),
+            }],
+            storage: StorageStatus {
+                used: 1024,
+                budget: 2048,
+            },
         },
         leader: Some("first".to_owned()),
         authority: Authority::create()
@@ -32,7 +42,17 @@ fn mainframe_status_has_the_status_fields_at_the_top_level_and_reads_back_equal(
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["authority", "leader", "machines", "voters"]);
+    assert_eq!(
+        keys,
+        [
+            "apps",
+            "authority",
+            "leader",
+            "machines",
+            "storage",
+            "voters"
+        ]
+    );
     assert_eq!(json["authority"], answer.authority.to_string());
     assert_eq!(json["voters"], serde_json::json!([1]));
 
