@@ -72,7 +72,7 @@ pub fn is_operator_name(name: &str) -> bool {
 /// The DER bytes of the authority's self-signed certificate.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct AuthorityCertificate(#[serde(with = "crate::base64url")] Vec<u8>);
+pub struct AuthorityCertificate(#[serde(with = "crate::base64url")] pub(crate) Vec<u8>);
 
 impl AuthorityCertificate {
     /// The SHA-256 of the certificate, which a join address carries.
@@ -127,7 +127,7 @@ impl<'de> Deserialize<'de> for AuthorityFingerprint {
 /// request; a certificate for a key the sender does not hold is useless to it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct PublicKey(#[serde(with = "crate::base64url")] [u8; PUBLIC_KEY_LEN]);
+pub struct PublicKey(#[serde(with = "crate::base64url")] pub(crate) [u8; PUBLIC_KEY_LEN]);
 
 impl PublicKey {
     /// The SHA-256 of the key, which the mainframe records when it admits the key.
@@ -191,7 +191,7 @@ impl<'de> Deserialize<'de> for KeyDigest {
 /// The DER bytes of a certificate the authority issued.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct IssuedCertificate(#[serde(with = "crate::base64url")] Vec<u8>);
+pub struct IssuedCertificate(#[serde(with = "crate::base64url")] pub(crate) Vec<u8>);
 
 impl IssuedCertificate {
     pub(crate) fn der(&self) -> CertificateDer<'static> {
@@ -208,7 +208,7 @@ impl fmt::Debug for IssuedCertificate {
 /// An ML-DSA-65 private key in PKCS#8 form. Its `Debug` output never includes the bytes.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct PrivateKey(#[serde(with = "crate::base64url")] Vec<u8>);
+pub(crate) struct PrivateKey(#[serde(with = "crate::base64url")] pub(crate) Vec<u8>);
 
 impl PrivateKey {
     fn generate() -> Result<PrivateKey, IdentityError> {
@@ -217,7 +217,13 @@ impl PrivateKey {
         ))
     }
 
+    /// Reads the key. The bytes must be exactly one DER document: the key library itself would
+    /// accept bytes after it, and then two different byte strings would be the same key.
     fn key_pair(&self) -> Result<KeyPair, IdentityError> {
+        if !matches!(x509_parser::der_parser::parse_der(&self.0), Ok(([], _))) {
+            return Err(IdentityError::Key("not one DER document".to_owned()));
+        }
+
         let der = PrivatePkcs8KeyDer::from(self.0.as_slice());
         KeyPair::from_pkcs8_der_and_sign_algo(&der, &PKCS_ML_DSA_65)
             .map_err(|error| IdentityError::Key(error.to_string()))
@@ -273,8 +279,8 @@ fn authority_params() -> Result<CertificateParams, IdentityError> {
 /// the replicated state, so every machine can issue certificates.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Authority {
-    certificate: AuthorityCertificate,
-    key: PrivateKey,
+    pub(crate) certificate: AuthorityCertificate,
+    pub(crate) key: PrivateKey,
 }
 
 impl Authority {
@@ -290,6 +296,27 @@ impl Authority {
             certificate: AuthorityCertificate(certificate.der().to_vec()),
             key,
         })
+    }
+
+    /// Puts an authority back together from a certificate and a private key that arrived apart,
+    /// checking what [`Authority::create`] guarantees by construction: the key is the private
+    /// half of the public key the certificate holds.
+    ///
+    /// Fails with [`IdentityError::Key`] for a key that is not an ML-DSA-65 PKCS#8 key,
+    /// [`IdentityError::Certificate`] for a certificate that does not parse, and
+    /// [`IdentityError::WrongKey`] when the certificate holds another public key.
+    pub(crate) fn from_parts(
+        certificate: AuthorityCertificate,
+        key: PrivateKey,
+    ) -> Result<Authority, IdentityError> {
+        let public_key = key.key_pair()?.subject_public_key_info();
+        let (_, parsed) = x509_parser::parse_x509_certificate(&certificate.0)
+            .map_err(|error| IdentityError::Certificate(error.to_string()))?;
+        if parsed.public_key().raw != public_key {
+            return Err(IdentityError::WrongKey);
+        }
+
+        Ok(Authority { certificate, key })
     }
 
     #[must_use]

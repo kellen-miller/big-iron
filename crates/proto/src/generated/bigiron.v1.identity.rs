@@ -622,8 +622,8 @@ impl ::buffa::ExtensionSet for Authority {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The first 100 bits of a key's digest: the code's value as 16 big-endian bytes, of which the
-/// top 28 bits are zero.
+/// The first 100 bits of a key's digest, in order, packed into exactly 13 bytes: the low 4 bits
+/// of the last byte are zero.
 #[derive(Clone, PartialEq, Default)]
 pub struct JoinCode {
     /// Field 1: `value`

@@ -1373,8 +1373,8 @@ impl ::buffa::HasMessageView for super::super::Authority {
     type View<'a> = AuthorityView<'a>;
     type ViewHandle = AuthorityOwnedView;
 }
-/// The first 100 bits of a key's digest: the code's value as 16 big-endian bytes, of which the
-/// top 28 bits are zero.
+/// The first 100 bits of a key's digest, in order, packed into exactly 13 bytes: the low 4 bits
+/// of the last byte are zero.
 #[derive(Clone, Debug, Default)]
 pub struct JoinCodeView<'a> {
     /// Field 1: `value`

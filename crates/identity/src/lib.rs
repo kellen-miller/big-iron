@@ -19,6 +19,7 @@ use serde::{Deserialize, Deserializer};
 mod certificate;
 mod join;
 mod tls;
+mod wire;
 
 pub use certificate::{
     Authority, AuthorityCertificate, AuthorityFingerprint, Identity, IssuedCertificate, KeyDigest,
@@ -26,6 +27,7 @@ pub use certificate::{
 };
 pub use join::{JoinAddress, JoinCode};
 pub use tls::join_tls;
+pub use wire::{WireError, WireFault};
 
 /// The name every machine certificate carries and every client checks, whatever address it dials.
 pub const SERVER_NAME: &str = "machine.big-iron.internal";
@@ -51,7 +53,7 @@ pub enum IdentityError {
     FingerprintMismatch,
     #[error("the issued certificate does not verify against the authority: {0}")]
     NotIssuedByAuthority(rustls::Error),
-    #[error("the issued certificate holds a different public key")]
+    #[error("the certificate holds a different public key")]
     WrongKey,
     #[error("the issued certificate names no machine or operator")]
     NoRole,
