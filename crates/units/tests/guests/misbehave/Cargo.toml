@@ -1,0 +1,15 @@
+[package]
+name = "misbehave"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+futures-lite = "1"
+wstd = "0.6"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# A guest built for WebAssembly on its own, not part of the repository's workspace.
+[workspace]
