@@ -52,8 +52,10 @@ Install to disk on real PCs and Intel Macs from a USB stick. The mainframe's
 state survives a power cut. Big Iron upgrades itself on every machine and
 rolls back a bad upgrade. A small stable core of machines holds the
 mainframe's state while other devices come and go, sleep, and run on battery.
-New devices join by network boot or by scanning a code. Releases are built
-and published, including what distributing a Linux kernel requires.
+New devices join by network boot or by scanning a code. An installed machine
+reads its settings from a TOML file on its disk, in place of the kernel
+command line that plan 1 uses. Releases are built and published, including
+what distributing a Linux kernel requires.
 
 **Plan 4. Storage.**
 Apps keep data across restarts and moves. Every disk joins one replicated
