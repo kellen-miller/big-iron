@@ -2,3 +2,14 @@
 //! commands that can change the state, applies them deterministically, and provides the storage
 //! `openraft` needs. It contains the placement, membership and failure policies as pure
 //! functions, and does no networking.
+
+mod membership;
+mod raft;
+mod state;
+
+pub use membership::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
+pub use raft::{LogStore, StateMachine, TypeConfig};
+pub use state::{
+    Claim, Command, EnrollmentRecord, MachineInfo, MachineRecord, MachineStatus, MachineStatusLine,
+    NodeId, Outcome, Redemption, State, Status,
+};
