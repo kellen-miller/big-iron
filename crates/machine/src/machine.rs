@@ -19,7 +19,7 @@ use crate::config::{ConfigError, MachineConfig};
 use crate::consensus::{Consensus, ConsensusError};
 use crate::ingress::Ingress;
 pub use crate::join::JoinError;
-use crate::transport::{BoundListener, Listener, Peers, Routes, TransportError};
+use crate::transport::{BoundListener, Listener, Peers, RouteTable, Routes, TransportError};
 use crate::{ingress, join, leader, operator};
 
 /// Why a machine could not start or can no longer run.
@@ -262,7 +262,11 @@ impl Prepared {
         // 4. Accepting connections, with the complete route table. App ports listen on the same
         //    address as the mainframe's port.
         let listen_ip = bound.address().ip();
-        let listener = bound.serve(&identity, routes(&consensus, &ingress))?;
+        let table = RouteTable {
+            routes: routes(&consensus, &ingress),
+            services: consensus.services(),
+        };
+        let listener = bound.serve(&identity, table)?;
 
         // 5. A founder makes a group of one and records the authority, itself and the first
         //    operator. As the only member it leads as soon as it has voted for itself, and
@@ -309,12 +313,10 @@ impl Prepared {
     }
 }
 
-/// Everything a machine serves: the consensus routes and `/unit/` for machines, `/join` for
-/// anyone, and the operator's routes.
+/// The raw routes a machine serves: `/unit/` for machines, `/join` for anyone, and the
+/// operator's routes. The consensus messages are gRPC methods, in [`Consensus::services`].
 fn routes(consensus: &Arc<Consensus>, ingress: &Arc<Ingress>) -> Routes {
-    let mut routes = consensus.routes();
-    routes.push(ingress.route());
-    routes.push(join::route(consensus));
+    let mut routes = vec![ingress.route(), join::route(consensus)];
     routes.extend(operator::routes(consensus));
     routes
 }
@@ -386,6 +388,17 @@ mod tests {
                 Access::MachineOnly
             };
             assert_eq!(route.access(), expected, "{}", route.prefix());
+        }
+
+        let services = consensus.services();
+        assert_eq!(services.methods().len(), 5);
+        for method in services.methods() {
+            assert!(
+                method.path().starts_with("/bigiron.v1.ConsensusService/"),
+                "{}",
+                method.path()
+            );
+            assert_eq!(method.access(), Access::MachineOnly, "{}", method.path());
         }
 
         consensus.stop().await;

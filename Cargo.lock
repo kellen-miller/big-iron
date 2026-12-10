@@ -221,11 +221,13 @@ dependencies = [
 name = "big-iron"
 version = "0.1.0"
 dependencies = [
- "base64",
  "big-iron-identity",
  "big-iron-mainframe",
+ "big-iron-proto",
  "big-iron-units",
+ "buffa",
  "clap",
+ "connectrpc",
  "futures",
  "getrandom 0.4.4",
  "http-body-util",
@@ -240,6 +242,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

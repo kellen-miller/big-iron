@@ -1,11 +1,13 @@
 //! The one listener every machine serves on, the gate that decides who may call what, and the
 //! client a machine uses to call another machine.
 //!
-//! Everything travels over TLS 1.3 and HTTP/2 with the settings from `big_iron_identity`. A route
-//! table names, per path, who may call it, how large a body it accepts and which handler serves
-//! it; [`gate`] is the only place that applies it. Requests and answers are JSON, and a refusal is
-//! a JSON [`Refusal`] with a non-2xx status, except for app requests that one machine forwards to
-//! another with [`Peers::forward`], which pass through as they are.
+//! Everything travels over TLS 1.3 and HTTP/2 with the settings from `big_iron_identity`. The
+//! route table has two kinds of entries. A raw [`Route`] names a path, who may call it, how large
+//! a body it accepts and which handler serves it; its requests and answers are JSON, or pass
+//! through as they are for app requests one machine forwards to another with
+//! [`Peers::forward`]. A [`GrpcMethod`] names the full path of a gRPC method of a service in
+//! [`Services`], who may call it and how large a message it accepts. [`gate`] is the only place
+//! that applies either.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -13,12 +15,14 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use big_iron_identity::{Identity, IdentityError, Role, SERVER_NAME, peer_role};
 use big_iron_mainframe::NodeId;
-use big_iron_mainframe::api::Refusal;
+use big_iron_proto::connect::bigiron::v1::ConsensusServiceClient;
+use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
+use connectrpc::{ConnectRpcService, DeadlinePolicy, Limits, Protocol, Router, ServiceRegister};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -26,18 +30,21 @@ use hyper::client::conn::http2::SendRequest;
 use hyper::header::{
     CONNECTION, CONTENT_TYPE, HeaderName, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
-use hyper::http::HeaderMap;
+use hyper::http::{HeaderMap, Uri};
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tower::Service as _;
 
-/// How long a client has to finish the TLS handshake after it connects.
+/// How long a client has to finish the TLS handshake after it connects, and how long this machine
+/// waits for another to finish it.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 /// How often a client checks an idle connection to another machine, and how long it waits for
 /// the answer before it treats the connection as broken.
@@ -45,8 +52,23 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the listener pauses after a failed accept, such as when it is out of file handles.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// Every path under this prefix is a gRPC method, and only a listed one is reachable.
+const GRPC_PREFIX: &str = "/bigiron.v1.";
+/// The bytes gRPC puts before each message: a compression flag and a 4-byte length.
+const GRPC_FRAME_PREFIX: usize = 5;
+/// The time a gRPC call may take when the caller sends no time limit, which bounds a caller that
+/// sends its headers and then stalls; and the most a caller may ask for. Both cover receiving the
+/// request as well as handling it.
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
+const MAX_DEADLINE: Duration = Duration::from_secs(120);
+/// How many calls to one machine may wait at once while its gRPC connection is being opened.
+const CALLS_WAITING: usize = 64;
 
-/// Who is calling, as the gate read it from the client's certificate.
+/// The message limit of every gRPC method that does not need more: 64 KiB.
+pub const DEFAULT_MESSAGE_LIMIT: usize = 64 * 1024;
+
+/// Who is calling, as the gate read it from the client's certificate. A gRPC handler finds it in
+/// the request's extensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Caller {
     /// No certificate, or one that names no machine or operator.
@@ -59,12 +81,22 @@ pub enum Caller {
     },
 }
 
-/// Who may call a route.
+/// Who may call a route or a gRPC method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Anyone,
     MachineOnly,
     OperatorOnly,
+}
+
+impl Access {
+    fn admits(self, caller: &Caller) -> bool {
+        match self {
+            Access::Anyone => true,
+            Access::MachineOnly => matches!(caller, Caller::Machine { .. }),
+            Access::OperatorOnly => matches!(caller, Caller::Operator { .. }),
+        }
+    }
 }
 
 /// A request body as a handler receives it: not read yet, and failing once more than the route's
@@ -74,17 +106,17 @@ pub type RequestBody = Limited<Incoming>;
 /// The error type of a response body.
 pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A response body: a JSON document, or a stream a route passes through, such as a unit's answer.
+/// A response body: a JSON document, a gRPC answer, or a stream a route passes through, such as a
+/// unit's answer.
 pub type ResponseBody = UnsyncBoxBody<Bytes, BodyError>;
 
-/// A request body sent to another machine: a JSON document, or a request passed through as it
-/// arrives.
+/// A request body sent to another machine: a request passed through as it arrives.
 type OutgoingBody = UnsyncBoxBody<Bytes, BodyError>;
 
 type HandlerFuture = Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send>>;
 type Handler = Box<dyn Fn(Caller, Request<RequestBody>) -> HandlerFuture + Send + Sync>;
 
-/// One entry of the route table.
+/// One raw entry of the route table.
 pub struct Route {
     prefix: String,
     access: Access,
@@ -129,8 +161,103 @@ impl Route {
     }
 }
 
-/// The route table: everything a listener serves. A path no entry matches is refused with 404.
+/// The raw routes of the table. A path no entry matches is refused with 404.
 pub type Routes = Vec<Route>;
+
+/// One gRPC entry of the route table: a method's full path, such as
+/// `/bigiron.v1.ConsensusService/Vote`, who may call it, and the largest message it accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrpcMethod {
+    path: &'static str,
+    access: Access,
+    limit: usize,
+}
+
+impl GrpcMethod {
+    #[must_use]
+    pub const fn new(path: &'static str, access: Access, limit: usize) -> GrpcMethod {
+        GrpcMethod {
+            path,
+            access,
+            limit,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &'static str {
+        self.path
+    }
+
+    #[must_use]
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+/// The gRPC services a listener serves, and the methods of theirs the gate lists. A method a
+/// service has but the list does not name is refused with 404 like any unknown path.
+pub struct Services {
+    router: Router,
+    methods: Vec<GrpcMethod>,
+}
+
+impl Services {
+    /// No services.
+    #[must_use]
+    pub fn new() -> Services {
+        Services {
+            router: Router::new(),
+            methods: Vec::new(),
+        }
+    }
+
+    /// Adds `service`, generated from `proto/`, and lists `methods` of it.
+    #[must_use]
+    pub fn add<S: ?Sized, Marker>(self, service: Arc<S>, methods: &[GrpcMethod]) -> Services
+    where
+        Arc<S>: ServiceRegister<Marker>,
+    {
+        let mut listed = self.methods;
+        listed.extend_from_slice(methods);
+        Services {
+            router: self.router.add_service(service),
+            methods: listed,
+        }
+    }
+
+    /// The methods the gate lets through.
+    #[must_use]
+    pub fn methods(&self) -> &[GrpcMethod] {
+        &self.methods
+    }
+}
+
+impl Default for Services {
+    fn default() -> Services {
+        Services::new()
+    }
+}
+
+/// Everything a listener serves: raw routes, and gRPC services with their listed methods.
+pub struct RouteTable {
+    pub routes: Routes,
+    pub services: Services,
+}
+
+/// A table of raw routes only.
+impl From<Routes> for RouteTable {
+    fn from(routes: Routes) -> RouteTable {
+        RouteTable {
+            routes,
+            services: Services::new(),
+        }
+    }
+}
 
 /// Why a transport operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -157,11 +284,9 @@ pub enum TransportError {
         address: SocketAddr,
         found: Option<Role>,
     },
-    /// The other machine answered with a refusal.
-    #[error("refused with {status}: {message}")]
-    Refused { status: StatusCode, message: String },
-    #[error("bad response: {0}")]
-    BadResponse(String),
+    /// A listed gRPC method that no service has, or a path that is not a gRPC method's.
+    #[error("the gRPC method {0} is not served")]
+    NoSuchMethod(&'static str),
     #[error("encode the request: {0}")]
     Encode(String),
 }
@@ -170,6 +295,14 @@ pub enum TransportError {
 pub struct BoundListener {
     listener: TcpListener,
     address: SocketAddr,
+}
+
+/// What the gate decides with: the raw routes, the listed gRPC methods, and the one service that
+/// answers them.
+struct Gate {
+    routes: Routes,
+    methods: Vec<GrpcMethod>,
+    grpc: ConnectRpcService<Router>,
 }
 
 impl BoundListener {
@@ -194,14 +327,57 @@ impl BoundListener {
     }
 
     /// Starts the task that accepts connections, with `identity`'s server certificate, and
-    /// serves `routes` on them. Must be called within a Tokio runtime.
+    /// serves `table` on them. The gRPC services are put behind one gRPC service here, with
+    /// service-wide limits of [`DEFAULT_MESSAGE_LIMIT`], each listed method's own limit, and a
+    /// time limit of 30 seconds for a call that names none and at most 120 seconds for any.
+    /// Must be called within a Tokio runtime.
     ///
     /// # Errors
     ///
-    /// Fails if the server TLS settings cannot be built from `identity`.
-    pub fn serve(self, identity: &Identity, routes: Routes) -> Result<Listener, TransportError> {
+    /// Fails if the server TLS settings cannot be built from `identity`, or a listed method is
+    /// not under `/bigiron.v1.` or no service has it.
+    pub fn serve(
+        self,
+        identity: &Identity,
+        table: impl Into<RouteTable>,
+    ) -> Result<Listener, TransportError> {
         let acceptor = TlsAcceptor::from(identity.server_tls()?);
-        let routes = Arc::new(routes);
+        let RouteTable { routes, services } = table.into();
+        let Services {
+            mut router,
+            methods,
+        } = services;
+        for method in &methods {
+            if !method.path.starts_with(GRPC_PREFIX) || !router.has_method(method.path) {
+                return Err(TransportError::NoSuchMethod(method.path));
+            }
+
+            // gRPC counts the frame prefix in the body but not in the message.
+            router = router.with_route_limits(
+                method.path,
+                Limits::default()
+                    .with_max_message_size(method.limit)
+                    .with_max_request_body_size(method.limit.saturating_add(GRPC_FRAME_PREFIX)),
+            );
+        }
+
+        let grpc = ConnectRpcService::new(router)
+            .with_limits(
+                Limits::default()
+                    .with_max_message_size(DEFAULT_MESSAGE_LIMIT)
+                    .with_max_request_body_size(DEFAULT_MESSAGE_LIMIT),
+            )
+            .with_deadline_policy(
+                DeadlinePolicy::new()
+                    .with_default_timeout(DEFAULT_DEADLINE)
+                    .with_max(MAX_DEADLINE),
+            );
+        let gate = Arc::new(Gate {
+            routes,
+            methods,
+            grpc,
+        });
+
         let listener = self.listener;
         let accepting = tokio::spawn(async move {
             // Dropping the set when this task is aborted aborts every connection with it.
@@ -213,7 +389,7 @@ impl BoundListener {
                             connections.spawn(serve_connection(
                                 tcp,
                                 acceptor.clone(),
-                                Arc::clone(&routes),
+                                Arc::clone(&gate),
                             ));
                         }
 
@@ -258,7 +434,7 @@ impl Listener {
 
 /// Completes the TLS handshake on one connection, reads who the client is from its certificate,
 /// and serves HTTP/2 requests on it through the gate.
-async fn serve_connection(tcp: TcpStream, acceptor: TlsAcceptor, routes: Arc<Routes>) {
+async fn serve_connection(tcp: TcpStream, acceptor: TlsAcceptor, gate_table: Arc<Gate>) {
     let tls = match tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(tcp)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(error)) => {
@@ -277,9 +453,9 @@ async fn serve_connection(tcp: TcpStream, acceptor: TlsAcceptor, routes: Arc<Rou
         None => Caller::Anonymous,
     };
     let service = service_fn(move |request| {
-        let routes = Arc::clone(&routes);
+        let gate_table = Arc::clone(&gate_table);
         let caller = caller.clone();
-        async move { Ok::<_, Infallible>(gate(&routes, caller, request).await) }
+        async move { Ok::<_, Infallible>(gate(&gate_table, caller, request).await) }
     });
     if let Err(error) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(tls), service)
@@ -289,31 +465,74 @@ async fn serve_connection(tcp: TcpStream, acceptor: TlsAcceptor, routes: Arc<Rou
     }
 }
 
-/// The one place that decides who may call what. A path that no route matches gets 404, a caller
-/// the route does not admit gets 403, both before any of the body is read. Otherwise the body is
-/// limited to the route's size and the request goes to the route's handler.
+/// The one place that decides who may call what, before any of the body is read.
+///
+/// A path under `/bigiron.v1.` is a gRPC call. It goes to the gRPC service, with the caller in
+/// its extensions, only when the path is exactly a listed method with no query (404 otherwise),
+/// the method admits the caller (403), the request is a POST (405), and it is plain gRPC: a
+/// `content-type` of `application/grpc` or `application/grpc+proto`, and no `grpc-encoding` but
+/// `identity` (415). Every refusal has an empty body.
+///
+/// Any other path is a raw route: one that no route matches gets 404, a caller the route does not
+/// admit gets 403, and otherwise the body is limited to the route's size and the request goes to
+/// the route's handler.
 async fn gate(
-    routes: &[Route],
+    gate_table: &Gate,
     caller: Caller,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
 ) -> Response<ResponseBody> {
-    let Some(route) = routes
-        .iter()
-        .find(|route| route.matches(request.uri().path()))
-    else {
+    let path = request.uri().path();
+    if path.starts_with(GRPC_PREFIX) {
+        let listed = gate_table.methods.iter().find(|method| method.path == path);
+        let Some(method) = listed.filter(|_| request.uri().query().is_none()) else {
+            return empty_refusal(StatusCode::NOT_FOUND);
+        };
+        if !method.access.admits(&caller) {
+            return empty_refusal(StatusCode::FORBIDDEN);
+        }
+
+        if request.method() != Method::POST {
+            return empty_refusal(StatusCode::METHOD_NOT_ALLOWED);
+        }
+
+        let headers = request.headers();
+        let mut content_types = headers.get_all(CONTENT_TYPE).iter();
+        let plain_grpc = matches!(
+            (content_types.next(), content_types.next()),
+            (Some(only), None) if only == "application/grpc" || only == "application/grpc+proto"
+        );
+        let uncompressed = headers
+            .get_all("grpc-encoding")
+            .iter()
+            .all(|encoding| encoding == "identity");
+        if !(plain_grpc && uncompressed) {
+            return empty_refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+
+        request.extensions_mut().insert(caller);
+        let response = match gate_table.grpc.clone().call(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+        return response.map(|body| body.map_err(|never| match never {}).boxed_unsync());
+    }
+
+    let Some(route) = gate_table.routes.iter().find(|route| route.matches(path)) else {
         return refusal(StatusCode::NOT_FOUND, "no such route");
     };
-    let admitted = match route.access {
-        Access::Anyone => true,
-        Access::MachineOnly => matches!(caller, Caller::Machine { .. }),
-        Access::OperatorOnly => matches!(caller, Caller::Operator { .. }),
-    };
-    if !admitted {
+    if !route.access.admits(&caller) {
         return refusal(StatusCode::FORBIDDEN, "this caller may not use this route");
     }
 
     let request = request.map(|body| Limited::new(body, route.limit));
     (route.handler)(caller, request).await
+}
+
+/// The gate's answer to a gRPC call it does not let through: the status alone.
+fn empty_refusal(status: StatusCode) -> Response<ResponseBody> {
+    let mut response = Response::new(full_body(Vec::new()));
+    *response.status_mut() = status;
+    response
 }
 
 /// Reads a JSON request body. The error is the response to send: 413 when the body is larger
@@ -421,18 +640,31 @@ pub struct Peer {
     pub address: SocketAddr,
 }
 
-/// An open connection to a machine whose certificate was checked to name its node id.
+/// The client of another machine's `ConsensusService`, over a gRPC connection [`Peers`] opens.
+pub type ConsensusClient = ConsensusServiceClient<SharedHttp2Connection>;
+
+/// An open connection to a machine whose certificate was checked to name its node id, for
+/// forwarding.
 struct Connection {
     address: SocketAddr,
     sender: SendRequest<OutgoingBody>,
 }
 
-/// Calls other machines. Keeps one HTTP/2 connection per node id and opens a new one when the
-/// old one is broken or the node's address changed.
+/// A gRPC client of one machine at one address. Its connection opens on the first call and opens
+/// again after it breaks, each time through [`dial`].
+struct GrpcClient {
+    address: SocketAddr,
+    consensus: ConsensusClient,
+}
+
+/// Calls other machines. Keeps per node id one HTTP/2 connection for forwarding and one gRPC
+/// client, and replaces either when the node's address changed.
 pub struct Peers {
     connector: TlsConnector,
     server_name: ServerName<'static>,
+    authority: Uri,
     connections: Mutex<HashMap<NodeId, Connection>>,
+    clients: Mutex<HashMap<NodeId, GrpcClient>>,
 }
 
 impl Peers {
@@ -444,70 +676,55 @@ impl Peers {
     pub fn new(identity: &Identity) -> Result<Peers, TransportError> {
         let server_name = ServerName::try_from(SERVER_NAME)
             .map_err(|error| TransportError::Encode(error.to_string()))?;
+        let authority = format!("https://{SERVER_NAME}").parse().map_err(
+            |error: hyper::http::uri::InvalidUri| TransportError::Encode(error.to_string()),
+        )?;
         Ok(Peers {
             connector: TlsConnector::from(identity.client_tls()?),
             server_name,
+            authority,
             connections: Mutex::new(HashMap::new()),
+            clients: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Sends `request` as JSON to `path` on the machine `to` and reads the JSON answer, all
-    /// within `limit`.
-    ///
-    /// # Errors
-    ///
-    /// `Unreachable` if it cannot connect, the connection breaks or `limit` passes;
-    /// `WrongMachine` if the machine at the address is not `to.node`; `Refused` for a non-2xx
-    /// answer; `BadResponse` for an answer that is not the expected JSON.
-    pub async fn post<Req: Serialize, Resp: DeserializeOwned>(
-        &self,
-        to: &Peer,
-        path: &str,
-        request: &Req,
-        limit: Duration,
-    ) -> Result<Resp, TransportError> {
-        let body = serde_json::to_vec(request)
-            .map_err(|error| TransportError::Encode(error.to_string()))?;
-        let request = Request::post(format!("https://{SERVER_NAME}{path}"))
-            .header(CONTENT_TYPE, "application/json")
-            .body(full_body(body))
-            .map_err(|error| TransportError::Encode(error.to_string()))?;
-        let exchange = async {
-            let mut sender = self.connection(to).await?;
-            let response = match sender.send_request(request).await {
-                Ok(response) => response,
-                Err(error) => {
-                    self.forget(to);
-                    return Err(unreachable(to, &error));
-                }
-            };
-            let status = response.status();
-            let bytes = response
-                .into_body()
-                .collect()
-                .await
-                .map_err(|error| unreachable(to, &error))?
-                .to_bytes();
-            if !status.is_success() {
-                let message = serde_json::from_slice::<Refusal>(&bytes).map_or_else(
-                    |_| String::from_utf8_lossy(&bytes).into_owned(),
-                    |refusal| refusal.error,
-                );
-                return Err(TransportError::Refused { status, message });
-            }
+    /// The gRPC client of `to`'s `ConsensusService`, over a connection kept per node id and
+    /// replaced when the node's address changed. Creating it does not connect: the first call
+    /// does, as a forwarded request does: TCP, TLS with this machine's certificate, then the check
+    /// that the certificate of the machine that answered names `to.node`. A call that fails there
+    /// fails with a `ConnectError` whose source is that [`TransportError`], `Unreachable` or
+    /// `WrongMachine`.
+    pub fn consensus(&self, to: &Peer) -> ConsensusClient {
+        let mut clients = lock(&self.clients);
+        if let Some(open) = clients.get(&to.node)
+            && open.address == to.address
+        {
+            return open.consensus.clone();
+        }
 
-            serde_json::from_slice(&bytes)
-                .map_err(|error| TransportError::BadResponse(error.to_string()))
-        };
-        tokio::time::timeout(limit, exchange)
-            .await
-            .unwrap_or_else(|_| {
-                Err(TransportError::Unreachable {
-                    node: to.node,
-                    address: to.address,
-                    reason: format!("no answer within {limit:?}"),
-                })
-            })
+        let connector = self.connector.clone();
+        let server_name = self.server_name.clone();
+        let peer = to.clone();
+        let opener = tower::service_fn(move |_: Uri| {
+            dial(connector.clone(), server_name.clone(), peer.clone())
+        });
+        let connection = Http2Connection::builder()
+            .keep_alive_interval(KEEP_ALIVE_INTERVAL)
+            .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+            .lazy_with_connector(opener, self.authority.clone())
+            .shared(CALLS_WAITING);
+        let consensus = ConsensusServiceClient::new(
+            connection,
+            ClientConfig::new(self.authority.clone()).with_protocol(Protocol::Grpc),
+        );
+        clients.insert(
+            to.node,
+            GrpcClient {
+                address: to.address,
+                consensus: consensus.clone(),
+            },
+        );
+        consensus
     }
 
     /// Passes `request` on to `path` on the machine `to`, with its method, headers and body, and
@@ -562,41 +779,21 @@ impl Peers {
         ))
     }
 
-    /// The open connection to `to`, or a new one. A new connection is used only after the
-    /// server's certificate proved to name `to.node`: every machine's certificate carries the same
-    /// server name, so the name alone does not tell which machine answered.
+    /// The open forwarding connection to `to`, or a new one opened through [`dial`].
     async fn connection(&self, to: &Peer) -> Result<SendRequest<OutgoingBody>, TransportError> {
-        if let Some(open) = self.lock().get(&to.node)
+        if let Some(open) = lock(&self.connections).get(&to.node)
             && open.address == to.address
             && !open.sender.is_closed()
         {
             return Ok(open.sender.clone());
         }
 
-        let tcp = TcpStream::connect(to.address)
-            .await
-            .map_err(|error| unreachable(to, &error))?;
-        tcp.set_nodelay(true)
-            .map_err(|error| unreachable(to, &error))?;
-        let tls = self
-            .connector
-            .connect(self.server_name.clone(), tcp)
-            .await
-            .map_err(|error| unreachable(to, &error))?;
-        let found = tls.get_ref().1.peer_certificates().and_then(peer_role);
-        if found != Some(Role::Machine { node: to.node }) {
-            return Err(TransportError::WrongMachine {
-                expected: to.node,
-                address: to.address,
-                found,
-            });
-        }
-
+        let tls = dial(self.connector.clone(), self.server_name.clone(), to.clone()).await?;
         let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
             .keep_alive_interval(KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
-            .handshake(TokioIo::new(tls))
+            .handshake(tls)
             .await
             .map_err(|error| unreachable(to, &error))?;
         // Drives the connection until it breaks or every sender for it is dropped.
@@ -606,7 +803,7 @@ impl Peers {
                 tracing::debug!(node, %error, "connection to another machine ended");
             }
         });
-        self.lock().insert(
+        lock(&self.connections).insert(
             to.node,
             Connection {
                 address: to.address,
@@ -616,9 +813,9 @@ impl Peers {
         Ok(sender)
     }
 
-    /// Drops the connection to `to`, so the next call opens a new one.
+    /// Drops the forwarding connection to `to`, so the next call opens a new one.
     fn forget(&self, to: &Peer) {
-        let mut connections = self.lock();
+        let mut connections = lock(&self.connections);
         if connections
             .get(&to.node)
             .is_some_and(|open| open.address == to.address)
@@ -626,12 +823,47 @@ impl Peers {
             connections.remove(&to.node);
         }
     }
+}
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, Connection>> {
-        self.connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+/// Opens a connection to `to` for either kind of call: TCP, TLS with this machine's certificate
+/// within [`HANDSHAKE_LIMIT`], then the check that the server's certificate names `to.node`. Every
+/// machine's certificate carries the same server name, so the name alone does not tell which
+/// machine answered.
+async fn dial(
+    connector: TlsConnector,
+    server_name: ServerName<'static>,
+    to: Peer,
+) -> Result<TokioIo<TlsStream<TcpStream>>, TransportError> {
+    let tcp = TcpStream::connect(to.address)
+        .await
+        .map_err(|error| unreachable(&to, &error))?;
+    tcp.set_nodelay(true)
+        .map_err(|error| unreachable(&to, &error))?;
+    let tls = match tokio::time::timeout(HANDSHAKE_LIMIT, connector.connect(server_name, tcp)).await
+    {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(error)) => return Err(unreachable(&to, &error)),
+        Err(_) => {
+            return Err(unreachable(
+                &to,
+                &format!("no TLS handshake within {HANDSHAKE_LIMIT:?}"),
+            ));
+        }
+    };
+    let found = tls.get_ref().1.peer_certificates().and_then(peer_role);
+    if found != Some(Role::Machine { node: to.node }) {
+        return Err(TransportError::WrongMachine {
+            expected: to.node,
+            address: to.address,
+            found,
+        });
     }
+
+    Ok(TokioIo::new(tls))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn unreachable(to: &Peer, error: &dyn std::fmt::Display) -> TransportError {

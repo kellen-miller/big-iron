@@ -10,11 +10,13 @@ name = "big-iron"
 path = "src/main.rs"
 
 [dependencies]
-base64.workspace = true
 big-iron-identity = { path = "../identity" }
 big-iron-mainframe = { path = "../mainframe" }
+big-iron-proto = { path = "../proto" }
 big-iron-units = { path = "../units" }
+buffa.workspace = true
 clap.workspace = true
+connectrpc.workspace = true
 getrandom.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -25,6 +27,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tokio-rustls.workspace = true
+tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

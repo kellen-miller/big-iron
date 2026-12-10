@@ -1,19 +1,28 @@
-//! Raft consensus over the transport. Every Raft message travels as `POST /raft/<name>` through
-//! [`Peers`], so it reaches only the machine whose certificate names the target node id, and each
-//! receiving route checks that the sender named in the message is the caller.
+//! Raft consensus over the transport. Every Raft message travels as a call of the gRPC
+//! `ConsensusService` through [`Peers`], so it reaches only the machine whose certificate names
+//! the target node id, and each receiving method checks that the sender named in the message is
+//! the caller. Messages convert with [`RaftMessage`] and are never formatted or logged: an entry
+//! can carry the authority's private key.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use big_iron_mainframe::{
-    Command, LogStore, MachineInfo, NodeId, Observation, Outcome, SERVE_LEASE, State, StateMachine,
-    TypeConfig,
+    COMPONENT_LIMIT, Command, LogStore, MachineInfo, NodeId, Observation, Outcome, RaftMessage,
+    SERVE_LEASE, State, StateMachine, TypeConfig, WireError,
 };
-use hyper::StatusCode;
+use big_iron_proto::connect::bigiron::v1::{
+    CONSENSUS_SERVICE_APPEND_ENTRIES_SPEC, CONSENSUS_SERVICE_INSTALL_SNAPSHOT_SPEC,
+    CONSENSUS_SERVICE_PRE_VOTE_SPEC, CONSENSUS_SERVICE_PROPOSE_SPEC, CONSENSUS_SERVICE_VOTE_SPEC,
+    ConsensusService,
+};
+use big_iron_proto::generated::bigiron::v1 as proto;
+use connectrpc::client::CallOptions;
+use connectrpc::{
+    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
+};
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::errors::{
     ChangeMembershipError, ClientWriteError, NetworkError, RPCError, RaftError, ReplicationClosed,
@@ -25,18 +34,17 @@ use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
     VoteResponse,
 };
-use openraft::type_config::alias::{InstantOf, SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::type_config::alias::{InstantOf, SnapshotOf, VoteOf};
 use openraft::vote::RaftLeaderId as _;
 use openraft::{
-    ChangeMembers, Config, Instant as _, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, Snapshot,
+    ChangeMembers, Config, Instant as _, RaftMetrics, RaftNetworkFactory, RaftNetworkV2,
 };
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use proto::__buffa::oneof::propose_response;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::transport::{
-    Access, Caller, Peer, Peers, Route, Routes, TransportError, json_response, read_json, refusal,
+    Access, Caller, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Peer, Peers, Services, TransportError,
 };
 
 /// How often the leader sends a heartbeat.
@@ -56,18 +64,44 @@ const ENTRIES_TIMEOUT: Duration = SNAPSHOT_TIMEOUT;
 const SNAPSHOT_EVERY: u64 = 4;
 /// Entries kept behind a snapshot; everything older is purged.
 const KEPT_BEHIND_SNAPSHOT: u64 = 4;
-/// The largest consensus message: one can carry a whole snapshot, or a command with an app.
+/// The largest `AppendEntries` or `InstallSnapshot` message: one can carry a whole snapshot, or
+/// several commands with an app each.
 const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
+/// The largest `Propose` message: one command, which carries at most one app's component.
+const PROPOSE_LIMIT: usize = COMPONENT_LIMIT + 1024 * 1024;
 /// How long [`Consensus::propose_through_leader`] keeps looking for a leader that accepts.
 const RELAY_PATIENCE: Duration = Duration::from_secs(10);
 /// The pause between two attempts to reach a leader.
 const RELAY_PAUSE: Duration = Duration::from_millis(200);
 
-const APPEND_PATH: &str = "/raft/append";
-const VOTE_PATH: &str = "/raft/vote";
-const PRE_VOTE_PATH: &str = "/raft/pre-vote";
-const SNAPSHOT_PATH: &str = "/raft/snapshot";
-const PROPOSE_PATH: &str = "/internal/propose";
+/// The methods of `ConsensusService`, all for machines only.
+const METHODS: [GrpcMethod; 5] = [
+    GrpcMethod::new(
+        CONSENSUS_SERVICE_APPEND_ENTRIES_SPEC.procedure,
+        Access::MachineOnly,
+        MESSAGE_LIMIT,
+    ),
+    GrpcMethod::new(
+        CONSENSUS_SERVICE_VOTE_SPEC.procedure,
+        Access::MachineOnly,
+        DEFAULT_MESSAGE_LIMIT,
+    ),
+    GrpcMethod::new(
+        CONSENSUS_SERVICE_PRE_VOTE_SPEC.procedure,
+        Access::MachineOnly,
+        DEFAULT_MESSAGE_LIMIT,
+    ),
+    GrpcMethod::new(
+        CONSENSUS_SERVICE_INSTALL_SNAPSHOT_SPEC.procedure,
+        Access::MachineOnly,
+        MESSAGE_LIMIT,
+    ),
+    GrpcMethod::new(
+        CONSENSUS_SERVICE_PROPOSE_SPEC.procedure,
+        Access::MachineOnly,
+        PROPOSE_LIMIT,
+    ),
+];
 
 type RaftHandle = openraft::Raft<TypeConfig, StateMachine>;
 
@@ -88,19 +122,12 @@ pub enum ConsensusError {
     #[error("consensus settings: {0}")]
     Config(String),
     #[error("relay to the leader: {0}")]
-    Relay(TransportError),
+    Relay(ConnectError),
+    #[error("the leader's answer does not convert: {0}")]
+    BadAnswer(String),
     /// openraft stopped; the machine must stop too.
     #[error("consensus stopped: {0}")]
     Fatal(String),
-}
-
-/// A snapshot as it travels: the leader's vote, the snapshot's metadata, and the state as JSON in
-/// base64, because openraft's snapshot type is not serializable.
-#[derive(Serialize, Deserialize)]
-struct SnapshotMessage {
-    vote: VoteOf<TypeConfig>,
-    meta: SnapshotMetaOf<TypeConfig>,
-    data: String,
 }
 
 /// When this leader first replicated to each other member, so a member that never acknowledged
@@ -217,13 +244,14 @@ impl Consensus {
     }
 
     /// Proposes `command` on this machine when it is the leader, and otherwise relays it to the
-    /// leader's `/internal/propose`. With no known leader, or when the leader changes during the
-    /// call, it tries again for up to 10 seconds.
+    /// leader's `Propose` method. With no known leader, when the machine called answers that it
+    /// is not the leader, or when it is unavailable, it tries again for up to 10 seconds.
     ///
     /// # Errors
     ///
     /// `NoLeader` when no leader accepted the command in time; `Relay` when the leader refused it
-    /// for another reason; `Fatal` when openraft stopped.
+    /// for another reason; `BadAnswer` when its answer does not convert; `Fatal` when openraft
+    /// stopped.
     pub async fn propose_through_leader(
         &self,
         command: Command,
@@ -241,20 +269,39 @@ impl Consensus {
 
                 Some(leader) => {
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    match self
+                    let request = proto::ProposeRequest {
+                        command: proto::Command::from(command.clone()).into(),
+                        ..Default::default()
+                    };
+                    let answer = self
                         .peers
-                        .post::<_, Outcome>(&leader, PROPOSE_PATH, &command, remaining)
-                        .await
-                    {
-                        Ok(outcome) => return Ok(outcome),
-                        Err(
-                            error @ (TransportError::Unreachable { .. }
-                            | TransportError::WrongMachine { .. }),
-                        ) => error.to_string(),
-                        Err(TransportError::Refused { status, message })
-                            if status == StatusCode::MISDIRECTED_REQUEST =>
+                        .consensus(&leader)
+                        .propose_with_options(request, call_options(remaining, PROPOSE_LIMIT))
+                        .await;
+                    match answer.map(|answer| answer.into_owned().result) {
+                        Ok(Some(propose_response::Result::Outcome(outcome))) => {
+                            return Outcome::try_from(*outcome)
+                                .map_err(|error| ConsensusError::BadAnswer(error.to_string()));
+                        }
+
+                        Ok(Some(propose_response::Result::NotLeader(_))) => {
+                            format!("node {} is not the leader", leader.node)
+                        }
+
+                        Ok(None) => {
+                            return Err(ConsensusError::BadAnswer(
+                                "it holds neither an outcome nor not_leader".to_owned(),
+                            ));
+                        }
+
+                        // The patience ran out while waiting, which the check below reports.
+                        Err(error)
+                            if matches!(
+                                error.code,
+                                ErrorCode::Unavailable | ErrorCode::DeadlineExceeded
+                            ) =>
                         {
-                            message
+                            error.to_string()
                         }
 
                         Err(error) => return Err(ConsensusError::Relay(error)),
@@ -399,74 +446,14 @@ impl Consensus {
         })
     }
 
-    /// The routes other machines call: the Raft messages, and `/internal/propose`, which
-    /// proposes on this machine and never relays further. All are for machines only.
+    /// The `ConsensusService` other machines call, with every method listed for machines only:
+    /// the Raft messages, and `Propose`, which proposes on this machine and never relays further.
     #[must_use]
-    pub fn routes(&self) -> Routes {
-        let raft = self.raft.clone();
-        let propose = Route::new(
-            PROPOSE_PATH,
-            Access::MachineOnly,
-            MESSAGE_LIMIT,
-            move |_caller, request| {
-                let raft = raft.clone();
-                async move {
-                    let command: Command = match read_json(request).await {
-                        Ok(command) => command,
-                        Err(refused) => return refused,
-                    };
-                    match write(&raft, command).await {
-                        Ok(outcome) => json_response(StatusCode::OK, &outcome),
-                        Err(error @ ConsensusError::NotLeader { .. }) => {
-                            refusal(StatusCode::MISDIRECTED_REQUEST, &error.to_string())
-                        }
-
-                        Err(error) => refusal(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
-                    }
-                }
-            },
-        );
-
-        vec![
-            raft_route(
-                APPEND_PATH,
-                &self.raft,
-                |rpc: &AppendEntriesRequest<TypeConfig>| *rpc.vote.leader_id().node_id(),
-                |raft, rpc| async move {
-                    let result = raft.append_entries(rpc).await.map_err(|e| e.to_string())?;
-                    Ok::<StreamAppendResult<TypeConfig>, _>(result.map_err(Into::into))
-                },
-            ),
-            raft_route(
-                VOTE_PATH,
-                &self.raft,
-                |rpc: &VoteRequest<TypeConfig>| *rpc.vote.leader_id().node_id(),
-                |raft, rpc| async move { raft.vote(rpc).await.map_err(|e| e.to_string()) },
-            ),
-            raft_route(
-                PRE_VOTE_PATH,
-                &self.raft,
-                |rpc: &VoteRequest<TypeConfig>| *rpc.vote.leader_id().node_id(),
-                |raft, rpc| async move { raft.pre_vote(rpc).await.map_err(|e| e.to_string()) },
-            ),
-            raft_route(
-                SNAPSHOT_PATH,
-                &self.raft,
-                |message: &SnapshotMessage| *message.vote.leader_id().node_id(),
-                |raft, message| async move {
-                    let json = STANDARD.decode(&message.data).map_err(|e| e.to_string())?;
-                    let state: State = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
-                    let snapshot = Snapshot {
-                        meta: message.meta,
-                        snapshot: Arc::new(state),
-                    };
-                    raft.install_full_snapshot(message.vote, snapshot)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
-            ),
-            propose,
-        ]
+    pub fn services(&self) -> Services {
+        let service = Arc::new(RaftService {
+            raft: self.raft.clone(),
+        });
+        Services::new().add(service, &METHODS)
     }
 
     /// Resolves when openraft reports a fatal error, with that error. The machine must stop then.
@@ -484,8 +471,8 @@ impl Consensus {
         }
     }
 
-    /// Stops Raft on this machine. Takes `&self` because the routes share the consensus; every
-    /// call after the first changes nothing.
+    /// Stops Raft on this machine. Takes `&self` because the routes and services share the
+    /// consensus; every call after the first changes nothing.
     pub async fn stop(&self) {
         self.tracking.abort();
         if let Err(error) = self.raft.shutdown().await {
@@ -518,48 +505,149 @@ fn write_error(error: RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> Co
     }
 }
 
-/// A route that hands one kind of Raft message to the local Raft. It refuses with 403 a message
-/// whose sender, the node id in its vote, is not the machine on the other end of the connection.
-fn raft_route<Message, Answer, Call, Fut>(
-    path: &str,
-    raft: &RaftHandle,
-    sender: fn(&Message) -> NodeId,
-    call: Call,
-) -> Route
-where
-    Message: DeserializeOwned + Send + 'static,
-    Answer: Serialize,
-    Call: Fn(RaftHandle, Message) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = Result<Answer, String>> + Send,
-{
-    let raft = raft.clone();
-    Route::new(
-        path,
-        Access::MachineOnly,
-        MESSAGE_LIMIT,
-        move |caller, request| {
-            let raft = raft.clone();
-            let call = call.clone();
-            async move {
-                let message: Message = match read_json(request).await {
-                    Ok(message) => message,
-                    Err(refused) => return refused,
-                };
-                let named = sender(&message);
-                if caller != (Caller::Machine { node: named }) {
-                    return refusal(
-                        StatusCode::FORBIDDEN,
-                        &format!("the message names node {named} as its sender, not the caller"),
-                    );
-                }
+/// The `ConsensusService` this machine serves: each message goes to its Raft. A Raft message
+/// whose sender, the node id in its vote, is not the machine on the other end of the connection
+/// is refused with `PermissionDenied`.
+struct RaftService {
+    raft: RaftHandle,
+}
 
-                match call(raft, message).await {
-                    Ok(answer) => json_response(StatusCode::OK, &answer),
-                    Err(error) => refusal(StatusCode::SERVICE_UNAVAILABLE, &error),
-                }
+impl ConsensusService for RaftService {
+    async fn append_entries<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::AppendEntriesRequest>,
+    ) -> ServiceResult<impl Encodable<proto::AppendEntriesResponse> + Send + use<'a>> {
+        let (caller, rpc) = receive("AppendEntries", &ctx, || {
+            AppendEntriesRequest::from_message(request.to_owned_message())
+        })?;
+        sent_by(caller, *rpc.vote.leader_id().node_id())?;
+        let result = self.raft.append_entries(rpc).await.map_err(unavailable)?;
+        let result: StreamAppendResult<TypeConfig> = result.map_err(Into::into);
+        Response::ok(result.into_message())
+    }
+
+    async fn vote<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::VoteRequest>,
+    ) -> ServiceResult<impl Encodable<proto::VoteResponse> + Send + use<'a>> {
+        // An absent candidacy reads as an empty one, which does not convert: it has no vote.
+        let (caller, rpc) = receive("Vote", &ctx, || {
+            let candidacy = request.to_owned_message().candidacy.into_option();
+            VoteRequest::from_message(candidacy.unwrap_or_default())
+        })?;
+        sent_by(caller, *rpc.vote.leader_id().node_id())?;
+        let ballot = self.raft.vote(rpc).await.map_err(unavailable)?;
+        Response::ok(proto::VoteResponse {
+            ballot: ballot.into_message().into(),
+            ..Default::default()
+        })
+    }
+
+    async fn pre_vote<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::PreVoteRequest>,
+    ) -> ServiceResult<impl Encodable<proto::PreVoteResponse> + Send + use<'a>> {
+        let (caller, rpc) = receive("PreVote", &ctx, || {
+            let candidacy = request.to_owned_message().candidacy.into_option();
+            VoteRequest::from_message(candidacy.unwrap_or_default())
+        })?;
+        sent_by(caller, *rpc.vote.leader_id().node_id())?;
+        let ballot = self.raft.pre_vote(rpc).await.map_err(unavailable)?;
+        Response::ok(proto::PreVoteResponse {
+            ballot: ballot.into_message().into(),
+            ..Default::default()
+        })
+    }
+
+    async fn install_snapshot<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::InstallSnapshotRequest>,
+    ) -> ServiceResult<impl Encodable<proto::InstallSnapshotResponse> + Send + use<'a>> {
+        let (caller, (vote, snapshot)) = receive("InstallSnapshot", &ctx, || {
+            <(VoteOf<TypeConfig>, SnapshotOf<TypeConfig, Arc<State>>)>::from_message(
+                request.to_owned_message(),
+            )
+        })?;
+        sent_by(caller, *vote.leader_id().node_id())?;
+        let answer = self
+            .raft
+            .install_full_snapshot(vote, snapshot)
+            .await
+            .map_err(unavailable)?;
+        Response::ok(answer.into_message())
+    }
+
+    async fn propose<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::ProposeRequest>,
+    ) -> ServiceResult<impl Encodable<proto::ProposeResponse> + Send + use<'a>> {
+        // An absent command reads as an empty one, which does not convert: it has no kind.
+        let (_, command) = receive("Propose", &ctx, || {
+            let command = request.to_owned_message().command.into_option();
+            Command::try_from(command.unwrap_or_default())
+        })?;
+        let result = match write(&self.raft, command).await {
+            Ok(outcome) => propose_response::Result::from(proto::Outcome::from(outcome)),
+            Err(ConsensusError::NotLeader { leader }) => {
+                propose_response::Result::from(proto::NotLeader {
+                    leader,
+                    ..Default::default()
+                })
             }
-        },
-    )
+
+            Err(error) => return Err(unavailable(error)),
+        };
+        Response::ok(proto::ProposeResponse {
+            result: Some(result),
+            ..Default::default()
+        })
+    }
+}
+
+/// Reads a message of `method` from the machine calling: the caller from what the gate put in
+/// the request, then the message `convert` reads. A message that does not convert is logged with
+/// the method and the sender's node id, never with the message, and refused with
+/// `InvalidArgument`.
+fn receive<T>(
+    method: &'static str,
+    ctx: &RequestContext,
+    convert: impl FnOnce() -> Result<T, WireError>,
+) -> Result<(NodeId, T), ConnectError> {
+    let Some(Caller::Machine { node: caller }) = ctx.extensions().get::<Caller>() else {
+        return Err(ConnectError::permission_denied(
+            "only a machine may send consensus messages",
+        ));
+    };
+    match convert() {
+        Ok(message) => Ok((*caller, message)),
+        Err(error) => {
+            tracing::error!(method, sender = caller, %error, "a consensus message does not convert");
+            Err(ConnectError::invalid_argument(format!(
+                "the message does not convert: {error}"
+            )))
+        }
+    }
+}
+
+/// Refuses a Raft message whose named sender is not the caller.
+fn sent_by(caller: NodeId, named: NodeId) -> Result<(), ConnectError> {
+    if named == caller {
+        Ok(())
+    } else {
+        Err(ConnectError::permission_denied(format!(
+            "the message names node {named} as its sender, not the caller"
+        )))
+    }
+}
+
+/// The answer when this machine's Raft could not handle a message.
+fn unavailable(error: impl std::fmt::Display) -> ConnectError {
+    ConnectError::unavailable(error.to_string())
 }
 
 /// Follows every change of the metrics. It keeps [`FirstReplication`] in step with the leader's
@@ -667,11 +755,12 @@ impl RaftNetworkV2<TypeConfig> for Client {
             ENTRIES_TIMEOUT
         };
 
-        let result: StreamAppendResult<TypeConfig> = self
-            .peers
-            .post(&self.to, APPEND_PATH, &rpc, limit)
-            .await
-            .map_err(|error| rpc_error(&error))?;
+        let client = self.peers.consensus(&self.to);
+        let call = client
+            .append_entries_with_options(rpc.into_message(), call_options(limit, MESSAGE_LIMIT));
+        let answer = answered(limit, call).await?.into_owned();
+        let result = StreamAppendResult::<TypeConfig>::from_message(answer)
+            .map_err(|error| RPCError::Network(NetworkError::new(&error)))?;
         Ok(result.map_err(Into::into))
     }
 
@@ -680,10 +769,17 @@ impl RaftNetworkV2<TypeConfig> for Client {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.peers
-            .post(&self.to, VOTE_PATH, &rpc, option.soft_ttl())
-            .await
-            .map_err(|error| rpc_error(&error))
+        let limit = option.soft_ttl();
+        let request = proto::VoteRequest {
+            candidacy: rpc.into_message().into(),
+            ..Default::default()
+        };
+        let client = self.peers.consensus(&self.to);
+        let call = client.vote_with_options(request, call_options(limit, DEFAULT_MESSAGE_LIMIT));
+        // An absent ballot reads as an empty one, which does not convert: it has no vote.
+        let ballot = answered(limit, call).await?.into_owned().ballot;
+        VoteResponse::from_message(ballot.into_option().unwrap_or_default())
+            .map_err(|error| RPCError::Network(NetworkError::new(&error)))
     }
 
     async fn pre_vote(
@@ -691,12 +787,21 @@ impl RaftNetworkV2<TypeConfig> for Client {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.peers
-            .post(&self.to, PRE_VOTE_PATH, &rpc, option.soft_ttl())
-            .await
-            .map_err(|error| rpc_error(&error))
+        let limit = option.soft_ttl();
+        let request = proto::PreVoteRequest {
+            candidacy: rpc.into_message().into(),
+            ..Default::default()
+        };
+        let client = self.peers.consensus(&self.to);
+        let call =
+            client.pre_vote_with_options(request, call_options(limit, DEFAULT_MESSAGE_LIMIT));
+        let ballot = answered(limit, call).await?.into_owned().ballot;
+        VoteResponse::from_message(ballot.into_option().unwrap_or_default())
+            .map_err(|error| RPCError::Network(NetworkError::new(&error)))
     }
 
+    /// Sends the whole snapshot in one call. When openraft closes the replication, `cancel`
+    /// resolves and dropping the call cancels it on the other machine too.
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<TypeConfig>,
@@ -704,29 +809,51 @@ impl RaftNetworkV2<TypeConfig> for Client {
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let json = serde_json::to_vec(&*snapshot.snapshot)
-            .map_err(|error| StreamingError::from(RPCError::Network(NetworkError::new(&error))))?;
-        let message = SnapshotMessage {
-            vote,
-            meta: snapshot.meta,
-            data: STANDARD.encode(json),
-        };
+        let limit = option.soft_ttl();
+        let client = self.peers.consensus(&self.to);
+        let call = client.install_snapshot_with_options(
+            (vote, snapshot).into_message(),
+            call_options(limit, MESSAGE_LIMIT),
+        );
         tokio::select! {
-            result = self.peers.post(&self.to, SNAPSHOT_PATH, &message, option.soft_ttl()) => {
-                result.map_err(|error| StreamingError::from(rpc_error(&error)))
+            answer = answered(limit, call) => {
+                SnapshotResponse::from_message(answer?.into_owned())
+                    .map_err(|error| RPCError::Network(NetworkError::new(&error)).into())
             }
             closed = cancel => Err(StreamingError::Closed(closed)),
         }
     }
 }
 
-/// A connection failure tells openraft to back off; anything else is a transient network error.
-fn rpc_error(error: &TransportError) -> RPCError<TypeConfig> {
-    match error {
-        TransportError::Unreachable { .. } | TransportError::WrongMachine { .. } => {
-            RPCError::Unreachable(Unreachable::new(error))
+/// The options of a call to another machine: `limit` for the whole call, which the other
+/// machine also stops at, and the largest answer the method's route accepts as a request.
+fn call_options(limit: Duration, answer_limit: usize) -> CallOptions {
+    CallOptions::default()
+        .with_timeout(limit)
+        .with_max_message_size(answer_limit)
+}
+
+/// Awaits `call` for at most `limit`. A failure to reach the machine named, which the connector
+/// reports as a [`TransportError`], tells openraft to back off; any other failure, a time limit
+/// or a refusal from the other machine among them, is a transient network error.
+async fn answered<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, ConnectError>>,
+) -> Result<T, RPCError<TypeConfig>> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(error))
+            if error
+                .source_arc()
+                .is_some_and(|source| source.downcast_ref::<TransportError>().is_some()) =>
+        {
+            Err(RPCError::Unreachable(Unreachable::new(&error)))
         }
 
-        _ => RPCError::Network(NetworkError::new(error)),
+        Ok(Err(error)) => Err(RPCError::Network(NetworkError::new(&error))),
+        Err(elapsed) => Err(RPCError::Network(NetworkError::new(&elapsed))),
     }
 }
+
+#[cfg(test)]
+mod tests;

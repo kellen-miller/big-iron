@@ -566,11 +566,11 @@ async fn only_the_founding_operator_and_anyone_on_join_get_in() -> TestResult {
     for path in [
         "/api/status",
         "/api/commissions",
-        "/raft/append",
-        "/raft/vote",
-        "/raft/pre-vote",
-        "/raft/snapshot",
-        "/internal/propose",
+        "/bigiron.v1.ConsensusService/AppendEntries",
+        "/bigiron.v1.ConsensusService/Vote",
+        "/bigiron.v1.ConsensusService/PreVote",
+        "/bigiron.v1.ConsensusService/InstallSnapshot",
+        "/bigiron.v1.ConsensusService/Propose",
     ] {
         let (status, _) = send(join_tls(&authority)?, at, path, Some(b"{}".to_vec())).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
