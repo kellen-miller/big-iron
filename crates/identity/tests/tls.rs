@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use big_iron_identity::{
-    Authority, AuthorityCertificate, Identity, PendingIdentity, Role, SERVER_NAME, enrollment_tls,
+    Authority, AuthorityCertificate, Identity, PendingIdentity, Role, SERVER_NAME, join_tls,
     peer_role,
 };
 use rcgen::{
@@ -111,7 +111,7 @@ async fn connect(
     }))
 }
 
-fn enroll(authority: &Authority, role: &Role) -> TestResult<Identity> {
+fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
     let pending = PendingIdentity::generate()?;
     let issued = authority.issue(&pending.public_key(), role)?;
     let certificate = authority.certificate().clone();
@@ -261,8 +261,8 @@ impl ServerCertVerifier for AcceptAnything {
 #[tokio::test]
 async fn machines_of_one_authority_connect_both_ways_post_quantum() -> TestResult {
     let authority = Authority::create()?;
-    let first = enroll(&authority, &machine(1))?;
-    let second = enroll(&authority, &machine(2))?;
+    let first = issue_identity(&authority, &machine(1))?;
+    let second = issue_identity(&authority, &machine(2))?;
 
     for (server, client) in [(&first, &second), (&second, &first)] {
         let connected = connect(client.client_tls()?, server.server_tls()?)
@@ -281,8 +281,8 @@ async fn machines_of_one_authority_connect_both_ways_post_quantum() -> TestResul
 #[tokio::test]
 async fn operator_connects_to_a_machine() -> TestResult {
     let authority = Authority::create()?;
-    let server = enroll(&authority, &machine(1))?;
-    let client = enroll(&authority, &operator("ada"))?;
+    let server = issue_identity(&authority, &machine(1))?;
+    let client = issue_identity(&authority, &operator("ada"))?;
 
     let connected = connect(client.client_tls()?, server.server_tls()?)
         .await?
@@ -295,7 +295,7 @@ async fn operator_connects_to_a_machine() -> TestResult {
 #[tokio::test]
 async fn classical_key_exchange_is_refused() -> TestResult {
     let authority = Authority::create()?;
-    let server = enroll(&authority, &machine(1))?;
+    let server = issue_identity(&authority, &machine(1))?;
     let classical = ClientConfig::builder_with_provider(test_provider(vec![kx_group::X25519]))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -331,9 +331,7 @@ async fn classical_signature_is_refused_even_when_pinned() -> TestResult {
     )?;
     let fingerprint = authority_certificate(&classical.der)?.fingerprint();
 
-    let refused = connect(enrollment_tls(&fingerprint)?, server)
-        .await?
-        .unwrap_err();
+    let refused = connect(join_tls(&fingerprint)?, server).await?.unwrap_err();
     assert_eq!(
         refused.server,
         Some(rustls::Error::PeerIncompatible(
@@ -346,7 +344,7 @@ async fn classical_signature_is_refused_even_when_pinned() -> TestResult {
 #[tokio::test]
 async fn client_certificate_from_another_authority_is_refused() -> TestResult {
     let authority = Authority::create()?;
-    let server = enroll(&authority, &machine(1))?;
+    let server = issue_identity(&authority, &machine(1))?;
     let stranger = TestAuthority::new(&PKCS_ML_DSA_65)?;
     let leaf = stranger.leaf(
         &PKCS_ML_DSA_65,
@@ -375,10 +373,10 @@ async fn client_certificate_from_another_authority_is_refused() -> TestResult {
 #[tokio::test]
 async fn joiner_with_the_right_fingerprint_connects_anonymously() -> TestResult {
     let authority = Authority::create()?;
-    let server = enroll(&authority, &machine(1))?;
+    let server = issue_identity(&authority, &machine(1))?;
     let fingerprint = authority.certificate().fingerprint();
 
-    let connected = connect(enrollment_tls(&fingerprint)?, server.server_tls()?)
+    let connected = connect(join_tls(&fingerprint)?, server.server_tls()?)
         .await?
         .unwrap();
     assert!(!connected.client_presented);
@@ -393,11 +391,11 @@ async fn joiner_with_the_right_fingerprint_connects_anonymously() -> TestResult 
 #[tokio::test]
 async fn joiner_with_another_fingerprint_refuses_the_server() -> TestResult {
     let authority = Authority::create()?;
-    let server = enroll(&authority, &machine(1))?;
+    let server = issue_identity(&authority, &machine(1))?;
     let other = Authority::create()?;
 
     let refused = connect(
-        enrollment_tls(&other.certificate().fingerprint())?,
+        join_tls(&other.certificate().fingerprint())?,
         server.server_tls()?,
     )
     .await?
@@ -422,10 +420,10 @@ async fn pinned_client_insists_on_seeing_the_authority() -> TestResult {
         vec![leaf.certificate.clone(), authority.der.clone()],
         leaf.key.clone_key(),
     )?;
-    connect(enrollment_tls(&fingerprint)?, both).await?.unwrap();
+    connect(join_tls(&fingerprint)?, both).await?.unwrap();
 
     let own_only = plain_server(provider, vec![leaf.certificate], leaf.key)?;
-    let refused = connect(enrollment_tls(&fingerprint)?, own_only)
+    let refused = connect(join_tls(&fingerprint)?, own_only)
         .await?
         .unwrap_err();
     assert_eq!(refused.client, Some(unknown_issuer()));
@@ -448,9 +446,7 @@ async fn pinned_client_checks_the_name_and_the_usage() -> TestResult {
         vec![misnamed.certificate, authority.der.clone()],
         misnamed.key,
     )?;
-    let refused = connect(enrollment_tls(&fingerprint)?, server)
-        .await?
-        .unwrap_err();
+    let refused = connect(join_tls(&fingerprint)?, server).await?.unwrap_err();
     assert!(
         matches!(
             refused.client,
@@ -471,17 +467,15 @@ async fn pinned_client_checks_the_name_and_the_usage() -> TestResult {
         vec![client_only.certificate, authority.der.clone()],
         client_only.key,
     )?;
-    let refused = connect(enrollment_tls(&fingerprint)?, server)
-        .await?
-        .unwrap_err();
+    let refused = connect(join_tls(&fingerprint)?, server).await?.unwrap_err();
     assert!(is_wrong_purpose(refused.client.as_ref()), "{refused:?}");
     Ok(())
 }
 
 #[tokio::test]
 async fn client_trusting_another_authority_refuses_the_server() -> TestResult {
-    let server = enroll(&Authority::create()?, &machine(1))?;
-    let client = enroll(&Authority::create()?, &machine(2))?;
+    let server = issue_identity(&Authority::create()?, &machine(1))?;
+    let client = issue_identity(&Authority::create()?, &machine(2))?;
 
     let refused = connect(client.client_tls()?, server.server_tls()?)
         .await?
@@ -496,8 +490,8 @@ async fn client_trusting_another_authority_refuses_the_server() -> TestResult {
 #[tokio::test]
 async fn operator_certificate_is_refused_as_a_server_certificate() -> TestResult {
     let authority = Authority::create()?;
-    let pretender = enroll(&authority, &operator("ada"))?;
-    let client = enroll(&authority, &machine(2))?;
+    let pretender = issue_identity(&authority, &operator("ada"))?;
+    let client = issue_identity(&authority, &machine(2))?;
 
     let refused = connect(client.client_tls()?, pretender.server_tls()?)
         .await?
@@ -505,7 +499,7 @@ async fn operator_certificate_is_refused_as_a_server_certificate() -> TestResult
     assert!(is_wrong_purpose(refused.client.as_ref()), "{refused:?}");
 
     let fingerprint = authority.certificate().fingerprint();
-    let refused = connect(enrollment_tls(&fingerprint)?, pretender.server_tls()?)
+    let refused = connect(join_tls(&fingerprint)?, pretender.server_tls()?)
         .await?
         .unwrap_err();
     assert!(is_wrong_purpose(refused.client.as_ref()), "{refused:?}");
@@ -518,8 +512,8 @@ async fn restored_authority_issues_certificates_the_original_accepts() -> TestRe
     let restored: Authority = serde_json::from_str(&serde_json::to_string(&authority)?)?;
     assert_eq!(restored.certificate(), authority.certificate());
 
-    let original = enroll(&authority, &machine(1))?;
-    let newcomer = enroll(&restored, &machine(2))?;
+    let original = issue_identity(&authority, &machine(1))?;
+    let newcomer = issue_identity(&restored, &machine(2))?;
     connect(newcomer.client_tls()?, original.server_tls()?)
         .await?
         .unwrap();
@@ -532,8 +526,8 @@ async fn restored_authority_issues_certificates_the_original_accepts() -> TestRe
 #[tokio::test]
 async fn restored_identity_still_connects() -> TestResult {
     let authority = Authority::create()?;
-    let server = enroll(&authority, &machine(1))?;
-    let client = enroll(&authority, &operator("ada"))?;
+    let server = issue_identity(&authority, &machine(1))?;
+    let client = issue_identity(&authority, &operator("ada"))?;
     let restored: Identity = serde_json::from_str(&serde_json::to_string(&client)?)?;
     assert_eq!(restored.role(), client.role());
     assert_eq!(restored.authority(), client.authority());

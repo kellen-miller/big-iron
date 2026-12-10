@@ -93,7 +93,7 @@ impl Identity {
     }
 }
 
-/// Settings for a joiner that knows only the authority's fingerprint from an enrollment string.
+/// Settings for a joiner that knows only the authority's fingerprint from a join address.
 /// The client presents no certificate. The server must present at least two certificates, the
 /// last one must hash to `authority`, and the server's own certificate must verify against it as
 /// the only root, for the name [`SERVER_NAME`] and for use as a server.
@@ -101,9 +101,7 @@ impl Identity {
 /// # Errors
 ///
 /// Fails if rustls refuses the protocol settings.
-pub fn enrollment_tls(
-    authority: &AuthorityFingerprint,
-) -> Result<Arc<ClientConfig>, IdentityError> {
+pub fn join_tls(authority: &AuthorityFingerprint) -> Result<Arc<ClientConfig>, IdentityError> {
     let provider = provider();
     let verifier = ServerVerifier {
         trust: ServerTrust::Fingerprint(*authority),

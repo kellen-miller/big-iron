@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_identity::{Authority, Enrollment, EnrollmentKind};
+use big_iron_identity::{Authority, JoinCode, KeyDigest, PendingIdentity};
 use futures::stream;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError};
 use openraft::network::RPCOption;
@@ -19,9 +19,13 @@ use openraft::{
 };
 
 use super::{LogStore, StateMachine, TypeConfig};
-use crate::state::{Command, MachineInfo, MachineStatus, NodeId, Outcome, State};
+use crate::state::{
+    Claim, Command, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome, State,
+};
 
 const NODE: NodeId = 1;
+/// Seconds since the Unix epoch at which commissions are issued.
+const NOW: u64 = 1_800_000_000;
 
 fn info() -> MachineInfo {
     MachineInfo {
@@ -31,21 +35,31 @@ fn info() -> MachineInfo {
     }
 }
 
-fn issue(authority: &Authority) -> (Enrollment, Command) {
-    let enrollment = Enrollment::create(
-        EnrollmentKind::Machine,
-        authority.certificate().fingerprint(),
-        Vec::new(),
-        Duration::from_secs(600),
-    )
-    .expect("enrollment");
-    let command = Command::IssueEnrollment {
-        id: enrollment.id,
-        digest: enrollment.secret_digest(),
-        kind: EnrollmentKind::Machine,
-        expires_at: enrollment.expires_at,
-    };
-    (enrollment, command)
+fn key() -> KeyDigest {
+    PendingIdentity::generate()
+        .expect("key")
+        .public_key()
+        .digest()
+}
+
+fn found(authority: Authority, operator: KeyDigest) -> Command {
+    Command::Found {
+        authority,
+        founder: NODE,
+        info: info(),
+        operator: OperatorGrant {
+            name: "ada".to_owned(),
+            key: operator,
+        },
+    }
+}
+
+fn commission(code: JoinCode) -> Command {
+    Command::Commission {
+        code,
+        issued_at: NOW,
+        expires_at: NOW + 900,
+    }
 }
 
 /// A network factory for a group of one, which has no peers to reach.
@@ -104,20 +118,21 @@ async fn a_single_node_raft_applies_writes_and_publishes_the_state() {
         .expect("initialize");
 
     let authority = Authority::create().expect("authority");
-    let found = Command::Found {
-        authority: authority.clone(),
-        founder: NODE,
-        info: info(),
-    };
-    let (enrollment, issue) = issue(&authority);
-    let founded = raft.client_write(found).await.expect("write found");
-    let issued = raft.client_write(issue).await.expect("write issue");
+    let code = key().code();
+    let founded = raft
+        .client_write(found(authority.clone(), key()))
+        .await
+        .expect("write found");
+    let commissioned = raft
+        .client_write(commission(code))
+        .await
+        .expect("write commission");
     assert_eq!(founded.data, Outcome::Applied);
-    assert_eq!(issued.data, Outcome::Applied);
+    assert_eq!(commissioned.data, Outcome::Applied);
 
     let state = tokio::time::timeout(
         Duration::from_secs(5),
-        published.wait_for(|state| state.enrollment(&enrollment.id).is_some()),
+        published.wait_for(|state| state.commission(&code) == Some(NOW + 900)),
     )
     .await
     .expect("published in time")
@@ -156,22 +171,27 @@ fn entry(
 #[tokio::test]
 async fn a_snapshot_installs_into_a_fresh_state_machine_as_an_equal_state() {
     let authority = Authority::create().expect("authority");
-    let (_, issue) = issue(&authority);
+    let operator = key();
+    let waiting = key().code();
+    let joiner = key();
     let entries = vec![
         entry(
             0,
             EntryPayload::Membership(Membership::from(BTreeMap::from([(NODE, info())]))),
         ),
         entry(1, EntryPayload::Blank),
+        entry(2, EntryPayload::Normal(found(authority, operator))),
+        entry(3, EntryPayload::Normal(commission(waiting))),
+        entry(4, EntryPayload::Normal(commission(joiner.code()))),
         entry(
-            2,
-            EntryPayload::Normal(Command::Found {
-                authority,
-                founder: NODE,
+            5,
+            EntryPayload::Normal(Command::AdmitMachine {
+                key: joiner,
+                node: 2,
                 info: info(),
+                now: NOW,
             }),
         ),
-        entry(3, EntryPayload::Normal(issue)),
     ];
     let (mut source, source_state) = StateMachine::new();
     source
@@ -197,6 +217,20 @@ async fn a_snapshot_installs_into_a_fresh_state_machine_as_an_equal_state() {
     );
     assert_eq!(installed.voters(), &[NODE].into());
     assert!(installed.authority().is_some());
+    assert_eq!(installed.commission(&waiting), Some(NOW + 900));
+    assert_eq!(
+        installed.admission(&operator),
+        Some(&Claim::Operator {
+            name: "ada".to_owned()
+        })
+    );
+    assert_eq!(
+        installed.admission(&joiner),
+        Some(&Claim::Machine {
+            node: 2,
+            info: info()
+        })
+    );
 
     let (applied, membership) = fresh.applied_state().await.expect("applied state");
     assert_eq!(applied, snapshot.meta.last_log_id);

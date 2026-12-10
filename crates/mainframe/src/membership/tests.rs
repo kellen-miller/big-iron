@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use big_iron_identity::{Authority, Enrollment, EnrollmentKind, PendingIdentity};
+use big_iron_identity::{Authority, PendingIdentity};
 
 use super::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
-use crate::state::{Claim, Command, MachineInfo, NodeId, Outcome, State};
+use crate::state::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State};
 
 const LEADER: NodeId = 1;
+/// Seconds since the Unix epoch at which machines are commissioned and admitted.
+const NOW: u64 = 1_800_000_000;
 
 fn set(nodes: &[NodeId]) -> BTreeSet<NodeId> {
     nodes.iter().copied().collect()
@@ -23,10 +25,20 @@ fn mainframe(voters: &[NodeId], learners: &[NodeId], joining: &[NodeId]) -> Stat
         address: "192.0.2.1:7443".parse().expect("address"),
         arch: "x86_64".to_owned(),
     };
+    let key = || {
+        PendingIdentity::generate()
+            .expect("key")
+            .public_key()
+            .digest()
+    };
     let found = Command::Found {
-        authority: authority.clone(),
+        authority,
         founder: LEADER,
         info: info(LEADER),
+        operator: OperatorGrant {
+            name: "ada".to_owned(),
+            key: key(),
+        },
     };
     assert_eq!(state.apply(&found), Outcome::Applied);
 
@@ -36,32 +48,20 @@ fn mainframe(voters: &[NodeId], learners: &[NodeId], joining: &[NodeId]) -> Stat
         .chain(joining)
         .filter(|node| **node != LEADER);
     for node in others {
-        let enrollment = Enrollment::create(
-            EnrollmentKind::Machine,
-            authority.certificate().fingerprint(),
-            Vec::new(),
-            Duration::from_secs(600),
-        )
-        .expect("enrollment");
-        let issue = Command::IssueEnrollment {
-            id: enrollment.id,
-            digest: enrollment.secret_digest(),
-            kind: EnrollmentKind::Machine,
-            expires_at: enrollment.expires_at,
+        let key = key();
+        let commission = Command::Commission {
+            code: key.code(),
+            issued_at: NOW,
+            expires_at: NOW + 900,
         };
-        assert_eq!(state.apply(&issue), Outcome::Applied);
-        let redeem = Command::RedeemEnrollment {
-            id: enrollment.id,
-            key: PendingIdentity::generate()
-                .expect("key")
-                .public_key()
-                .digest(),
-            claim: Claim::Machine {
-                node: *node,
-                info: info(*node),
-            },
+        assert_eq!(state.apply(&commission), Outcome::Applied);
+        let admit = Command::AdmitMachine {
+            key,
+            node: *node,
+            info: info(*node),
+            now: NOW,
         };
-        assert_eq!(state.apply(&redeem), Outcome::Applied);
+        assert_eq!(state.apply(&admit), Outcome::Applied);
     }
 
     state.set_membership(vec![set(voters)], set(learners));

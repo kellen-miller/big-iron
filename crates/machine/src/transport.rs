@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use big_iron_identity::{Identity, IdentityError, Role, SERVER_NAME, peer_role};
 use big_iron_mainframe::NodeId;
+use big_iron_mainframe::api::Refusal;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -25,8 +26,8 @@ use hyper::header::CONTENT_TYPE;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -122,12 +123,6 @@ impl Route {
 
 /// The route table: everything a listener serves. A path no entry matches is refused with 404.
 pub type Routes = Vec<Route>;
-
-/// The JSON body of every refusal.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Refusal {
-    pub error: String,
-}
 
 /// Why a transport operation failed.
 #[derive(Debug, thiserror::Error)]
