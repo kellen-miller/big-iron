@@ -158,6 +158,12 @@ async fn run(
         stopped = machine.stopped() => stopped,
         () = &mut shutdown => Ok(()),
     };
+    if let Err(MachineError::MarkedDown) = result {
+        println!(
+            "big-iron: marked down by the mainframe; start again and have an operator commission the new join code to rejoin"
+        );
+    }
+
     machine.stop().await;
     if let Err(error) = &result {
         println!("big-iron: stopped: {error}");

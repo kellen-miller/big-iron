@@ -10,7 +10,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use big_iron_mainframe::{
-    Command, LogStore, MachineInfo, NodeId, Observation, Outcome, State, StateMachine, TypeConfig,
+    Command, LogStore, MachineInfo, NodeId, Observation, Outcome, SERVE_LEASE, State, StateMachine,
+    TypeConfig,
 };
 use hyper::StatusCode;
 use openraft::async_runtime::WatchReceiver as _;
@@ -18,14 +19,17 @@ use openraft::errors::{
     ChangeMembershipError, ClientWriteError, NetworkError, RPCError, RaftError, ReplicationClosed,
     StreamingError, Unreachable,
 };
+use openraft::metrics::SerdeInstant;
 use openraft::network::RPCOption;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
     VoteResponse,
 };
-use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::type_config::alias::{InstantOf, SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::vote::RaftLeaderId as _;
-use openraft::{ChangeMembers, Config, Instant as _, RaftNetworkFactory, RaftNetworkV2, Snapshot};
+use openraft::{
+    ChangeMembers, Config, Instant as _, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, Snapshot,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -107,6 +111,10 @@ struct FirstReplication {
     since: BTreeMap<NodeId, tokio::time::Instant>,
 }
 
+/// The most recent contact with the mainframe this machine has seen, kept because openraft
+/// clears its own record of it during an election, which is not a loss of contact.
+type LastContact = Mutex<Option<InstantOf<TypeConfig>>>;
+
 /// This machine's part in the consensus group.
 pub struct Consensus {
     node: NodeId,
@@ -115,6 +123,7 @@ pub struct Consensus {
     peers: Arc<Peers>,
     state: watch::Receiver<Arc<State>>,
     first_replication: Arc<Mutex<FirstReplication>>,
+    last_contact: Arc<LastContact>,
     tracking: JoinHandle<()>,
 }
 
@@ -158,11 +167,14 @@ impl Consensus {
         .await
         .map_err(|error| ConsensusError::Config(error.to_string()))?;
 
-        // Records when this machine, as leader, starts replicating to each member.
+        // Records when this machine, as leader, starts replicating to each member, and the most
+        // recent contact with the mainframe.
         let first_replication = Arc::new(Mutex::new(FirstReplication::default()));
-        let tracking = tokio::spawn(track_first_replication(
+        let last_contact = Arc::new(LastContact::default());
+        let tracking = tokio::spawn(track_metrics(
             raft.clone(),
             Arc::clone(&first_replication),
+            Arc::clone(&last_contact),
         ));
 
         Ok(Consensus {
@@ -172,6 +184,7 @@ impl Consensus {
             peers,
             state,
             first_replication,
+            last_contact,
             tracking,
         })
     }
@@ -352,6 +365,27 @@ impl Consensus {
         self.raft.is_leader()
     }
 
+    /// Whether this machine was in contact with the mainframe within [`SERVE_LEASE`], and so may
+    /// serve apps. A leader that is the only voter always is. Before its first contact a machine
+    /// is not.
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        if metrics.state.is_leader()
+            && metrics
+                .membership_config
+                .membership()
+                .voter_ids()
+                .eq([self.node])
+        {
+            return true;
+        }
+
+        remember_contact(&self.last_contact, &metrics)
+            .is_some_and(|contact| contact.elapsed() <= SERVE_LEASE)
+    }
+
     /// The leader this machine knows of, and where to reach it.
     #[must_use]
     pub fn leader(&self) -> Option<Peer> {
@@ -526,14 +560,20 @@ where
     )
 }
 
-/// Keeps [`FirstReplication`] in step with the leader's replication targets: a target gets a
-/// time when it first appears, and everything is forgotten when the term changes or this machine
-/// is not the leader.
-async fn track_first_replication(raft: RaftHandle, first: Arc<Mutex<FirstReplication>>) {
+/// Follows every change of the metrics. It keeps [`FirstReplication`] in step with the leader's
+/// replication targets: a target gets a time when it first appears, and everything is forgotten
+/// when the term changes or this machine is not the leader. It also keeps `last_contact` up to
+/// date, so a contact openraft reports and clears again before anyone asks is not lost.
+async fn track_metrics(
+    raft: RaftHandle,
+    first: Arc<Mutex<FirstReplication>>,
+    last_contact: Arc<LastContact>,
+) {
     let mut metrics = raft.metrics();
     loop {
         {
             let current = metrics.borrow_watched();
+            remember_contact(&last_contact, &current);
             let mut first = first.lock().unwrap_or_else(PoisonError::into_inner);
             match (&current.replication, current.state.is_leader()) {
                 (Some(replication), true) => {
@@ -559,6 +599,24 @@ async fn track_first_replication(raft: RaftHandle, first: Arc<Mutex<FirstReplica
             return;
         }
     }
+}
+
+/// Records in `last` the contact with the mainframe that `metrics` report, when it is newer, and
+/// returns the most recent contact seen. On the leader, contact is the last time a majority of
+/// the voters acknowledged it; on any other machine, the last time it accepted a message from
+/// the leader. openraft reports each only where it applies and leaves the other empty, so the
+/// newer of the two is the one that applies.
+fn remember_contact(
+    last: &LastContact,
+    metrics: &RaftMetrics<TypeConfig>,
+) -> Option<InstantOf<TypeConfig>> {
+    let reported = metrics
+        .last_quorum_acked
+        .max(metrics.last_leader_contact)
+        .map(SerdeInstant::into_inner);
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    *last = (*last).max(reported);
+    *last
 }
 
 fn millis(duration: Duration) -> u64 {

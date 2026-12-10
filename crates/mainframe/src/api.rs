@@ -55,7 +55,8 @@ pub struct DeployRequest {
 }
 
 /// The answer to `GET /api/status`: the replicated status with the machines and voters at the
-/// top level, the leader, and the authority's fingerprint.
+/// top level, the leader, the authority's fingerprint, and whether the machine that answered is
+/// in contact with the mainframe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MainframeStatus {
     #[serde(flatten)]
@@ -63,6 +64,9 @@ pub struct MainframeStatus {
     /// The leader's machine name, when known.
     pub leader: Option<String>,
     pub authority: AuthorityFingerprint,
+    /// Whether the machine that answered was in contact with the mainframe within
+    /// [`SERVE_LEASE`](crate::SERVE_LEASE). When it was not, the status may be out of date.
+    pub connected: bool,
 }
 
 /// The JSON body of every refusal, with a non-2xx status.

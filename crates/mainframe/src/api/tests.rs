@@ -32,6 +32,7 @@ fn mainframe_status_has_the_status_fields_at_the_top_level_and_reads_back_equal(
             .expect("authority")
             .certificate()
             .fingerprint(),
+        connected: true,
     };
 
     let json = serde_json::to_value(&answer).expect("json");
@@ -47,6 +48,7 @@ fn mainframe_status_has_the_status_fields_at_the_top_level_and_reads_back_equal(
         [
             "apps",
             "authority",
+            "connected",
             "leader",
             "machines",
             "storage",
@@ -55,6 +57,7 @@ fn mainframe_status_has_the_status_fields_at_the_top_level_and_reads_back_equal(
     );
     assert_eq!(json["authority"], answer.authority.to_string());
     assert_eq!(json["voters"], serde_json::json!([1]));
+    assert_eq!(json["connected"], true);
 
     let read: MainframeStatus = serde_json::from_value(json).expect("read back");
     assert_eq!(read, answer);

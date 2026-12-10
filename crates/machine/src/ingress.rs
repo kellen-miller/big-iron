@@ -4,6 +4,11 @@
 //! otherwise passed to the machine that has it, over the mainframe's connection, as
 //! `/unit/<app>/<original path>`. That route never passes a request on again, so a request
 //! crosses at most one hop even while two machines disagree about where a unit is.
+//!
+//! A machine that has lost contact with the mainframe ([`Consensus::connected`]) answers every app
+//! request, on an app's port or on `/unit/`, with 503, and runs and passes on nothing: what it
+//! knows may be out of date, and the leader may already have given its units to another machine.
+//! It serves again as soon as contact returns; nothing is unloaded or closed meanwhile.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
@@ -25,12 +30,15 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
+use crate::consensus::Consensus;
 use crate::transport::{
     Access, BodyError, Peer, Peers, ResponseBody, Route, full_body, strip_hop_by_hop,
 };
 
 /// The route other machines forward app requests to: `/unit/<app>/<original path and query>`.
 const UNIT_PATH: &str = "/unit/";
+/// The answer to every app request while this machine is out of contact with the mainframe.
+const DISCONNECTED: &str = "machine is disconnected from the mainframe\n";
 /// Names the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
 /// How long a forwarded request may wait for its response to begin: longer than a unit's own
@@ -41,14 +49,18 @@ const BACKLOG: u32 = 1024;
 /// How long an app's listener pauses after a failed accept, such as when it is out of file
 /// handles.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// How often a port that could not be bound is tried again, even while the state does not
+/// change, as it does not on a machine cut off from the mainframe.
+const REBIND_EVERY: Duration = Duration::from_secs(1);
 
-/// What the request handlers share with [`run`]: the units, the state and the way to other
-/// machines.
+/// What the request handlers share with [`run`]: the units, the consensus with its state, and the
+/// way to other machines.
 pub(crate) struct Ingress {
     node: NodeId,
     /// This machine's name, sent with every answer its units give.
     name: HeaderValue,
     units: Units,
+    consensus: Arc<Consensus>,
     state: watch::Receiver<Arc<State>>,
     peers: Arc<Peers>,
     /// The load that failed, by app. Kept only while the state names the same component: a new
@@ -89,14 +101,15 @@ impl Ingress {
         node: NodeId,
         name: HeaderValue,
         units: Units,
-        state: watch::Receiver<Arc<State>>,
+        consensus: Arc<Consensus>,
         peers: Arc<Peers>,
     ) -> Ingress {
         Ingress {
             node,
             name,
             units,
-            state,
+            state: consensus.state(),
+            consensus,
             peers,
             failed: Mutex::new(HashMap::new()),
         }
@@ -105,7 +118,8 @@ impl Ingress {
     /// `/unit/<app>/<path>`, which another machine calls with a request that arrived on `app`'s
     /// port. It is for machines only and has no body limit, so a request behaves the same
     /// whichever machine it entered through. It restores the original path and query and serves
-    /// the request only if the unit is placed here; it never forwards again.
+    /// the request only if the unit is placed here and this machine is in contact with the
+    /// mainframe; it never forwards again.
     pub(crate) fn route(self: &Arc<Self>) -> Route {
         let ingress = Arc::clone(self);
         Route::new(
@@ -115,6 +129,10 @@ impl Ingress {
             move |_caller, mut request| {
                 let ingress = Arc::clone(&ingress);
                 async move {
+                    if !ingress.consensus.connected() {
+                        return unavailable(DISCONNECTED);
+                    }
+
                     let uri = request.uri();
                     let Some((app, path)) = uri
                         .path()
@@ -152,8 +170,13 @@ impl Ingress {
 
     /// Answers a request that arrived on `app`'s port: with the unit when it is placed here, and
     /// otherwise by passing the request to the machine that has it. Both that machine and the app
-    /// come from the state; nothing in the request chooses them.
+    /// come from the state; nothing in the request chooses them. Out of contact with the
+    /// mainframe it does neither.
     async fn answer(&self, app: &AppName, request: Request<Incoming>) -> Response<ResponseBody> {
+        if !self.consensus.connected() {
+            return unavailable(DISCONNECTED);
+        }
+
         let state = Arc::clone(&self.state.borrow());
         let (Some(record), Some(node)) = (state.app(app), state.placement(app)) else {
             return unavailable("unit is not placed\n");
@@ -255,7 +278,8 @@ impl Ingress {
 }
 
 /// Keeps this machine in line with the replicated state until the state stops changing: on
-/// every change, and whenever a load ends, it runs [`Local::align`]. Listeners bind to `ip`, the
+/// every change, whenever a load ends, and every [`REBIND_EVERY`] while a port could not be
+/// bound, it runs [`Local::align`]. Listeners bind to `ip`, the
 /// address the machine listens on. Aborting it closes every app's port and gives up every load.
 pub(crate) async fn run(ingress: Arc<Ingress>, ip: IpAddr) {
     let mut changes = ingress.state.clone();
@@ -277,6 +301,7 @@ pub(crate) async fn run(ingress: Arc<Ingress>, ip: IpAddr) {
                 }
             }
             Some(_closed) = local.accepting.join_next(), if !local.accepting.is_empty() => {}
+            () = tokio::time::sleep(REBIND_EVERY), if !local.refused.is_empty() => {}
         }
     }
 }
@@ -286,7 +311,7 @@ impl Local {
     fn align(&mut self, ingress: &Arc<Ingress>, state: &State, ip: IpAddr) {
         // 1. A listener on every app's port. A port that cannot be bound, for example because
         //    another machine on the same computer has it, is warned about once and tried again
-        //    at the next change. An app keeps its port for as long as it exists.
+        //    at the next alignment. An app keeps its port for as long as it exists.
         for (app, record) in state.apps() {
             if self.listeners.contains_key(app) {
                 continue;
