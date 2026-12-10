@@ -205,7 +205,9 @@ dependencies = [
  "big-iron",
  "big-iron-identity",
  "big-iron-mainframe",
+ "big-iron-proto",
  "clap",
+ "connectrpc",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -215,6 +217,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "tower",
 ]
 
 [[package]]
