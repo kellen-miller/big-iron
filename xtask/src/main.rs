@@ -2,6 +2,7 @@
 //! check the way CI does.
 
 mod acceptance;
+mod hub;
 mod image;
 mod toolchain;
 mod vm;
