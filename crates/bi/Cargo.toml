@@ -9,5 +9,22 @@ license-file.workspace = true
 name = "bi"
 path = "src/main.rs"
 
+[dependencies]
+big-iron-identity = { path = "../identity" }
+big-iron-mainframe = { path = "../mainframe" }
+clap.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-rustls.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+big-iron = { path = "../machine" }
+
 [lints]
 workspace = true

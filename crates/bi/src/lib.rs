@@ -1,2 +1,334 @@
 //! The `bi` command-line tool, the operator's tool. It is also a library so tests can drive a
 //! mainframe the way a person would.
+//!
+//! Nothing secret passes between the operator and the mainframe. [`Operator::init`] makes the
+//! operator's key and returns the grant the founder is started with; [`Operator::connect`] then
+//! collects the operator's certificate from `POST /join`; every later call uses that certificate
+//! with mutual TLS. Everything the operator holds lives in one operator file.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use big_iron_identity::{
+    AuthorityFingerprint, Identity, IdentityError, JoinAddress, JoinCode, PendingIdentity,
+    is_operator_name, join_tls,
+};
+use big_iron_mainframe::api::{
+    CommissionRequest, Commissioned, JoinRequest, Joined, MainframeStatus,
+};
+use big_iron_mainframe::{Claim, MachineStatus, OperatorGrant};
+use hyper::StatusCode;
+use serde::de::DeserializeOwned;
+use tokio_rustls::rustls::ClientConfig;
+
+mod client;
+mod file;
+
+use file::OperatorFile;
+
+/// The most endpoints one join address lists.
+const MOST_ENDPOINTS: usize = 8;
+const JOIN_PATH: &str = "/join";
+const STATUS_PATH: &str = "/api/status";
+const COMMISSIONS_PATH: &str = "/api/commissions";
+
+/// Why an operator action failed. Every message is one plain sentence for a person.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OperatorError {
+    #[error("cannot {action} {path}: {source}")]
+    File {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{path} is not a readable operator file: {reason}")]
+    Unreadable { path: PathBuf, reason: String },
+    #[error("there is no operator key at {path}: run bi init first")]
+    NoKey { path: PathBuf },
+    #[error("{path} already holds a connected operator, and bi never overwrites it")]
+    AlreadyConnected { path: PathBuf },
+    #[error(
+        "the operator key at {path} is still waiting for its certificate: run bi connect <join address>"
+    )]
+    StillWaiting { path: PathBuf },
+    #[error("{path} is connected to the mainframe {connected}, not {asked}")]
+    OtherMainframe {
+        path: PathBuf,
+        connected: AuthorityFingerprint,
+        asked: AuthorityFingerprint,
+    },
+    /// The mainframe refused this operator's key: it was founded for another one.
+    #[error(
+        "the mainframe was not founded with this operator key: its first machine must be started with bi.operator={expected}"
+    )]
+    NotThisOperator { expected: String },
+    #[error("there is no address to reach the mainframe at")]
+    NoEndpoint,
+    #[error("no machine answered at {tried} ({reason})")]
+    Unreached { tried: String, reason: String },
+    /// Every machine that answered could not serve the request now, such as without a leader.
+    #[error("the mainframe could not answer: {0}")]
+    Unavailable(String),
+    /// A machine refused the request (a 4xx answer), with the text of its refusal.
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("the machine at {endpoint} gave an unreadable answer: {reason}")]
+    Answer {
+        endpoint: SocketAddr,
+        reason: String,
+    },
+    #[error("cannot encode {what}: {reason}")]
+    Encode { what: &'static str, reason: String },
+    #[error("{0}")]
+    Identity(#[from] IdentityError),
+}
+
+/// A connected operator: the certificate's TLS settings, the authority's fingerprint and the
+/// addresses at which it reaches the mainframe.
+pub struct Operator {
+    name: String,
+    authority: AuthorityFingerprint,
+    endpoints: Vec<SocketAddr>,
+    tls: Arc<ClientConfig>,
+}
+
+impl Operator {
+    /// Makes the operator's key and writes it with `name` to the operator file at `path`, and
+    /// returns the grant the founder needs. A file that holds a key still waiting for its
+    /// certificate is left as it is, and its grant is returned, whatever `name` is.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a name that is not an operator name, a file that already holds a connected
+    /// operator (it is never overwritten), a file that cannot be read or written, or key
+    /// generation.
+    pub fn init(path: &Path, name: &str) -> Result<OperatorGrant, OperatorError> {
+        match OperatorFile::read(path)? {
+            Some(OperatorFile::Waiting { name, key }) => {
+                return Ok(OperatorGrant {
+                    name,
+                    key: key.public_key().digest(),
+                });
+            }
+
+            Some(OperatorFile::Connected { .. }) => {
+                return Err(OperatorError::AlreadyConnected {
+                    path: path.to_owned(),
+                });
+            }
+
+            None => {}
+        }
+
+        if !is_operator_name(name) {
+            return Err(IdentityError::OperatorName(name.to_owned()).into());
+        }
+
+        let key = PendingIdentity::generate()?;
+        let grant = OperatorGrant {
+            name: name.to_owned(),
+            key: key.public_key().digest(),
+        };
+        OperatorFile::Waiting {
+            name: name.to_owned(),
+            key: Box::new(key),
+        }
+        .write(path)?;
+        Ok(grant)
+    }
+
+    /// Collects the operator's certificate from the mainframe at `address` and rewrites `path`
+    /// with the complete identity, the authority's fingerprint and the endpoints used. `endpoints`, when not empty, replaces
+    /// the addresses in `address`: the operator may reach machines at other addresses than the
+    /// machines use among themselves. On a file that is already connected to the same mainframe
+    /// it only checks that a machine answers at the new endpoints and stores them.
+    ///
+    /// # Errors
+    ///
+    /// Fails, leaving the file as it was, when the file holds no key or is connected to another
+    /// mainframe, when no machine of the mainframe answers, when the mainframe was not founded
+    /// with this key, or when the answer does not complete this key's identity.
+    pub async fn connect(
+        path: &Path,
+        address: &JoinAddress,
+        endpoints: Vec<SocketAddr>,
+    ) -> Result<Operator, OperatorError> {
+        let endpoints = if endpoints.is_empty() {
+            address.endpoints.clone()
+        } else {
+            endpoints
+        };
+        let file = OperatorFile::read(path)?.ok_or_else(|| OperatorError::NoKey {
+            path: path.to_owned(),
+        })?;
+
+        let (name, key) = match file {
+            OperatorFile::Waiting { name, key } => (name, key),
+            OperatorFile::Connected { name, identity, .. } => {
+                let operator = Operator::connected(name.clone(), &identity, endpoints.clone())?;
+                if operator.authority != address.authority {
+                    return Err(OperatorError::OtherMainframe {
+                        path: path.to_owned(),
+                        connected: operator.authority,
+                        asked: address.authority,
+                    });
+                }
+
+                // Store the new endpoints only once a machine has answered at them.
+                operator.status().await?;
+                OperatorFile::connected(name, endpoints, identity).write(path)?;
+                return Ok(operator);
+            }
+        };
+
+        // The pinned settings accept only a machine of the mainframe with this authority, so the
+        // key and name go to nobody else.
+        let request = JoinRequest {
+            key: key.public_key(),
+            claim: Claim::Operator { name: name.clone() },
+        };
+        let body = serde_json::to_vec(&request).map_err(|error| OperatorError::Encode {
+            what: "the join request",
+            reason: error.to_string(),
+        })?;
+        let answer = client::send(
+            &join_tls(&address.authority)?,
+            &endpoints,
+            JOIN_PATH,
+            Some(body),
+        )
+        .await?;
+        match answer.status {
+            StatusCode::OK => {}
+            StatusCode::FORBIDDEN => {
+                return Err(OperatorError::NotThisOperator {
+                    expected: format!("{name}:{}", key.public_key().digest()),
+                });
+            }
+
+            _ => return Err(OperatorError::Refused(answer.message())),
+        }
+
+        let joined: Joined = answer.json()?;
+        let identity = (*key).complete(joined.certificate, joined.authority, &address.authority)?;
+        let operator = Operator::connected(name.clone(), &identity, endpoints.clone())?;
+        OperatorFile::connected(name, endpoints, identity).write(path)?;
+        Ok(operator)
+    }
+
+    /// Reads a connected operator back from `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file is missing or unreadable, or still waits for its certificate.
+    pub fn load(path: &Path) -> Result<Operator, OperatorError> {
+        match OperatorFile::read(path)? {
+            None => Err(OperatorError::NoKey {
+                path: path.to_owned(),
+            }),
+            Some(OperatorFile::Waiting { .. }) => Err(OperatorError::StillWaiting {
+                path: path.to_owned(),
+            }),
+            Some(OperatorFile::Connected {
+                name,
+                endpoints,
+                identity,
+                ..
+            }) => Operator::connected(name, &identity, endpoints),
+        }
+    }
+
+    /// The operator for a complete identity, with the TLS settings of its certificate.
+    fn connected(
+        name: String,
+        identity: &Identity,
+        endpoints: Vec<SocketAddr>,
+    ) -> Result<Operator, OperatorError> {
+        Ok(Operator {
+            name,
+            authority: identity.authority().fingerprint(),
+            endpoints,
+            tls: identity.client_tls()?,
+        })
+    }
+
+    /// The operator name the certificate carries.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Reaches the mainframe at `endpoints` instead of the stored ones, without saving them.
+    #[must_use]
+    pub fn with_endpoints(self, endpoints: Vec<SocketAddr>) -> Operator {
+        Operator { endpoints, ..self }
+    }
+
+    /// The mainframe's status, from `GET /api/status`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no machine answers, a machine refuses, or the answer is unreadable.
+    pub async fn status(&self) -> Result<MainframeStatus, OperatorError> {
+        self.call(STATUS_PATH, None).await
+    }
+
+    /// The join address a new machine is given: the authority's fingerprint and the addresses of
+    /// at most 8 machines that are up, in status order.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Operator::status`] does, or when no machine is up.
+    pub async fn join_address(&self) -> Result<JoinAddress, OperatorError> {
+        let status = self.status().await?;
+        let endpoints: Vec<SocketAddr> = status
+            .status
+            .machines
+            .iter()
+            .filter(|line| line.status == MachineStatus::Up)
+            .map(|line| line.address)
+            .take(MOST_ENDPOINTS)
+            .collect();
+        if endpoints.is_empty() {
+            return Err(OperatorError::NoEndpoint);
+        }
+
+        Ok(JoinAddress {
+            authority: self.authority,
+            endpoints,
+        })
+    }
+
+    /// Lets the one machine whose key has `code` join, for the 15 minutes the mainframe allows.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no machine answers, the mainframe refuses, or the answer is unreadable.
+    pub async fn commission(&self, code: &JoinCode) -> Result<Commissioned, OperatorError> {
+        let request = CommissionRequest {
+            code: code.to_string(),
+        };
+        let body = serde_json::to_vec(&request).map_err(|error| OperatorError::Encode {
+            what: "the commission",
+            reason: error.to_string(),
+        })?;
+        self.call(COMMISSIONS_PATH, Some(body)).await
+    }
+
+    /// One operator request with mutual TLS: a POST with `body`, or a GET without one. A refusal
+    /// is returned as it is, not retried on another machine.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<T, OperatorError> {
+        let answer = client::send(&self.tls, &self.endpoints, path, body).await?;
+        if !answer.status.is_success() {
+            return Err(OperatorError::Refused(answer.message()));
+        }
+
+        answer.json()
+    }
+}
