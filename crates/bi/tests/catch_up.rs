@@ -3,6 +3,7 @@
 
 mod formation;
 
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use bi::Operator;
@@ -62,7 +63,7 @@ async fn a_late_machine_catches_up_after_four_large_redeploys() -> TestResult {
     let digest = last.ok_or("four deploys")?;
 
     // A fourth machine joins and is asked itself.
-    let fourth = join(operator, "fourth").await?;
+    let fourth = join(operator, "fourth", Ipv4Addr::LOCALHOST).await?;
     let asked = Operator::load(&formation.path)?.with_endpoints(vec![fourth.address()]);
     wait_status(
         &asked,

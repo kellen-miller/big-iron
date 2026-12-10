@@ -13,6 +13,7 @@ path = "src/main.rs"
 base64.workspace = true
 big-iron-identity = { path = "../identity" }
 big-iron-mainframe = { path = "../mainframe" }
+big-iron-units = { path = "../units" }
 clap.workspace = true
 getrandom.workspace = true
 http-body-util.workspace = true

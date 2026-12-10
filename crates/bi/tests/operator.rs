@@ -4,7 +4,7 @@
 mod formation;
 
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -100,7 +100,7 @@ async fn the_operator_file_keeps_its_key_until_the_founder_answers() -> TestResu
         .ok_or("load of a waiting file succeeded")?;
     assert!(waiting.to_string().contains("still waiting"), "{waiting}");
 
-    let founder = found("first", &grant).await?;
+    let founder = found("first", Ipv4Addr::LOCALHOST, &grant).await?;
     let address = founder.join_address();
 
     // Nothing answers: the key stays as it was.
@@ -212,7 +212,7 @@ async fn bi_manages_a_mainframe_from_the_command_line() -> TestResult {
     // Without a name, a waiting file still gives its own grant.
     assert_eq!(read_grant(&succeeds(&config, &["init"]).await?)?, grant);
 
-    let founder = found("first", &grant).await?;
+    let founder = found("first", Ipv4Addr::LOCALHOST, &grant).await?;
     let address = founder.join_address();
     let connected = succeeds(&config, &["connect", &address.to_string()]).await?;
     assert_eq!(connected, format!("connected to mainframe as {OPERATOR}\n"));

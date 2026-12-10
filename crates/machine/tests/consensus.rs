@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron::consensus::{Consensus, ConsensusError};
@@ -54,7 +55,7 @@ async fn start_member(authority: &Authority, node: NodeId) -> TestResult<Member>
         address: bound.address(),
         arch: "test".to_owned(),
     };
-    let consensus = Consensus::start(node, info.clone(), Peers::new(&identity)?).await?;
+    let consensus = Consensus::start(node, info.clone(), Arc::new(Peers::new(&identity)?)).await?;
     let listener = bound.serve(&identity, consensus.routes())?;
     Ok(Member {
         node,
