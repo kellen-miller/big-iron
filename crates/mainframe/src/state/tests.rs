@@ -6,6 +6,7 @@ use super::{
     Claim, Command, InvalidInfo, MAX_COMMISSIONS, MachineInfo, MachineStatus, NodeId,
     OperatorGrant, Outcome, State,
 };
+use crate::wire::encode_state;
 
 const FOUNDER: NodeId = 10;
 /// Seconds since the Unix epoch at which the tests issue commissions.
@@ -95,21 +96,17 @@ fn same_code_pair() -> (KeyDigest, KeyDigest) {
     (first, second)
 }
 
-/// The whole state, to compare before and after a command.
-fn snapshot(state: &State) -> serde_json::Value {
-    serde_json::to_value(state).expect("state json")
-}
-
 fn is_rejected(outcome: &Outcome) -> bool {
     matches!(outcome, Outcome::Rejected { .. })
 }
 
-/// Applies `command`, asserts that it is rejected, and that the state did not change at all.
+/// Applies `command`, asserts that it is rejected, and that the state did not change at all: the
+/// encoded protobuf compares whole states, and is never printed, since it holds a private key.
 fn assert_rejected_without_change(state: &mut State, command: &Command) {
-    let before = snapshot(state);
+    let before = encode_state(state);
     let outcome = state.apply(command);
     assert!(is_rejected(&outcome), "{command}: {outcome:?}");
-    assert_eq!(snapshot(state), before, "{command} changed the state");
+    assert!(encode_state(state) == before, "{command} changed the state");
 }
 
 #[test]
@@ -395,13 +392,13 @@ fn the_commission_is_used_up_so_a_second_key_with_the_same_code_is_rejected() {
 fn the_same_key_and_claim_again_is_applied_and_changes_nothing() {
     let (mut state, _, _) = founded();
     let joiner = join(&mut state, 20, "joiner");
-    let before = snapshot(&state);
+    let before = encode_state(&state);
 
     assert_eq!(
         state.apply(&admit(joiner, 20, "joiner", NOW + 5 * LIFETIME)),
         Outcome::Applied
     );
-    assert_eq!(snapshot(&state), before);
+    assert!(encode_state(&state) == before);
     assert_eq!(state.machines().count(), 2);
 }
 

@@ -11,12 +11,12 @@ mod membership;
 pub mod placement;
 mod raft;
 mod state;
-mod wire;
+pub mod wire;
 
 pub use app::{AppName, Component, InvalidAppName};
 pub use failure::{FAILURE_GRACE, SERVE_LEASE, suspects};
 pub use membership::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
-pub use raft::{LogStore, StateMachine, TypeConfig};
+pub use raft::{LogStore, RaftMessage, StateMachine, TypeConfig};
 pub use state::{
     APPS_BUDGET, AppRecord, AppStatusLine, COMPONENT_LIMIT, Claim, Command, InvalidInfo,
     MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus, MachineStatusLine, NodeId,

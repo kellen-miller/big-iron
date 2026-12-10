@@ -9,6 +9,7 @@ use std::time::Duration;
 use big_iron::consensus::{Consensus, ConsensusError};
 use big_iron::transport::{BoundListener, Listener, Peer, Peers, TransportError};
 use big_iron_identity::{Authority, Identity, JoinCode, PendingIdentity, Role};
+use big_iron_mainframe::wire::encode_state;
 use big_iron_mainframe::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State, TypeConfig};
 use hyper::StatusCode;
 use openraft::raft::{VoteRequest, VoteResponse};
@@ -362,10 +363,8 @@ async fn a_late_learner_catches_up_from_a_snapshot() -> TestResult {
     members.push(late);
 
     let leader_state = members[0].consensus.state();
-    let expected = || serde_json::to_value(&**leader_state.borrow());
     eventually("node 4 to reach the leader's state", || {
-        let reached = serde_json::to_value(&**members[3].consensus.state().borrow());
-        matches!((reached, expected()), (Ok(reached), Ok(expected)) if reached == expected)
+        encode_state(&members[3].consensus.state().borrow()) == encode_state(&leader_state.borrow())
     })
     .await?;
     let state = members[3].consensus.state();

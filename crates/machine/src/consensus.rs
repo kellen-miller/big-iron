@@ -94,7 +94,7 @@ pub enum ConsensusError {
     Fatal(String),
 }
 
-/// A snapshot as it travels: the leader's vote, the snapshot's metadata, and its bytes in
+/// A snapshot as it travels: the leader's vote, the snapshot's metadata, and the state as JSON in
 /// base64, because openraft's snapshot type is not serializable.
 #[derive(Serialize, Deserialize)]
 struct SnapshotMessage {
@@ -454,9 +454,11 @@ impl Consensus {
                 &self.raft,
                 |message: &SnapshotMessage| *message.vote.leader_id().node_id(),
                 |raft, message| async move {
+                    let json = STANDARD.decode(&message.data).map_err(|e| e.to_string())?;
+                    let state: State = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
                     let snapshot = Snapshot {
                         meta: message.meta,
-                        snapshot: STANDARD.decode(&message.data).map_err(|e| e.to_string())?,
+                        snapshot: Arc::new(state),
                     };
                     raft.install_full_snapshot(message.vote, snapshot)
                         .await
@@ -650,7 +652,7 @@ struct Client {
 }
 
 impl RaftNetworkV2<TypeConfig> for Client {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Arc<State>;
 
     async fn append_entries(
         &mut self,
@@ -698,14 +700,16 @@ impl RaftNetworkV2<TypeConfig> for Client {
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<TypeConfig>,
-        snapshot: SnapshotOf<TypeConfig, Vec<u8>>,
+        snapshot: SnapshotOf<TypeConfig, Arc<State>>,
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        let json = serde_json::to_vec(&*snapshot.snapshot)
+            .map_err(|error| StreamingError::from(RPCError::Network(NetworkError::new(&error))))?;
         let message = SnapshotMessage {
             vote,
             meta: snapshot.meta,
-            data: STANDARD.encode(&snapshot.snapshot),
+            data: STANDARD.encode(json),
         };
         tokio::select! {
             result = self.peers.post(&self.to, SNAPSHOT_PATH, &message, option.soft_ttl()) => {

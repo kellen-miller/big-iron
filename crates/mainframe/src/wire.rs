@@ -1,5 +1,6 @@
 //! The mainframe's types to and from the messages of `proto/bigiron/v1/state.proto`,
-//! `join.proto` and `operator.proto`. `From` builds a message; `TryFrom` reads one back.
+//! `join.proto` and `operator.proto`. `From` builds a message; `TryFrom` reads one back. The
+//! openraft messages of `consensus.proto` convert through [`crate::RaftMessage`].
 //! `big_iron_identity` converts the identity types, and nothing here reads their bytes.
 //!
 //! `Command`, `Outcome`, `State` and everything inside them are replicated: a follower must read
@@ -19,7 +20,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use big_iron_identity::Authority;
 use big_iron_proto::generated::bigiron::v1 as proto;
-use buffa::EnumValue;
+use buffa::{EnumValue, Message as _};
 use proto::__buffa::oneof::{claim, command, outcome};
 
 use crate::app::{AppName, Component};
@@ -65,12 +66,22 @@ pub enum WireFault {
     NotAppName,
     #[error("is not in strictly ascending order")]
     NotAscending,
+    /// A membership's configuration names a node its node list does not hold.
+    #[error("names node {node}, which is not among the membership's nodes")]
+    NodeNotFound { node: NodeId },
     #[error("does not convert: {0}")]
     Identity(big_iron_identity::WireError),
 }
 
+/// The state as encoded protobuf. Equal states encode to equal bytes, so comparing the bytes
+/// compares the states, which have no `PartialEq` because they hold the authority's private key.
+#[must_use]
+pub fn encode_state(state: &State) -> Vec<u8> {
+    proto::State::from(state.clone()).encode_to_vec()
+}
+
 /// A message field that must be set.
-fn present<M>(field: &'static str, message: Option<M>) -> Result<M, WireError> {
+pub(crate) fn present<M>(field: &'static str, message: Option<M>) -> Result<M, WireError> {
     message.ok_or(WireError {
         field,
         fault: WireFault::Missing,
@@ -106,7 +117,7 @@ fn app_name(field: &'static str, name: String) -> Result<AppName, WireError> {
 
 /// A map written as entries in strictly ascending key order, as `From<State>` writes it. Any
 /// other order or a repeated key is refused, so a state reads back to exactly what was encoded.
-fn ascending<K: Ord, V>(
+pub(crate) fn ascending<K: Ord, V>(
     field: &'static str,
     entries: Vec<(K, V)>,
 ) -> Result<BTreeMap<K, V>, WireError> {
@@ -121,7 +132,10 @@ fn ascending<K: Ord, V>(
 }
 
 /// A set of node ids written in strictly ascending order.
-fn node_set(field: &'static str, nodes: Vec<NodeId>) -> Result<BTreeSet<NodeId>, WireError> {
+pub(crate) fn node_set(
+    field: &'static str,
+    nodes: Vec<NodeId>,
+) -> Result<BTreeSet<NodeId>, WireError> {
     if !nodes.is_sorted_by(|before, after| before < after) {
         return Err(WireError {
             field,

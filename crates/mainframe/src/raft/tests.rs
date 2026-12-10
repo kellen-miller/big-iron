@@ -24,6 +24,7 @@ use crate::placement;
 use crate::state::{
     Claim, Command, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome, State,
 };
+use crate::wire::encode_state;
 
 const NODE: NodeId = 1;
 /// Seconds since the Unix epoch at which commissions are issued.
@@ -79,7 +80,7 @@ impl RaftNetworkFactory<TypeConfig> for NoPeers {
 }
 
 impl RaftNetworkV2<TypeConfig> for NoPeer {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Arc<State>;
 
     async fn append_entries(
         &mut self,
@@ -100,7 +101,7 @@ impl RaftNetworkV2<TypeConfig> for NoPeer {
     async fn full_snapshot(
         &mut self,
         _vote: VoteOf<TypeConfig>,
-        _snapshot: SnapshotOf<TypeConfig, Vec<u8>>,
+        _snapshot: SnapshotOf<TypeConfig, Arc<State>>,
         _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
@@ -257,17 +258,14 @@ async fn a_snapshot_installs_into_a_fresh_state_machine_as_an_equal_state() {
     let snapshot = source.build_snapshot().await.expect("snapshot");
     let (mut fresh, mut fresh_state) = StateMachine::new();
     fresh
-        .install_snapshot(&snapshot.meta, snapshot.snapshot.clone())
+        .install_snapshot(&snapshot.meta, Arc::clone(&snapshot.snapshot))
         .await
         .expect("install");
 
     assert!(fresh_state.has_changed().expect("state machine alive"));
     let installed = fresh_state.borrow_and_update().clone();
     let original: Arc<State> = source_state.borrow().clone();
-    assert_eq!(
-        serde_json::to_value(&*installed).expect("installed json"),
-        serde_json::to_value(&*original).expect("original json")
-    );
+    assert!(encode_state(&installed) == encode_state(&original));
     assert_eq!(installed.voters(), &[NODE].into());
     assert!(installed.authority().is_some());
     assert_eq!(installed.commission(&waiting), Some(NOW + 900));
