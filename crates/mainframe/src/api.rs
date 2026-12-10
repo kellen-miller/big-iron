@@ -7,6 +7,7 @@ use big_iron_identity::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::app::Component;
 use crate::state::{Claim, Status};
 
 /// The body of `POST /join`: a key and what it asks to be admitted as.
@@ -42,6 +43,15 @@ pub struct Commissioned {
     pub code: JoinCode,
     /// Seconds since the Unix epoch.
     pub expires_at: u64,
+}
+
+/// The body of `POST /api/apps`: deploy `component` as the app `name` on `port`. The name is
+/// checked by the machine, so a refusal can say why; the component is base64 text in JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployRequest {
+    pub name: String,
+    pub port: u16,
+    pub component: Component,
 }
 
 /// The answer to `GET /api/status`: the replicated status with the machines and voters at the

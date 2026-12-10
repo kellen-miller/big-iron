@@ -15,9 +15,9 @@ use big_iron_identity::{
     is_operator_name, join_tls,
 };
 use big_iron_mainframe::api::{
-    CommissionRequest, Commissioned, JoinRequest, Joined, MainframeStatus,
+    CommissionRequest, Commissioned, DeployRequest, JoinRequest, Joined, MainframeStatus,
 };
-use big_iron_mainframe::{Claim, MachineStatus, OperatorGrant};
+use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome};
 use hyper::StatusCode;
 use serde::de::DeserializeOwned;
 use tokio_rustls::rustls::ClientConfig;
@@ -32,6 +32,7 @@ const MOST_ENDPOINTS: usize = 8;
 const JOIN_PATH: &str = "/join";
 const STATUS_PATH: &str = "/api/status";
 const COMMISSIONS_PATH: &str = "/api/commissions";
+const APPS_PATH: &str = "/api/apps";
 
 /// Why an operator action failed. Every message is one plain sentence for a person.
 #[derive(Debug, thiserror::Error)]
@@ -315,6 +316,33 @@ impl Operator {
             reason: error.to_string(),
         })?;
         self.call(COMMISSIONS_PATH, Some(body)).await
+    }
+
+    /// Deploys `component` as the app `name` on `port`, or replaces the component of the app with
+    /// that name. Returns once the mainframe has recorded it; placing it follows.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no machine answers, or the mainframe refuses: an invalid name, a file that is
+    /// not a WebAssembly component, a port that is reserved or taken, a component over 16 MiB or
+    /// over the storage budget for apps.
+    pub async fn deploy(
+        &self,
+        name: &str,
+        port: u16,
+        component: Vec<u8>,
+    ) -> Result<(), OperatorError> {
+        let request = DeployRequest {
+            name: name.to_owned(),
+            port,
+            component: Component::new(component),
+        };
+        let body = serde_json::to_vec(&request).map_err(|error| OperatorError::Encode {
+            what: "the deploy",
+            reason: error.to_string(),
+        })?;
+        let _: Outcome = self.call(APPS_PATH, Some(body)).await?;
+        Ok(())
     }
 
     /// One operator request with mutual TLS: a POST with `body`, or a GET without one. A refusal

@@ -4,8 +4,10 @@
 //! them only through [`Operator`].
 
 use std::error::Error;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bi::Operator;
@@ -34,6 +36,48 @@ pub(crate) fn scratch(test: &str) -> TestResult<PathBuf> {
 
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// The demo component in `apps/hello`, built once per test run with the command a person uses.
+/// The child gets none of the flags or target directory Cargo set for these tests, so it builds
+/// in the app's own directory for WebAssembly.
+pub(crate) fn hello_component() -> TestResult<PathBuf> {
+    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "--target",
+                "wasm32-wasip2",
+                "--manifest-path",
+                "apps/hello/Cargo.toml",
+            ])
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_TARGET_DIR")
+            .current_dir(&root)
+            .output()
+            .map_err(|error| format!("cannot run cargo: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "building apps/hello failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+
+        Ok(root.join("apps/hello/target/wasm32-wasip2/release/hello.wasm"))
+    });
+    Ok(built.clone()?)
+}
+
+/// A port no app uses yet: the system picks a free one, and it is closed again at once.
+pub(crate) fn free_port() -> TestResult<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
 }
 
 /// A machine on loopback with a port the system picks.
