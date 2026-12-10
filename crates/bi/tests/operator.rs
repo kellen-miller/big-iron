@@ -13,7 +13,10 @@ use bi::Operator;
 use big_iron_identity::{JoinAddress, KeyDigest, PendingIdentity};
 use big_iron_mainframe::OperatorGrant;
 use big_iron_mainframe::api::MainframeStatus;
-use formation::{OPERATOR, TestResult, all_up_and_voting, form, found, scratch, wait_status};
+use formation::{
+    OPERATOR, TestResult, all_up_and_voting, form, found, free_port, hello_component, scratch,
+    wait_status,
+};
 
 /// An address on loopback where nothing listens.
 fn nothing_listens() -> TestResult<SocketAddr> {
@@ -272,6 +275,51 @@ async fn bi_manages_a_mainframe_from_the_command_line() -> TestResult {
         matches!(&accepted, Err(error) if error.kind() == ErrorKind::WouldBlock),
         "bi connected: {accepted:?}"
     );
+
+    // Deploy the demo app, and see it in the status.
+    let component = hello_component()?;
+    let component = component.to_str().ok_or("a component path in UTF-8")?;
+    let port = free_port()?.to_string();
+    let deployed = succeeds(&config, &["deploy", "hello", component, "--port", &port]).await?;
+    assert_eq!(deployed, format!("deployed hello on port {port}\n"));
+    let status: MainframeStatus =
+        serde_json::from_str(&succeeds(&config, &["mainframe", "status", "--json"]).await?)?;
+    let apps: Vec<(&str, String)> = status
+        .status
+        .apps
+        .iter()
+        .map(|line| (line.name.as_str(), line.port.to_string()))
+        .collect();
+    assert_eq!(apps, [("hello", port.clone())]);
+    let table = succeeds(&config, &["mainframe", "status"]).await?;
+    assert!(table.contains("\nAPP    PORT"), "{table}");
+    assert!(table.contains("\nSTORAGE  "), "{table}");
+    assert!(table.ends_with(" of 32 MiB used by apps\n"), "{table}");
+
+    // A missing file, a refusal and an unreachable mainframe are each one sentence on standard
+    // error.
+    let missing = scratch("command-line-missing")?.join("missing.wasm");
+    let missing = missing.to_str().ok_or("a path in UTF-8")?;
+    let dead = nothing_listens()?.to_string();
+    for arguments in [
+        vec!["deploy", "other", missing, "--port", &port],
+        vec!["deploy", "other", component, "--port", &port],
+        vec![
+            "--endpoint",
+            &dead,
+            "deploy",
+            "other",
+            component,
+            "--port",
+            &port,
+        ],
+    ] {
+        let output = bi(&config, &arguments).await?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
 
     founder.stop().await;
     Ok(())

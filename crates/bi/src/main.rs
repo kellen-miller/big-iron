@@ -48,6 +48,17 @@ enum Command {
     /// One machine.
     #[command(subcommand)]
     Machine(MachineCommand),
+    /// Deploy a WebAssembly component as an app, or replace the component of an app.
+    Deploy {
+        /// The app's name: lowercase letters, digits and `-`, starting with a letter.
+        name: String,
+        /// The component file.
+        #[arg(value_name = "file.wasm")]
+        file: PathBuf,
+        /// The TCP port the app answers on, on every machine.
+        #[arg(long)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -148,6 +159,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 commissioned.code
             );
         }
+
+        Command::Deploy { name, file, port } => {
+            let component = std::fs::read(&file)
+                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+            load(&path, cli.endpoints)?
+                .deploy(&name, port, component)
+                .await?;
+            println!("deployed {name} on port {port}");
+        }
     }
 
     Ok(())
@@ -173,7 +193,8 @@ fn load(path: &std::path::Path, endpoints: Vec<SocketAddr>) -> Result<Operator, 
     })
 }
 
-/// The status as a table with a summary line, columns aligned.
+/// The status as two tables, machines and apps, columns aligned, with a summary line above and
+/// the storage used by apps below.
 fn status_table(status: &MainframeStatus) -> String {
     let machines = &status.status.machines;
     let plural = |count: usize, word: &str| {
@@ -217,17 +238,43 @@ fn status_table(status: &MainframeStatus) -> String {
         ]
     }));
 
-    // The summary's label shares the first column.
-    let mut widths = [0; 6];
-    widths[0] = "MAINFRAME".len();
-    for row in &rows {
+    let mut apps = vec![["APP".to_owned(), "PORT".to_owned(), "PLACED ON".to_owned()]];
+    apps.extend(status.status.apps.iter().map(|line| {
+        [
+            line.name.to_string(),
+            line.port.to_string(),
+            line.placed_on.clone().unwrap_or_else(|| "-".to_owned()),
+        ]
+    }));
+
+    // The summary's label shares the first column of the machines.
+    let (machines, first) = aligned(&rows, "MAINFRAME".len());
+    let (apps, _) = aligned(&apps, 0);
+    let storage = &status.status.storage;
+    format!(
+        "{:<first$}  {summary}\n{machines}\n{apps}\nSTORAGE  {} of {} used by apps\n",
+        "MAINFRAME",
+        mebibytes(storage.used),
+        mebibytes(storage.budget),
+    )
+}
+
+/// `rows` as lines with each column as wide as its widest cell and the first at least `first`
+/// wide, and the first column's width.
+fn aligned<const N: usize>(rows: &[[String; N]], first: usize) -> (String, usize) {
+    let mut widths = [0; N];
+    if let Some(width) = widths.first_mut() {
+        *width = first;
+    }
+
+    for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.len());
         }
     }
 
-    let mut table = format!("{:<width$}  {summary}\n", "MAINFRAME", width = widths[0]);
-    for row in &rows {
+    let mut table = String::new();
+    for row in rows {
         let cells: Vec<String> = row
             .iter()
             .zip(widths)
@@ -237,5 +284,16 @@ fn status_table(status: &MainframeStatus) -> String {
         table.push('\n');
     }
 
-    table
+    (table, widths.first().copied().unwrap_or(first))
+}
+
+/// Bytes in MiB for a person: a whole number as it is, else rounded to one decimal.
+fn mebibytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        let tenths = (bytes.saturating_mul(10) + MIB / 2) / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    }
 }

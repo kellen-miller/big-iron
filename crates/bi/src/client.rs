@@ -51,7 +51,7 @@ impl Answer {
 }
 
 /// Sends one request with `tls` to each of `endpoints` in order, a POST with `body` or a GET
-/// without one, and returns the first answer that is not a server error (5xx). An endpoint that
+/// without one, and returns the first answer that is not a server error (5xx other than 507). An endpoint that
 /// cannot be reached, or does not answer in time, is skipped.
 ///
 /// The error is `Unavailable` when some machine answered with a server error, else `Unreached`.
@@ -94,7 +94,9 @@ pub(crate) async fn send(
             status,
             body,
         };
-        if status.is_server_error() {
+        // 507 is the mainframe's final word on a deploy over the storage budget, which every
+        // other machine would repeat.
+        if status.is_server_error() && status != StatusCode::INSUFFICIENT_STORAGE {
             unavailable = Some(answer.message());
             continue;
         }
