@@ -6,8 +6,8 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::io::{self, Read as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::thread;
@@ -18,8 +18,8 @@ use serde::Deserialize;
 
 use crate::hub::Hub;
 use crate::image::{self, Arch};
-use crate::toolchain;
 use crate::vm::{HostForward, PeerNetwork, Vm, VmSpec};
+use crate::{app, toolchain};
 
 /// How long a machine may take from starting to its waiting line, or the founder to its ready
 /// line, when any machine is emulated.
@@ -30,6 +30,14 @@ const JOIN_LIMIT: Duration = Duration::from_secs(120);
 const UNCOMMISSIONED_WAIT: Duration = Duration::from_secs(10);
 /// How often the rig asks for the status while it waits for a change.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long each machine may take to answer for a newly placed app, which includes compiling its
+/// unit: when any machine is emulated, and when none is.
+const ANSWER_LIMIT_EMULATED: Duration = Duration::from_secs(120);
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+/// How often the rig asks an app again while it waits for an answer.
+const ANSWER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long one request to an app may take to connect, and then to each send or receive.
+const REQUEST_LIMIT: Duration = Duration::from_secs(40);
 
 /// The lines the program prints, which the rig reads (see `crates/machine/src/main.rs`).
 const READY_LINE: &str = "big-iron: ready";
@@ -42,8 +50,14 @@ const USER_NET_GATEWAY: &str = "10.0.2.2";
 
 /// The port the program listens on inside a machine (`big_iron::config::MACHINE_PORT`).
 const MACHINE_PORT: u16 = 7443;
-/// The port units listen on inside a machine, forwarded now for the next slice.
+/// The port the demo app answers on inside every machine.
 const UNIT_PORT: u16 = 8080;
+/// The name the demo app is deployed as.
+const APP_NAME: &str = "hello";
+/// What the demo app answers on `/`.
+const APP_GREETING: &str = "hello from big iron\n";
+/// The response header naming the machine whose unit answered.
+const MACHINE_HEADER: &str = "x-big-iron-machine";
 
 /// How many machines form the mainframe.
 const MACHINES: usize = 3;
@@ -56,7 +70,30 @@ const JOIN_CODE_SYMBOLS: usize = 20;
 struct StatusView {
     machines: Vec<MachineView>,
     voters: Vec<u64>,
+    apps: Vec<AppView>,
     leader: Option<String>,
+}
+
+/// One app in [`StatusView`].
+#[derive(Debug, Deserialize)]
+struct AppView {
+    name: String,
+    placed_on: Option<String>,
+}
+
+/// A machine's name and the host endpoint forwarded to its [`UNIT_PORT`].
+struct AppEndpoint {
+    machine: String,
+    endpoint: SocketAddr,
+}
+
+/// What an app answered to one request.
+#[derive(Debug)]
+struct Answer {
+    status: u16,
+    /// The [`MACHINE_HEADER`] value, when present.
+    machine: Option<String>,
+    body: String,
 }
 
 /// One machine in [`StatusView`].
@@ -86,7 +123,8 @@ struct Progress {
 /// # Errors
 ///
 /// Fails when an image or `bi` does not build, a machine does not start or join in time, or the
-/// mainframe does not end with three machines up, three voters and both CPU types.
+/// mainframe does not end with three machines up, three voters and both CPU types, or the demo app
+/// is not placed or does not answer through every machine.
 pub(crate) fn run(root: &Path) -> Result<()> {
     // A fresh run directory. `logs/` is uploaded by CI on failure: never write secrets there.
     // The operator's key lives in `private/`.
@@ -166,8 +204,10 @@ fn form_mainframe(root: &Path, run_dir: &Path, progress: &mut Progress) -> Resul
         .context("cannot read a local port")?;
     drop(listeners);
 
-    // Each machine's spec, with the host endpoint forwarded to its machine port.
+    // Each machine's spec, with the host endpoint forwarded to its machine port, and the host
+    // endpoint forwarded to its unit port.
     let mut specs: Vec<(VmSpec, SocketAddr)> = Vec::new();
+    let mut app_endpoints: Vec<AppEndpoint> = Vec::new();
     for (index, (arch, image)) in [
         (host_arch, &host_image),
         (host_arch, &host_image),
@@ -179,6 +219,10 @@ fn form_mainframe(root: &Path, run_dir: &Path, progress: &mut Progress) -> Resul
         let number = index + 1;
         let name = format!("machine-{number}");
         let mac = format!("52:54:00:00:01:{number:02x}");
+        app_endpoints.push(AppEndpoint {
+            machine: name.clone(),
+            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[2 * index + 1])),
+        });
         let spec = VmSpec {
             kernel_arguments: vec![
                 format!("bi.name={name}"),
@@ -209,6 +253,16 @@ fn form_mainframe(root: &Path, run_dir: &Path, progress: &mut Progress) -> Resul
             SocketAddr::from((Ipv4Addr::LOCALHOST, ports[2 * index])),
         ));
     }
+
+    // An emulated machine compiles a unit far more slowly.
+    let answer_limit = if specs
+        .iter()
+        .any(|(spec, _)| spec.arch.name() != host_arch.name())
+    {
+        ANSWER_LIMIT_EMULATED
+    } else {
+        ANSWER_LIMIT
+    };
 
     // The machines started so far, the forwarded endpoints at which `bi` reaches them, and the
     // node id each one printed when ready.
@@ -341,7 +395,16 @@ fn form_mainframe(root: &Path, run_dir: &Path, progress: &mut Progress) -> Resul
         bail!("the machines are not of both CPU types: {arches:?}");
     }
 
-    // 8. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
+    deploy_app(
+        root,
+        &bi,
+        &endpoints,
+        &app_endpoints,
+        answer_limit,
+        progress,
+    )?;
+
+    // 9. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
     //    socket.
     drop(machines);
     let socket = hub.socket().to_owned();
@@ -360,6 +423,182 @@ fn form_mainframe(root: &Path, run_dir: &Path, progress: &mut Progress) -> Resul
     );
     println!("acceptance: passed");
     Ok(())
+}
+
+/// Step 8: deploys the demo app, waits for its placement, and reaches it through every machine,
+/// each answering with the unit on the machine it is placed on.
+fn deploy_app(
+    root: &Path,
+    bi: &Bi,
+    endpoints: &[SocketAddr],
+    app_endpoints: &[AppEndpoint],
+    answer_limit: Duration,
+    progress: &mut Progress,
+) -> Result<()> {
+    progress.step("8. build the demo app");
+    let component = app::build(root)?;
+    let component = component
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", component.display()))?;
+
+    progress.step(format!("8. bi deploy {APP_NAME}"));
+    let port = UNIT_PORT.to_string();
+    let endpoint_args: Vec<String> = endpoints.iter().map(ToString::to_string).collect();
+    let mut args = vec!["deploy", APP_NAME, component, "--port", &port];
+    for endpoint in &endpoint_args {
+        args.extend(["--endpoint", endpoint]);
+    }
+    bi.run(&args)?;
+
+    progress.step(format!("8. wait for {APP_NAME} to be placed"));
+    let status = bi.poll_status(endpoints, &format!("placement of {APP_NAME}"), |status| {
+        status
+            .apps
+            .iter()
+            .any(|app| app.name == APP_NAME && app.placed_on.is_some())
+    })?;
+    let placed_on = status
+        .apps
+        .iter()
+        .find(|app| app.name == APP_NAME)
+        .and_then(|app| app.placed_on.clone())
+        .context("the placement vanished from the status")?;
+    println!("acceptance: app {APP_NAME} placed on {placed_on}");
+
+    // Every machine answers for the app. While the unit compiles the answer is 502 or 503; a
+    // refused or cut connection, before a machine's listener is open, also only means "not yet".
+    for app_endpoint in app_endpoints {
+        let machine = &app_endpoint.machine;
+        progress.step(format!("8. reach {APP_NAME} through {machine}"));
+        let started = Instant::now();
+        let answer = loop {
+            let last = http_get(app_endpoint.endpoint, "/");
+            match &last {
+                Ok(answer) if answer.status == 200 => break last?,
+                Ok(answer) if answer.status != 502 && answer.status != 503 => {
+                    bail!("{machine} answered / with {answer:?}");
+                }
+                _ => {}
+            }
+
+            if started.elapsed() >= answer_limit {
+                let last = match last {
+                    Ok(answer) => format!("{answer:?}"),
+                    Err(error) => format!("{error:#}"),
+                };
+                bail!(
+                    "{machine} did not answer / with 200 after {} seconds; last answer: {last}",
+                    answer_limit.as_secs()
+                );
+            }
+
+            thread::sleep(ANSWER_POLL_INTERVAL);
+        };
+        if answer.body != APP_GREETING || answer.machine.as_deref() != Some(placed_on.as_str()) {
+            bail!("{machine} answered / with {answer:?}, not {APP_GREETING:?} from {placed_on}");
+        }
+
+        let query = format!("through={machine}");
+        let answer = http_get(app_endpoint.endpoint, &format!("/echo?{query}"))?;
+        if answer.status != 200
+            || answer.body != query
+            || answer.machine.as_deref() != Some(placed_on.as_str())
+        {
+            bail!(
+                "{machine} answered /echo?{query} with {answer:?}, not {query:?} from {placed_on}"
+            );
+        }
+    }
+
+    let machines: Vec<&str> = app_endpoints
+        .iter()
+        .map(|app_endpoint| app_endpoint.machine.as_str())
+        .collect();
+    println!(
+        "acceptance: {APP_NAME} answered through {}",
+        machines.join(", ")
+    );
+    Ok(())
+}
+
+/// Sends `GET <path>` over HTTP/1.1 to `endpoint` with `connection: close`, reads the response to
+/// the end and parses it, decoding a chunked body.
+fn http_get(endpoint: SocketAddr, path: &str) -> Result<Answer> {
+    let mut stream = TcpStream::connect_timeout(&endpoint, REQUEST_LIMIT)
+        .with_context(|| format!("cannot connect to {endpoint}"))?;
+    stream.set_read_timeout(Some(REQUEST_LIMIT))?;
+    stream.set_write_timeout(Some(REQUEST_LIMIT))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nhost: {endpoint}\r\nconnection: close\r\n\r\n"
+    )
+    .with_context(|| format!("cannot send a request to {endpoint}"))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .with_context(|| format!("cannot read the response from {endpoint}"))?;
+
+    let response = String::from_utf8(response)
+        .with_context(|| format!("the response from {endpoint} is not UTF-8"))?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .with_context(|| format!("the response from {endpoint} is cut short: {response:?}"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let status = status_line
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse().ok())
+        .with_context(|| format!("{endpoint} answered with the status line {status_line:?}"))?;
+
+    let mut machine = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            bail!("{endpoint} answered with the header line {line:?}");
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case(MACHINE_HEADER) {
+            machine = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.eq_ignore_ascii_case("chunked");
+        }
+    }
+
+    // A chunked body is `<size in hex>\r\n<data>\r\n` repeated, ending with a size of 0.
+    let body = if chunked {
+        let mut decoded = String::new();
+        let mut rest = body;
+        loop {
+            let (size_line, after) = rest
+                .split_once("\r\n")
+                .with_context(|| format!("a chunk from {endpoint} has no size line"))?;
+            let size = size_line.split(';').next().unwrap_or_default().trim();
+            let size = usize::from_str_radix(size, 16)
+                .with_context(|| format!("a chunk from {endpoint} has the size {size_line:?}"))?;
+            if size == 0 {
+                break decoded;
+            }
+
+            decoded.push_str(
+                after
+                    .get(..size)
+                    .with_context(|| format!("a chunk from {endpoint} is cut short"))?,
+            );
+            rest = after
+                .get(size..)
+                .and_then(|after| after.strip_prefix("\r\n"))
+                .with_context(|| format!("a chunk from {endpoint} does not end its line"))?;
+        }
+    } else {
+        body.to_owned()
+    };
+
+    Ok(Answer {
+        status,
+        machine,
+        body,
+    })
 }
 
 impl Progress {
