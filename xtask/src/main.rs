@@ -1,8 +1,10 @@
 //! Checks, image build, virtual machine rig and acceptance test. `cargo xtask check` runs every
 //! check the way CI does.
 
+mod acceptance;
 mod image;
 mod toolchain;
+mod vm;
 
 use std::path::Path;
 use std::process::Command;
@@ -29,6 +31,8 @@ enum Task {
         #[arg(long, value_enum, default_value_t = ImageArch::All)]
         arch: ImageArch,
     },
+    /// Build both images, boot an ARM and an Intel virtual machine, and check both report ready.
+    Acceptance,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -64,6 +68,8 @@ fn main() -> Result<()> {
 
             Ok(())
         }
+
+        Task::Acceptance => acceptance::run(root),
     }
 }
 

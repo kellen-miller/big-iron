@@ -1,5 +1,5 @@
 //! The bootable image: a pinned Alpine kernel plus an initramfs holding the `big-iron` program
-//! as `/init` and the four kernel modules it loads. Two builds of the same inputs give
+//! as `/init` and the five kernel modules it loads. Two builds of the same inputs give
 //! byte-identical output.
 
 use std::fmt::Write as _;
@@ -19,10 +19,12 @@ use crate::toolchain::Tools;
 const KERNEL_RELEASE: &str = "7.3.7-1-virt";
 
 /// Modules inside Alpine's `initramfs-virt`, in the order `/init` loads them.
-const MODULES: [&str; 4] = [
+/// `virtio-rng` needs `rng-core`, which provides `hwrng_register`.
+const MODULES: [&str; 5] = [
     "kernel/net/core/failover.ko",
     "kernel/drivers/net/net_failover.ko",
     "kernel/drivers/net/virtio_net.ko",
+    "kernel/drivers/char/hw_random/rng-core.ko",
     "kernel/drivers/char/hw_random/virtio-rng.ko",
 ];
 
