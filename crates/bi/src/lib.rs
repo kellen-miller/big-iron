@@ -12,12 +12,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use big_iron_identity::{
-    AuthorityFingerprint, Identity, IdentityError, JoinAddress, JoinCode, PendingIdentity,
-    is_operator_name, join_tls,
+    AuthorityFingerprint, DialError, Dialer, Identity, IdentityError, JoinAddress, JoinCode,
+    PendingIdentity, is_operator_name, join_tls,
 };
 use big_iron_mainframe::api::{
     CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
-    JoinResponse, MainframeStatus,
+    JoinResponse, Joined, MainframeStatus,
 };
 use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome, WireError};
 use big_iron_proto::connect::bigiron::v1::{JoinServiceClient, OperatorServiceClient};
@@ -28,7 +28,6 @@ use connectrpc::{ConnectError, ErrorCode};
 mod client;
 mod file;
 
-use client::Dialer;
 use file::OperatorFile;
 
 /// The most endpoints one join address lists.
@@ -92,6 +91,15 @@ pub enum OperatorError {
     Encode { what: &'static str, reason: String },
     #[error("{0}")]
     Identity(#[from] IdentityError),
+}
+
+impl From<DialError> for OperatorError {
+    fn from(error: DialError) -> Self {
+        OperatorError::Encode {
+            what: "the connection settings",
+            reason: error.to_string(),
+        }
+    }
 }
 
 /// A connected operator: the authority's fingerprint, and a client of `OperatorService` with the
@@ -177,63 +185,37 @@ impl Operator {
         let (name, key) = match file {
             OperatorFile::Waiting { name, key } => (name, key),
             OperatorFile::Connected { name, identity, .. } => {
-                let operator = Operator::connected(name.clone(), &identity, &endpoints)?;
-                if operator.authority != address.authority {
-                    return Err(OperatorError::OtherMainframe {
-                        path: path.to_owned(),
-                        connected: operator.authority,
-                        asked: address.authority,
-                    });
-                }
-
-                // Store the new endpoints only once a machine has answered at them.
-                operator.status().await?;
-                OperatorFile::connected(name, endpoints, identity).write(path)?;
-                return Ok(operator);
+                return Operator::reconnect(path, address, endpoints, name, identity).await;
             }
         };
 
-        // The pinned settings accept only a machine of the mainframe with this authority, so the
-        // key and name go to nobody else.
-        let request = proto::JoinRequest::from(JoinRequest {
-            key: key.public_key(),
-            claim: Claim::Operator { name: name.clone() },
-        });
-        let clients = Dialer::new(join_tls(&address.authority)?)?
-            .clients(endpoints.iter().copied(), JoinServiceClient::new);
-        let (endpoint, answer) = client::first_answer(&clients, |client, options| {
-            let request = request.clone();
-            async move {
-                let answer = client.join_with_options(request, options).await?;
-                Ok(answer.into_owned())
-            }
-        })
-        .await?;
-        let joined = match answer.map(JoinResponse::try_from) {
-            Ok(Ok(JoinResponse::Joined(joined))) => joined,
-            Ok(Ok(JoinResponse::Waiting(_))) => {
-                return Err(OperatorError::Rejected(
-                    "the mainframe has not admitted this operator key".to_owned(),
-                ));
-            }
-
-            Ok(Err(error)) => return Err(unreadable(endpoint, error)),
-            Err(refused) if refused.code == ErrorCode::PermissionDenied => {
-                return Err(OperatorError::NotThisOperator {
-                    expected: format!("{name}:{}", key.public_key().digest()),
-                });
-            }
-
-            Err(refused) => {
-                return Err(OperatorError::Refused {
-                    code: refused.code,
-                    message: refused.to_string(),
-                });
-            }
-        };
-
+        let joined = ask_to_join(&key, &name, address, &endpoints).await?;
         let identity = (*key).complete(joined.certificate, joined.authority, &address.authority)?;
         let operator = Operator::connected(name.clone(), &identity, &endpoints)?;
+        OperatorFile::connected(name, endpoints, identity).write(path)?;
+        Ok(operator)
+    }
+
+    /// Connects a file that is already connected: checks that it is the mainframe at `address`
+    /// and that a machine answers at `endpoints`, then stores them.
+    async fn reconnect(
+        path: &Path,
+        address: &JoinAddress,
+        endpoints: Vec<SocketAddr>,
+        name: String,
+        identity: Identity,
+    ) -> Result<Operator, OperatorError> {
+        let operator = Operator::connected(name.clone(), &identity, &endpoints)?;
+        if operator.authority != address.authority {
+            return Err(OperatorError::OtherMainframe {
+                path: path.to_owned(),
+                connected: operator.authority,
+                asked: address.authority,
+            });
+        }
+
+        // Store the new endpoints only once a machine has answered at them.
+        operator.status().await?;
         OperatorFile::connected(name, endpoints, identity).write(path)?;
         Ok(operator)
     }
@@ -473,6 +455,56 @@ fn refusal(refused: ConnectError) -> OperatorError {
     OperatorError::Refused {
         code: refused.code,
         message: refused.message.unwrap_or_default(),
+    }
+}
+
+/// Asks the machines at `endpoints` in order to admit `key` as the operator `name`, and returns
+/// the certificate of the first that answers. The settings pinned to the authority of `address`
+/// accept only a machine of that mainframe, so the key and name go to nobody else.
+///
+/// # Errors
+///
+/// `Rejected` when the mainframe has not admitted the key, `NotThisOperator` when it refuses the
+/// key, `Refused` for any other refusal, `Answer` when the answer does not convert, and what
+/// [`client::first_answer`] fails with when no machine answers.
+async fn ask_to_join(
+    key: &PendingIdentity,
+    name: &str,
+    address: &JoinAddress,
+    endpoints: &[SocketAddr],
+) -> Result<Joined, OperatorError> {
+    let request = proto::JoinRequest::from(JoinRequest {
+        key: key.public_key(),
+        claim: Claim::Operator {
+            name: name.to_owned(),
+        },
+    });
+    let clients = Dialer::new(join_tls(&address.authority)?)?
+        .clients(endpoints.iter().copied(), JoinServiceClient::new);
+    let (endpoint, answer) = client::first_answer(&clients, |client, options| {
+        let request = request.clone();
+        async move {
+            let answer = client.join_with_options(request, options).await?;
+            Ok(answer.into_owned())
+        }
+    })
+    .await?;
+    match answer.map(JoinResponse::try_from) {
+        Ok(Ok(JoinResponse::Joined(joined))) => Ok(joined),
+        Ok(Ok(JoinResponse::Waiting(_))) => Err(OperatorError::Rejected(
+            "the mainframe has not admitted this operator key".to_owned(),
+        )),
+        Ok(Err(error)) => Err(unreadable(endpoint, error)),
+        Err(refused) if refused.code == ErrorCode::PermissionDenied => {
+            Err(OperatorError::NotThisOperator {
+                expected: format!("{name}:{}", key.public_key().digest()),
+            })
+        }
+
+        Err(refused) => Err(OperatorError::Refused {
+            code: refused.code,
+            message: refused.to_string(),
+        }),
     }
 }
 

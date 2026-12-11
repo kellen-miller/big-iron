@@ -7,6 +7,7 @@
 //! another binds the port at the next change of the state. A request to the port therefore
 //! reaches some machine, and the answer names the machine whose unit answered.
 
+mod answered_by;
 mod command_line;
 mod deployed_apps;
 mod formation;
@@ -22,7 +23,7 @@ use big_iron::machine::Machine;
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{MachineStatus, NodeId};
 use command_line::bi;
-use deployed_apps::{answering_machine, deploy_hello, get_response, placement, status_of, voters};
+use deployed_apps::{deploy_hello, get_response, placement, status_of, voters};
 use formation::{TestResult, form, free_port, hello_component, join, scratch, wait_status};
 use hyper::StatusCode;
 use tokio::time::Instant;
@@ -144,7 +145,7 @@ async fn app_on(running: &Running, on_leader: bool) -> TestResult<Chosen> {
 /// One `GET /` on the app port `port` of loopback: the status and the machine the answer names.
 async fn ask(port: u16) -> TestResult<(StatusCode, Option<String>)> {
     let response = get_response(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
-    Ok((response.status(), answering_machine(&response)?))
+    Ok((response.status(), answered_by::machine(&response)?))
 }
 
 /// Asks the app on `port` until the unit on `machine` answers 200, until `deadline`.

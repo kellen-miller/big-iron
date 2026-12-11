@@ -5,14 +5,13 @@
 //! one rule behind each answer. Requests carry public keys and answers carry certificates, so no
 //! message is ever formatted or logged.
 
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use big_iron_identity::{
-    Authority, Identity, IdentityError, JoinAddress, KeyDigest, PendingIdentity, PublicKey, Role,
-    SERVER_NAME, join_tls,
+    Authority, Dialer, Identity, IdentityError, JoinAddress, KeyDigest, PendingIdentity, PublicKey,
+    Role, join_tls,
 };
 use big_iron_mainframe::api::{JoinRequest, JoinResponse, Joined, Waiting};
 use big_iron_mainframe::{Claim, Command, MachineInfo, NodeId, Outcome, State, WireError};
@@ -20,16 +19,10 @@ use big_iron_proto::connect::bigiron::v1::{
     JOIN_SERVICE_JOIN_SPEC, JoinService, JoinServiceClient,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
-use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, SharedHttp2Connection};
+use connectrpc::client::{CallOptions, SharedHttp2Connection};
 use connectrpc::{
-    ConnectError, Encodable, ErrorCode, Protocol, RequestContext, Response, ServiceRequest,
-    ServiceResult,
+    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
 };
-use hyper::http::Uri;
-use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::consensus::Consensus;
 use crate::transport::{Access, DEFAULT_MESSAGE_LIMIT, GrpcMethod};
@@ -44,8 +37,6 @@ pub(crate) const METHOD: GrpcMethod = GrpcMethod::new(
 const ATTEMPT_LIMIT: Duration = Duration::from_secs(15);
 /// The pause after every endpoint of the join address was asked once.
 const ROUND_PAUSE: Duration = Duration::from_secs(2);
-/// The joiner makes one call at a time on each connection.
-const CALLS_WAITING: usize = 1;
 /// The one message of every refusal, so a refusal tells a caller nothing about the state.
 const REFUSED: &str = "join refused";
 
@@ -103,20 +94,10 @@ pub(crate) async fn request(
 ) -> Result<Identity, JoinError> {
     // Accepts only a server whose certificate chains to the pinned authority, so the public key
     // and the claim go to the mainframe and to nobody else.
-    let connector = TlsConnector::from(join_tls(&address.authority)?);
-    let server_name =
-        ServerName::try_from(SERVER_NAME).map_err(|error| JoinError::Encode(error.to_string()))?;
-    let authority: Uri = format!("https://{SERVER_NAME}")
-        .parse()
-        .map_err(|error: hyper::http::uri::InvalidUri| JoinError::Encode(error.to_string()))?;
-    let clients: Vec<(SocketAddr, JoinClient)> = address
-        .endpoints
-        .iter()
-        .map(|endpoint| {
-            let client = client(&connector, &server_name, &authority, *endpoint);
-            (*endpoint, client)
-        })
-        .collect();
+    let dialer = Dialer::new(join_tls(&address.authority)?)
+        .map_err(|error| JoinError::Encode(error.to_string()))?;
+    let clients: Vec<(SocketAddr, JoinClient)> =
+        dialer.clients(address.endpoints.iter().copied(), JoinServiceClient::new);
 
     let request = proto::JoinRequest::from(JoinRequest {
         key: key.public_key(),
@@ -215,34 +196,6 @@ fn read_answer(endpoint: SocketAddr, answer: Result<JoinResponse, WireError>) ->
             Answer::AskAgain
         }
     }
-}
-
-/// The `JoinService` client of the machine at `endpoint`. Its connection opens on the first call
-/// and again after it breaks: TCP, then TLS with `connector`, the joiner's settings pinned to the
-/// authority.
-fn client(
-    connector: &TlsConnector,
-    server_name: &ServerName<'static>,
-    authority: &Uri,
-    endpoint: SocketAddr,
-) -> JoinClient {
-    let connector = connector.clone();
-    let server_name = server_name.clone();
-    let opener = tower::service_fn(move |_: Uri| {
-        let connector = connector.clone();
-        let server_name = server_name.clone();
-        async move {
-            let tcp = TcpStream::connect(endpoint).await?;
-            let tls = connector.connect(server_name, tcp).await?;
-            Ok::<_, io::Error>(TokioIo::new(tls))
-        }
-    });
-    let connection =
-        Http2Connection::lazy_with_connector(opener, authority.clone()).shared(CALLS_WAITING);
-    JoinServiceClient::new(
-        connection,
-        ClientConfig::new(authority.clone()).with_protocol(Protocol::Grpc),
-    )
 }
 
 /// What a machine does with one join request.

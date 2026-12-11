@@ -1,93 +1,21 @@
-//! How `bi` talks to machines: a gRPC client per endpoint, each over one connection that its first
-//! call opens, and one way to make a call on each endpoint in order until a machine answers. The
-//! TLS settings always come from `big_iron_identity`. Requests carry keys and components, so no
-//! message is ever formatted.
+//! How `bi` talks to machines: one way to make a call on each endpoint in order until a machine
+//! answers. The clients, one per endpoint over one connection that its first call opens, and their
+//! TLS settings come from `big_iron_identity`. Requests carry keys and components, so no message
+//! is ever formatted.
 
 use std::future::Future;
-use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_identity::SERVER_NAME;
-use connectrpc::client::{
-    CallOptions, ClientConfig as GrpcConfig, Http2Connection, SharedHttp2Connection,
-};
-use connectrpc::{ConnectError, ErrorCode, Protocol};
-use hyper::http::Uri;
-use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::ClientConfig;
-use tokio_rustls::rustls::pki_types::ServerName;
+use connectrpc::client::CallOptions;
+use connectrpc::{ConnectError, ErrorCode};
+use tokio::time::error::Elapsed;
 
 use crate::OperatorError;
 
 /// How long one attempt at one endpoint may take, from connecting to reading the answer. Longer
 /// than the 10 seconds a machine looks for a leader before it answers `Unavailable`.
 const ATTEMPT_LIMIT: Duration = Duration::from_secs(15);
-/// `bi` makes one call at a time on each connection.
-const CALLS_WAITING: usize = 1;
-
-/// What every connection to a machine is opened with: one set of TLS settings, the server name
-/// every machine certificate carries, and the URI the calls go to.
-pub(crate) struct Dialer {
-    connector: TlsConnector,
-    server_name: ServerName<'static>,
-    authority: Uri,
-}
-
-impl Dialer {
-    /// A dialer that connects with `tls`.
-    ///
-    /// # Errors
-    ///
-    /// `Encode` if the server name or the URI cannot be built.
-    pub(crate) fn new(tls: Arc<ClientConfig>) -> Result<Dialer, OperatorError> {
-        let encode = |error: &dyn std::fmt::Display| OperatorError::Encode {
-            what: "the connection settings",
-            reason: error.to_string(),
-        };
-        Ok(Dialer {
-            connector: TlsConnector::from(tls),
-            server_name: ServerName::try_from(SERVER_NAME).map_err(|error| encode(&error))?,
-            authority: format!("https://{SERVER_NAME}")
-                .parse()
-                .map_err(|error| encode(&error))?,
-        })
-    }
-
-    /// A client for each of `endpoints`, in order, made by `new` from a connection and the gRPC
-    /// settings. Nothing connects yet: each connection opens on its client's first call and
-    /// again after it breaks, with TCP and then TLS.
-    pub(crate) fn clients<C>(
-        &self,
-        endpoints: impl IntoIterator<Item = SocketAddr>,
-        new: impl Fn(SharedHttp2Connection, GrpcConfig) -> C,
-    ) -> Vec<(SocketAddr, C)> {
-        endpoints
-            .into_iter()
-            .map(|endpoint| {
-                let connector = self.connector.clone();
-                let server_name = self.server_name.clone();
-                let opener = tower::service_fn(move |_: Uri| {
-                    let connector = connector.clone();
-                    let server_name = server_name.clone();
-                    async move {
-                        let tcp = TcpStream::connect(endpoint).await?;
-                        let tls = connector.connect(server_name, tcp).await?;
-                        Ok::<_, io::Error>(TokioIo::new(tls))
-                    }
-                });
-                let connection =
-                    Http2Connection::lazy_with_connector(opener, self.authority.clone())
-                        .shared(CALLS_WAITING);
-                let config = GrpcConfig::new(self.authority.clone()).with_protocol(Protocol::Grpc);
-                (endpoint, new(connection, config))
-            })
-            .collect()
-    }
-}
 
 /// Makes one call with `call` on each of `clients` in order and returns the first machine that
 /// answered, with its answer: what it sent, or the error it refused with. A client that cannot
@@ -117,21 +45,13 @@ where
     let mut unreached = String::new();
     for (endpoint, client) in clients {
         let attempt = call(client.clone(), options.clone());
-        match tokio::time::timeout(ATTEMPT_LIMIT, attempt).await {
-            Ok(Ok(answer)) => return Ok((*endpoint, Ok(answer))),
-            // A failure on this side, such as a connection that could not be opened, carries its
-            // cause; an error a machine sent never does.
-            Ok(Err(error)) if error.source_arc().is_some() => unreached = error.to_string(),
-            Ok(Err(error)) if error.code == ErrorCode::DeadlineExceeded => {
-                unreached.clone_from(&no_answer);
-            }
-
-            Ok(Err(error)) if error.code == ErrorCode::Unavailable => {
-                unavailable = Some(error.message.unwrap_or_default());
-            }
-
-            Ok(Err(refused)) => return Ok((*endpoint, Err(refused))),
-            Err(_) => unreached.clone_from(&no_answer),
+        match classify(
+            tokio::time::timeout(ATTEMPT_LIMIT, attempt).await,
+            &no_answer,
+        ) {
+            Attempt::Answered(answer) => return Ok((*endpoint, answer)),
+            Attempt::Unavailable(message) => unavailable = Some(message),
+            Attempt::Unreached(reason) => unreached = reason,
         }
     }
 
@@ -146,4 +66,35 @@ where
             reason: unreached,
         },
     })
+}
+
+/// How one attempt at one endpoint ended.
+enum Attempt<T> {
+    /// A machine answered, or refused with an error that ends the search.
+    Answered(Result<T, ConnectError>),
+    /// A machine answered `Unavailable` with this message: the next endpoint.
+    Unavailable(String),
+    /// No machine was reached, for this reason: the next endpoint.
+    Unreached(String),
+}
+
+/// Sorts the end of one attempt, which ran for at most [`ATTEMPT_LIMIT`], into an [`Attempt`].
+/// `no_answer` is the reason for an attempt that ran out of time.
+fn classify<T>(outcome: Result<Result<T, ConnectError>, Elapsed>, no_answer: &str) -> Attempt<T> {
+    match outcome {
+        Ok(Ok(answer)) => Attempt::Answered(Ok(answer)),
+        // A failure on this side, such as a connection that could not be opened, carries its
+        // cause; an error a machine sent never does.
+        Ok(Err(error)) if error.source_arc().is_some() => Attempt::Unreached(error.to_string()),
+        Ok(Err(error)) if error.code == ErrorCode::DeadlineExceeded => {
+            Attempt::Unreached(no_answer.to_owned())
+        }
+
+        Ok(Err(error)) if error.code == ErrorCode::Unavailable => {
+            Attempt::Unavailable(error.message.unwrap_or_default())
+        }
+
+        Ok(Err(refused)) => Attempt::Answered(Err(refused)),
+        Err(_) => Attempt::Unreached(no_answer.to_owned()),
+    }
 }

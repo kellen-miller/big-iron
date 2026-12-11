@@ -93,7 +93,8 @@ fn app(name: &str) -> AppName {
 }
 
 /// Checks that `result` failed in `field`, and that its text names the field. Returns the fault.
-fn refused<T>(result: Result<T, WireError>, field: &str) -> WireFault {
+/// The tests of the other wire modules use it too.
+pub(crate) fn refused<T>(result: Result<T, WireError>, field: &str) -> WireFault {
     let Some(error) = result.err() else {
         panic!("{field}: converted, expected a refusal");
     };

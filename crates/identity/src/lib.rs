@@ -1,8 +1,9 @@
 //! Certificates, roles, join addresses and join codes. This crate hides all cryptography: callers
 //! never see the certificate libraries, and no other crate builds a TLS setting. It creates a
 //! mainframe authority, issues a certificate for a public key and a role, builds the TLS settings
-//! for a server, a client or a joiner, tells the role of the peer on a connection, and reads and
-//! writes the public values a joiner needs: join addresses, join codes and fingerprints.
+//! for a server, a client or a joiner, opens the gRPC connections of a client, tells the role of
+//! the peer on a connection, and reads and writes the public values a joiner needs: join
+//! addresses, join codes and fingerprints.
 //!
 //! Everything is post-quantum and nothing is configurable: ML-DSA-65 keys and signatures (the
 //! only signature accepted), TLS 1.3 with the single key exchange group `X25519MLKEM768`, the
@@ -17,6 +18,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
 mod certificate;
+mod dial;
 mod join;
 mod tls;
 mod wire;
@@ -25,9 +27,10 @@ pub use certificate::{
     Authority, AuthorityCertificate, AuthorityFingerprint, Identity, IssuedCertificate, KeyDigest,
     PendingIdentity, PublicKey, Role, is_operator_name, peer_role,
 };
+pub use dial::{DialError, Dialer};
 pub use join::{JoinAddress, JoinCode};
 pub use tls::join_tls;
-pub use wire::{WireError, WireFault};
+pub use wire::{FieldError, WireError, WireFault};
 
 /// The name every machine certificate carries and every client checks, whatever address it dials.
 pub const SERVER_NAME: &str = "machine.big-iron.internal";

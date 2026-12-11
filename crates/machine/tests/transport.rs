@@ -11,8 +11,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use big_iron::transport::{
-    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, ResponseBody, Route, RouteTable,
-    Services,
+    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Listener, ResponseBody, Route,
+    RouteTable, Services,
 };
 use big_iron_identity::{Authority, Identity, PendingIdentity, Role, SERVER_NAME, join_tls};
 use big_iron_proto::connect::bigiron::v1::OperatorService;
@@ -54,6 +54,42 @@ fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
     let certificate = authority.certificate().clone();
     let fingerprint = certificate.fingerprint();
     Ok(pending.complete(issued, certificate, &fingerprint)?)
+}
+
+/// The identities one authority issues for a test: a machine to serve as (node 1), a machine to
+/// call as (node 7), and the operator `ada`.
+struct Identities {
+    authority: Authority,
+    server: Identity,
+    machine: Identity,
+    operator: Identity,
+}
+
+impl Identities {
+    fn issue() -> TestResult<Identities> {
+        let authority = Authority::create()?;
+        let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
+        let machine = issue_identity(&authority, &Role::Machine { node: 7 })?;
+        let operator = issue_identity(
+            &authority,
+            &Role::Operator {
+                name: "ada".to_owned(),
+            },
+        )?;
+        Ok(Identities {
+            authority,
+            server,
+            machine,
+            operator,
+        })
+    }
+}
+
+/// Serves `table` as `server` on a loopback port, and returns the address and the listener.
+async fn serve(server: &Identity, table: RouteTable) -> TestResult<(SocketAddr, Listener)> {
+    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
+    let address = bound.address();
+    Ok((address, bound.serve(server, table)?))
 }
 
 /// A response with `status` and `text`.
@@ -123,21 +159,16 @@ async fn call(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
-    let authority = Authority::create()?;
-    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
-    let machine = issue_identity(&authority, &Role::Machine { node: 7 })?;
-    let operator = issue_identity(
-        &authority,
-        &Role::Operator {
-            name: "ada".to_owned(),
-        },
-    )?;
+    let Identities {
+        authority,
+        server,
+        machine,
+        operator,
+    } = Identities::issue()?;
     let stranger_authority = Authority::create()?;
     let stranger = issue_identity(&stranger_authority, &Role::Machine { node: 7 })?;
 
-    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
-    let address = bound.address();
-    let listener = bound.serve(
+    let (address, listener) = serve(
         &server,
         RouteTable {
             routes: vec![
@@ -147,7 +178,8 @@ async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
             ],
             services: Services::new(),
         },
-    )?;
+    )
+    .await?;
 
     let anonymous = join_tls(&authority.certificate().fingerprint())?;
     let body = b"hello".to_vec();
@@ -215,13 +247,14 @@ const ANONYMOUS_CONNECTIONS: usize = 64;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn anonymous_connections_are_capped_and_machines_are_not_counted() -> TestResult {
-    let authority = Authority::create()?;
-    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
-    let machine = issue_identity(&authority, &Role::Machine { node: 7 })?;
+    let Identities {
+        authority,
+        server,
+        machine,
+        ..
+    } = Identities::issue()?;
 
-    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
-    let address = bound.address();
-    let listener = bound.serve(
+    let (address, listener) = serve(
         &server,
         RouteTable {
             routes: vec![
@@ -230,7 +263,8 @@ async fn anonymous_connections_are_capped_and_machines_are_not_counted() -> Test
             ],
             services: Services::new(),
         },
-    )?;
+    )
+    .await?;
     let anonymous = join_tls(&authority.certificate().fingerprint())?;
 
     // Each connection is proven live by an answer and then held open.
@@ -432,25 +466,21 @@ struct AccessCase {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_caller_reaches_only_the_methods_its_role_may_call() -> TestResult {
-    let authority = Authority::create()?;
-    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
-    let machine = issue_identity(&authority, &Role::Machine { node: 7 })?;
-    let operator = issue_identity(
-        &authority,
-        &Role::Operator {
-            name: "ada".to_owned(),
-        },
-    )?;
+    let Identities {
+        authority,
+        server,
+        machine,
+        operator,
+    } = Identities::issue()?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
-    let address = bound.address();
-    let listener = bound.serve(
+    let (address, listener) = serve(
         &server,
         RouteTable {
             routes: Vec::new(),
             services: counting_services(&calls),
         },
-    )?;
+    )
+    .await?;
 
     let tls_of = |caller: &str| -> TestResult<Arc<ClientConfig>> {
         match caller {
@@ -513,19 +543,18 @@ struct Refused {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gate_refuses_every_other_shape_of_call_itself() -> TestResult {
-    let authority = Authority::create()?;
-    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
-    let machine = issue_identity(&authority, &Role::Machine { node: 7 })?;
+    let Identities {
+        server, machine, ..
+    } = Identities::issue()?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
-    let address = bound.address();
-    let listener = bound.serve(
+    let (address, listener) = serve(
         &server,
         RouteTable {
             routes: Vec::new(),
             services: counting_services(&calls),
         },
-    )?;
+    )
+    .await?;
 
     const GRPC: &[(&str, &str)] = &[("content-type", "application/grpc+proto")];
     let cases = [
@@ -619,24 +648,18 @@ async fn the_gate_refuses_every_other_shape_of_call_itself() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_over_its_method_limit_is_refused() -> TestResult {
-    let authority = Authority::create()?;
-    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
-    let operator = issue_identity(
-        &authority,
-        &Role::Operator {
-            name: "ada".to_owned(),
-        },
-    )?;
+    let Identities {
+        server, operator, ..
+    } = Identities::issue()?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
-    let address = bound.address();
-    let listener = bound.serve(
+    let (address, listener) = serve(
         &server,
         RouteTable {
             routes: Vec::new(),
             services: counting_services(&calls),
         },
-    )?;
+    )
+    .await?;
 
     let fits = DeployRequest {
         component: vec![7; SMALL_BODY / 2],
@@ -697,18 +720,18 @@ impl Body for Stalled {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_that_stalls_is_cut_off_by_the_default_deadline() -> TestResult {
-    let authority = Authority::create()?;
-    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
+    let Identities {
+        authority, server, ..
+    } = Identities::issue()?;
     let calls = Arc::new(AtomicUsize::new(0));
-    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
-    let address = bound.address();
-    let listener = bound.serve(
+    let (address, listener) = serve(
         &server,
         RouteTable {
             routes: Vec::new(),
             services: counting_services(&calls),
         },
-    )?;
+    )
+    .await?;
 
     // Anonymous, on the method anyone may call, with no time limit of its own.
     let anonymous = join_tls(&authority.certificate().fingerprint())?;

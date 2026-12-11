@@ -217,7 +217,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
- "tower",
 ]
 
 [[package]]
@@ -256,6 +255,9 @@ dependencies = [
  "base64",
  "big-iron-proto",
  "buffa",
+ "connectrpc",
+ "hyper",
+ "hyper-util",
  "rcgen",
  "rustls",
  "rustls-webpki",
@@ -264,6 +266,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tower",
  "x509-parser",
 ]
 

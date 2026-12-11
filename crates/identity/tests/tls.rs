@@ -1,11 +1,11 @@
 //! Real TLS handshakes over loopback TCP with the settings this crate builds.
 
 mod issued;
+mod loopback;
 
 use std::error::Error;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,6 +14,7 @@ use big_iron_identity::{
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
 use issued::issue_identity;
+use loopback::Exchange;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, SignatureAlgorithm,
@@ -26,9 +27,6 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, NamedGroup, PeerIncompatible,
     ProtocolVersion, ServerConfig, SignatureScheme,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -72,29 +70,10 @@ async fn connect(
     client: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
 ) -> TestResult<Result<Connected, Box<Refusal>>> {
-    let limit = Duration::from_secs(10);
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let serving = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await?;
-        let mut tls = TlsAcceptor::from(server).accept(tcp).await?;
-        let presented = tls.get_ref().1.peer_certificates().map(<[_]>::to_vec);
-        tls.write_all(b"ok").await?;
-        tls.shutdown().await?;
-        Ok::<_, io::Error>(presented)
-    });
-
-    let dialing = async {
-        let tcp = TcpStream::connect(address).await?;
-        let dialed = ServerName::IpAddress(address.ip().into());
-        let mut tls = TlsConnector::from(client).connect(dialed, tcp).await?;
-        let mut reply = [0; 2];
-        tls.read_exact(&mut reply).await?;
-        Ok::<_, io::Error>(tls)
-    };
-    let dialed = tokio::time::timeout(limit, dialing).await?;
-    let presented = tokio::time::timeout(limit, serving).await??;
-
+    let Exchange {
+        client: dialed,
+        presented,
+    } = loopback::exchange(client, server, None).await?;
     let (Ok(tls), Ok(presented)) = (&dialed, &presented) else {
         return Ok(Err(Box::new(Refusal {
             client: tls_error(&dialed),

@@ -7,6 +7,8 @@
 //! through a chosen machine. macOS has only `127.0.0.1`, where one machine wins each app port and
 //! another binds it within a second of that machine stopping.
 
+mod answered_by;
+mod app_reply;
 mod command_line;
 mod deployed_apps;
 mod formation;
@@ -16,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use app_reply::Reply;
 use bi::{Operator, OperatorError};
 use big_iron::machine::{Machine, MachineError};
 use big_iron::transport::{
@@ -32,15 +35,11 @@ use command_line::bi;
 use connectrpc::{
     ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
 };
-use deployed_apps::{
-    REQUEST_LIMIT, answering_machine, deploy_hello, get_response, placement, status_of, voters,
-};
+use deployed_apps::{REQUEST_LIMIT, deploy_hello, get_response, placement, status_of, voters};
 use formation::{
     Formation, OPERATOR, TestResult, form, form_on, free_port, join, scratch, wait_status,
 };
-use http_body_util::BodyExt;
 use hyper::StatusCode;
-use hyper::header::RETRY_AFTER;
 use tokio::time::Instant;
 
 /// What a machine out of contact with the mainframe answers every app request with.
@@ -82,17 +81,6 @@ fn position(name: &str) -> TestResult<usize> {
         .ok_or_else(|| format!("{name} is not one of the three machines").into())
 }
 
-/// An app's answer, read whole.
-#[derive(Debug)]
-struct Reply {
-    status: StatusCode,
-    /// The `x-big-iron-machine` header.
-    machine: Option<String>,
-    /// Whether it says `retry-after: 1`.
-    retry_after: bool,
-    body: String,
-}
-
 impl Reply {
     fn disconnected(&self) -> bool {
         self.status == StatusCode::SERVICE_UNAVAILABLE
@@ -103,22 +91,7 @@ impl Reply {
 
 /// `GET /` on the app port at `address`, on a fresh HTTP/1.1 connection.
 async fn get(address: SocketAddr) -> TestResult<Reply> {
-    let response = get_response(address).await?;
-    let status = response.status();
-    let machine = answering_machine(&response)?;
-    let retry_after = response
-        .headers()
-        .get(RETRY_AFTER)
-        .is_some_and(|value| value == "1");
-    let body = tokio::time::timeout(REQUEST_LIMIT, response.into_body().collect())
-        .await??
-        .to_bytes();
-    Ok(Reply {
-        status,
-        machine,
-        retry_after,
-        body: String::from_utf8(body.to_vec())?,
-    })
+    Reply::read(get_response(address).await?, REQUEST_LIMIT).await
 }
 
 /// Asks `GET /` at `address` until the answer passes `check`, for at most `limit`. Failed

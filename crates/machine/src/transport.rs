@@ -452,44 +452,64 @@ async fn serve_connection(
 async fn gate(
     gate_table: &Gate,
     caller: Caller,
+    request: Request<Incoming>,
+) -> Response<ResponseBody> {
+    if request.uri().path().starts_with(GRPC_PREFIX) {
+        return gate_grpc(gate_table, caller, request).await;
+    }
+
+    gate_route(gate_table, caller, request).await
+}
+
+/// The gate for a call under `/bigiron.v1.`: the checks listed on [`gate`], then the gRPC
+/// service with the caller in the request's extensions.
+async fn gate_grpc(
+    gate_table: &Gate,
+    caller: Caller,
     mut request: Request<Incoming>,
 ) -> Response<ResponseBody> {
     let path = request.uri().path();
-    if path.starts_with(GRPC_PREFIX) {
-        let listed = gate_table.methods.iter().find(|method| method.path == path);
-        let Some(method) = listed.filter(|_| request.uri().query().is_none()) else {
-            return refusal(StatusCode::NOT_FOUND);
-        };
-        if !method.access.admits(&caller) {
-            return refusal(StatusCode::FORBIDDEN);
-        }
-
-        if request.method() != Method::POST {
-            return refusal(StatusCode::METHOD_NOT_ALLOWED);
-        }
-
-        let headers = request.headers();
-        let mut content_types = headers.get_all(CONTENT_TYPE).iter();
-        let plain_grpc = matches!(
-            (content_types.next(), content_types.next()),
-            (Some(only), None) if only == "application/grpc" || only == "application/grpc+proto"
-        );
-        let uncompressed = headers
-            .get_all("grpc-encoding")
-            .iter()
-            .all(|encoding| encoding == "identity");
-        if !(plain_grpc && uncompressed) {
-            return refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        }
-
-        request.extensions_mut().insert(caller);
-        let response = match gate_table.grpc.clone().call(request).await {
-            Ok(response) => response,
-            Err(never) => match never {},
-        };
-        return response.map(|body| body.map_err(|never| match never {}).boxed_unsync());
+    let listed = gate_table.methods.iter().find(|method| method.path == path);
+    let Some(method) = listed.filter(|_| request.uri().query().is_none()) else {
+        return refusal(StatusCode::NOT_FOUND);
+    };
+    if !method.access.admits(&caller) {
+        return refusal(StatusCode::FORBIDDEN);
     }
 
+    if request.method() != Method::POST {
+        return refusal(StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    let headers = request.headers();
+    let mut content_types = headers.get_all(CONTENT_TYPE).iter();
+    let plain_grpc = matches!(
+        (content_types.next(), content_types.next()),
+        (Some(only), None) if only == "application/grpc" || only == "application/grpc+proto"
+    );
+    let uncompressed = headers
+        .get_all("grpc-encoding")
+        .iter()
+        .all(|encoding| encoding == "identity");
+    if !(plain_grpc && uncompressed) {
+        return refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    request.extensions_mut().insert(caller);
+    let response = match gate_table.grpc.clone().call(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
+}
+
+/// The gate for any other path: a raw route.
+async fn gate_route(
+    gate_table: &Gate,
+    caller: Caller,
+    request: Request<Incoming>,
+) -> Response<ResponseBody> {
+    let path = request.uri().path();
     let Some(route) = gate_table.routes.iter().find(|route| route.matches(path)) else {
         return refusal(StatusCode::NOT_FOUND);
     };

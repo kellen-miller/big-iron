@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use big_iron_identity::Authority;
+use big_iron_identity::{Authority, FieldError};
 use big_iron_proto::generated::bigiron::v1 as proto;
 use buffa::EnumValue;
 use proto::__buffa::oneof::{claim, command, outcome};
@@ -33,14 +33,7 @@ mod api;
 
 /// A message that does not convert to the type it stands for, or the rare value that has no
 /// message: which field, and why.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("protobuf field {field} {fault}")]
-#[non_exhaustive]
-pub struct WireError {
-    /// The field, written `Message.field`.
-    pub field: &'static str,
-    pub fault: WireFault,
-}
+pub type WireError = FieldError<WireFault>;
 
 /// Why a field does not convert. It never holds the field's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -651,4 +644,4 @@ impl TryFrom<proto::State> for State {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

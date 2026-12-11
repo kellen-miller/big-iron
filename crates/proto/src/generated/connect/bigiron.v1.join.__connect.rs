@@ -1,3 +1,4 @@
+// @generated
 ///Shorthand for `OwnedView<JoinRequestView<'static>>`.
 pub type OwnedJoinRequestView = ::buffa::view::OwnedView<
     crate::generated::bigiron::v1::__buffa::view::JoinRequestView<'static>,

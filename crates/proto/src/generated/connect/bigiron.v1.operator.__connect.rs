@@ -1,3 +1,4 @@
+// @generated
 ///Shorthand for `OwnedView<GetStatusRequestView<'static>>`.
 pub type OwnedGetStatusRequestView = ::buffa::view::OwnedView<
     crate::generated::bigiron::v1::__buffa::view::GetStatusRequestView<'static>,

@@ -2,10 +2,10 @@
 //! with `{:?}`, so these tests compare messages with `==` and never format one.
 
 mod issued;
+mod loopback;
 
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -17,9 +17,6 @@ use big_iron_proto::generated::bigiron::v1 as proto;
 use issued::{issue, issue_identity};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -102,27 +99,10 @@ fn short_and_long(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// Serves one TLS connection on a loopback port with `server` and dials it with `client`.
 /// Returns the role the server read from the client's certificate.
 async fn handshake(client: Arc<ClientConfig>, server: Arc<ServerConfig>) -> TestResult<Role> {
-    let limit = Duration::from_secs(10);
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let serving = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await?;
-        let mut tls = TlsAcceptor::from(server).accept(tcp).await?;
-        let role = tls.get_ref().1.peer_certificates().and_then(peer_role);
-        tls.write_all(b"ok").await?;
-        tls.shutdown().await?;
-        Ok::<_, std::io::Error>(role)
-    });
-
-    let tcp = TcpStream::connect(address).await?;
-    let mut tls = tokio::time::timeout(
-        limit,
-        TlsConnector::from(client).connect(ServerName::try_from(SERVER_NAME)?, tcp),
-    )
-    .await??;
-    let mut reply = [0; 2];
-    tokio::time::timeout(limit, tls.read_exact(&mut reply)).await??;
-    let role = tokio::time::timeout(limit, serving).await???;
+    let name = ServerName::try_from(SERVER_NAME)?;
+    let exchange = loopback::exchange(client, server, Some(name)).await?;
+    exchange.client?;
+    let role = exchange.presented?.as_deref().and_then(peer_role);
     Ok(role.ok_or("the client presented no role")?)
 }
 

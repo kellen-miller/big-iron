@@ -20,8 +20,6 @@ use crate::formation::{TestResult, free_port, hello_component, wait_status};
 
 /// The longest one request may take, from connecting to the end of the body.
 pub(crate) const REQUEST_LIMIT: Duration = Duration::from_secs(10);
-/// The header that names the machine whose unit answered.
-const MACHINE_HEADER: &str = "x-big-iron-machine";
 
 /// Deploys the demo app as each of `apps`, one after another, on free ports. Returns their ports
 /// once every app is placed, or after `limit`, which is an error.
@@ -81,12 +79,4 @@ pub(crate) async fn get_response(address: SocketAddr) -> TestResult<Response<Inc
         .header(HOST, "app.test")
         .body(Empty::<Bytes>::new())?;
     Ok(tokio::time::timeout(REQUEST_LIMIT, sender.send_request(request)).await??)
-}
-
-/// The machine whose unit answered, when the response names one.
-pub(crate) fn answering_machine(response: &Response<Incoming>) -> TestResult<Option<String>> {
-    match response.headers().get(MACHINE_HEADER) {
-        Some(value) => Ok(Some(value.to_str()?.to_owned())),
-        None => Ok(None),
-    }
 }

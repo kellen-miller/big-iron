@@ -26,7 +26,8 @@ use super::RaftMessage;
 use crate::app::{AppName, Component};
 use crate::raft::{StateMachine, TypeConfig};
 use crate::state::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State};
-use crate::wire::{WireError, WireFault, encode_state};
+use crate::wire::tests::refused;
+use crate::wire::{WireFault, encode_state};
 
 const FOUNDER: NodeId = 1;
 /// Seconds since the Unix epoch at which the commands happen.
@@ -56,16 +57,6 @@ where
         "the value read back encodes differently"
     );
     back
-}
-
-/// Checks that `result` failed in `field`, and that its text names the field. Returns the fault.
-fn refused<T>(result: Result<T, WireError>, field: &str) -> WireFault {
-    let Some(error) = result.err() else {
-        panic!("{field}: converted, expected a refusal");
-    };
-    assert_eq!(error.field, field, "{error}");
-    assert!(error.to_string().contains(field), "{error}");
-    error.fault
 }
 
 fn vote(term: u64, node_id: NodeId, committed: bool) -> VoteOf<TypeConfig> {

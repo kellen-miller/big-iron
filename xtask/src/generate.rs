@@ -16,6 +16,8 @@ use crate::{run, toolchain};
 const GENERATED: &str = "crates/proto/src/generated";
 /// Where `--check` generates: `buf` puts the code in `CHECK_ROOT/GENERATED`.
 const CHECK_ROOT: &str = "target/generate-check";
+/// The first line of every generated file.
+const GENERATED_MARKER: &str = "// @generated\n";
 
 /// Lints the schema, generates the code and formats the generated `mod.rs` files, into the
 /// checked-in directory, or with `check` under `target/` and then compares the two.
@@ -46,10 +48,19 @@ pub(crate) fn generate(root: &Path, check: bool) -> Result<()> {
         .env("BUF_CACHE_DIR", &cache)
         .current_dir(root))?;
 
-    // The other generated files are pulled in with `include!`, which neither rustfmt nor
-    // `cargo fmt` follows, so only the mod.rs files are formatted.
+    // Code analysis tools skip a file whose first line is this comment, and the plugins write
+    // other first lines, so every generated file gets it.
     let generated_dir = output_root.join(GENERATED);
     let generated = read_tree(&generated_dir)?;
+    for (path, content) in &generated {
+        let mut marked = GENERATED_MARKER.as_bytes().to_vec();
+        marked.extend_from_slice(content);
+        let path = generated_dir.join(path);
+        fs::write(&path, marked).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+
+    // The other generated files are pulled in with `include!`, which neither rustfmt nor
+    // `cargo fmt` follows, so only the mod.rs files are formatted.
     let mod_files: Vec<PathBuf> = generated
         .keys()
         .filter(|path| path.file_name().is_some_and(|name| name == "mod.rs"))

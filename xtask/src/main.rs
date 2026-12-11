@@ -73,32 +73,34 @@ fn main() -> Result<()> {
         Task::Check => check(root),
         Task::Dependencies => dependencies(root),
         Task::Generate { check } => generate::generate(root, check),
-        Task::Image { arch } => {
-            let arches = match arch {
-                ImageArch::Aarch64 => vec![Arch::Aarch64],
-                ImageArch::X86_64 => vec![Arch::X86_64],
-                ImageArch::All => vec![Arch::Aarch64, Arch::X86_64],
-            };
-            let tools = toolchain::install(root)?;
-            for arch in arches {
-                let paths = image::build(root, &tools, arch)?;
-                println!(
-                    "{}: {} {}",
-                    arch.name(),
-                    paths.kernel.display(),
-                    paths.initramfs.display()
-                );
-            }
-
-            Ok(())
-        }
-
+        Task::Image { arch } => images(root, arch),
         Task::Acceptance { keep } => acceptance::run(root, keep),
         Task::App => {
             app::build(root)?;
             Ok(())
         }
     }
+}
+
+/// Builds the kernel and initramfs of each CPU type `arch` names, and prints where they are.
+fn images(root: &Path, arch: ImageArch) -> Result<()> {
+    let arches = match arch {
+        ImageArch::Aarch64 => vec![Arch::Aarch64],
+        ImageArch::X86_64 => vec![Arch::X86_64],
+        ImageArch::All => vec![Arch::Aarch64, Arch::X86_64],
+    };
+    let tools = toolchain::install(root)?;
+    for arch in arches {
+        let paths = image::build(root, &tools, arch)?;
+        println!(
+            "{}: {} {}",
+            arch.name(),
+            paths.kernel.display(),
+            paths.initramfs.display()
+        );
+    }
+
+    Ok(())
 }
 
 /// Runs each check in order and stops at the first failure.

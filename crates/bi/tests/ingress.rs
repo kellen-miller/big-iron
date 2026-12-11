@@ -7,6 +7,8 @@
 //! requests through a machine that does not have the unit. macOS has only `127.0.0.1`, where one
 //! machine wins each port, so there a test cannot choose which machine a request enters through.
 
+mod answered_by;
+mod app_reply;
 mod formation;
 
 use std::collections::BTreeSet;
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use app_reply::Reply;
 use bi::Operator;
 use big_iron_identity::{Identity, SERVER_NAME, join_tls};
 use big_iron_mainframe::Component;
@@ -23,9 +26,9 @@ use big_iron_mainframe::api::MainframeStatus;
 use formation::{
     TestResult, build_component, form, form_on, free_port, hello_component, wait_status,
 };
-use http_body_util::{BodyExt, Empty};
+use http_body_util::Empty;
 use hyper::body::{Body, Bytes, Incoming};
-use hyper::header::{HOST, RETRY_AFTER};
+use hyper::header::HOST;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::Deserialize;
@@ -44,8 +47,6 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(40);
 const POLL: Duration = Duration::from_millis(200);
 const HELLO: &str = "hello from big iron\n";
 const MISBEHAVE: &str = "misbehave\n";
-/// The header that names the machine whose unit answered.
-const MACHINE_HEADER: &str = "x-big-iron-machine";
 /// The names `form_on` gives its machines, in the order of its addresses.
 #[cfg(target_os = "linux")]
 const MACHINES: [&str; 3] = ["first", "second", "third"];
@@ -83,17 +84,6 @@ fn entrances(ips: [Ipv4Addr; 3], port: u16) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// An app's answer, read whole.
-#[derive(Debug)]
-struct Reply {
-    status: StatusCode,
-    /// The `x-big-iron-machine` header.
-    machine: Option<String>,
-    /// Whether it says `retry-after: 1`.
-    retry_after: bool,
-    body: String,
-}
-
 /// Sends `request` on a fresh HTTP/1.1 connection to `address` and returns the response once its
 /// status and headers have arrived.
 async fn send<B>(address: SocketAddr, request: Request<B>) -> TestResult<Response<Incoming>>
@@ -109,34 +99,12 @@ where
     Ok(tokio::time::timeout(REQUEST_LIMIT, sender.send_request(request)).await??)
 }
 
-/// Reads a whole response.
-async fn read(response: Response<Incoming>) -> TestResult<Reply> {
-    let status = response.status();
-    let machine = match response.headers().get(MACHINE_HEADER) {
-        Some(value) => Some(value.to_str()?.to_owned()),
-        None => None,
-    };
-    let retry_after = response
-        .headers()
-        .get(RETRY_AFTER)
-        .is_some_and(|value| value == "1");
-    let body = tokio::time::timeout(REQUEST_LIMIT, response.into_body().collect())
-        .await??
-        .to_bytes();
-    Ok(Reply {
-        status,
-        machine,
-        retry_after,
-        body: String::from_utf8(body.to_vec())?,
-    })
-}
-
 /// `GET path` on the app port at `address`.
 async fn get(address: SocketAddr, path: &str) -> TestResult<Reply> {
     let request = Request::get(path)
         .header(HOST, "app.test")
         .body(Empty::<Bytes>::new())?;
-    read(send(address, request).await?).await
+    Reply::read(send(address, request).await?, REQUEST_LIMIT).await
 }
 
 /// Asks `GET path` at `address` until the answer passes `check`, for at most a minute. Failed
@@ -525,7 +493,7 @@ async fn every_machine_answers_for_the_app_and_passes_requests_on_intact() -> Te
     let request = Request::post("/count")
         .header(HOST, "app.test")
         .body(Chunks { left: 48 })?;
-    let reply = read(send(through, request).await?).await?;
+    let reply = Reply::read(send(through, request).await?, REQUEST_LIMIT).await?;
     assert_eq!(
         (reply.status, reply.body.as_str()),
         (StatusCode::OK, "3145728")
@@ -537,7 +505,7 @@ async fn every_machine_answers_for_the_app_and_passes_requests_on_intact() -> Te
         .header("x-hop", "1")
         .header("x-ordinary", "yes")
         .body(Empty::<Bytes>::new())?;
-    let reply = read(send(through, request).await?).await?;
+    let reply = Reply::read(send(through, request).await?, REQUEST_LIMIT).await?;
     assert!(
         !reply.body.lines().any(|name| name == "x-hop"),
         "{}",
@@ -557,7 +525,8 @@ async fn every_machine_answers_for_the_app_and_passes_requests_on_intact() -> Te
     let mut body = response.into_body();
     let mut received = Vec::new();
     let ending = loop {
-        match tokio::time::timeout(REQUEST_LIMIT, body.frame()).await? {
+        match tokio::time::timeout(REQUEST_LIMIT, http_body_util::BodyExt::frame(&mut body)).await?
+        {
             Some(Ok(frame)) => received.extend_from_slice(&frame.into_data().unwrap_or_default()),
             Some(Err(error)) => break Some(error),
             None => break None,

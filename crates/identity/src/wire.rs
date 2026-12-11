@@ -21,17 +21,20 @@ const CODE_BYTES: usize = 13;
 /// The low 4 bits of the last byte of a packed join code, which are always zero.
 const CODE_UNUSED_BITS: u8 = 0x0f;
 
-/// A message that does not convert to the identity type it stands for: which field, and why.
+/// A message that does not convert to the type it stands for: which field, and why. `Fault` is
+/// the reasons the crate converting it has, which never hold the field's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("protobuf field {field} {fault}")]
-#[non_exhaustive]
-pub struct WireError {
+pub struct FieldError<Fault> {
     /// The field, written `Message.field`.
     pub field: &'static str,
-    pub fault: WireFault,
+    pub fault: Fault,
 }
 
-/// Why a field does not convert. It never holds the field's bytes.
+/// A message that does not convert to the identity type it stands for: which field, and why.
+pub type WireError = FieldError<WireFault>;
+
+/// Why a field of an identity message does not convert. It never holds the field's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum WireFault {
