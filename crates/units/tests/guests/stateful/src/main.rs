@@ -11,6 +11,8 @@ use wstd::task;
 use wstd::time::{Duration, Instant};
 
 const MIB: usize = 1024 * 1024;
+/// The size of one chunk of `/big`.
+const CHUNK: usize = 64 * 1024;
 
 /// What `/` counts.
 static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -27,11 +29,18 @@ static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
 /// - `/spin` computes forever without a pause.
 /// - `/compute?ms=N` computes for N ms without a pause, then counts.
 /// - `/late?ms=N` counts after N ms, whether or not its caller is still there.
+/// - `/big?mib=N` answers at once with a body of N MiB, written in chunks as its reader takes them.
 /// - `/grow?mib=N` holds N more MiB.
 /// - `/pin` holds a `wasi:http` `Fields` handle in a static; `/usepin` uses it later.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
     let uri = request.uri();
+    if uri.path() == "/big" {
+        let chunks = usize::try_from(number(uri, "mib"))? * MIB / CHUNK;
+        let body = futures_lite::stream::iter((0..chunks).map(|_| vec![b'x'; CHUNK]));
+        return Ok(Response::new(Body::from_stream(body)));
+    }
+
     let content = match uri.path() {
         "/peek" => format!("counter={}\n", COUNT.load(Ordering::SeqCst)),
         "/spin" => spin_forever(),
