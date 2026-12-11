@@ -26,9 +26,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Run formatting, the generated-code check, lint, tests, the TLA+ specs and the dependency
-    /// gate, as CI does.
+    /// Run formatting, the generated-code check, lint, tests, the TLA+ specs and then the
+    /// dependency gate (`dependencies`), as CI does.
     Check,
+    /// Fail when classical-only cryptography (ring, openssl-sys, native-tls, rustls with tls12) is
+    /// in any build of the workspace. The last step of `check`.
+    Dependencies,
     /// Generate the protobuf code in crates/proto/src/generated from the schema in proto/.
     Generate {
         /// Generate under target/ instead, and fail, listing the files, when the checked-in code
@@ -68,6 +71,7 @@ fn main() -> Result<()> {
         .context("xtask has no parent directory")?;
     match Cli::parse().task {
         Task::Check => check(root),
+        Task::Dependencies => dependencies(root),
         Task::Generate { check } => generate::generate(root, check),
         Task::Image { arch } => {
             let arches = match arch {
@@ -162,8 +166,13 @@ fn check(root: &Path) -> Result<()> {
         .current_dir(root))?;
     run(Command::new("specs/check").current_dir(root))?;
 
-    // The dependency gate: cargo tree lists every package some build of the workspace includes,
-    // unlike Cargo.lock, which also names optional dependencies that are never built.
+    dependencies(root)
+}
+
+/// The dependency gate: fails when classical-only cryptography is in any build of the workspace.
+/// `cargo tree` lists every package some build includes, unlike Cargo.lock, which also names
+/// optional dependencies that are never built.
+fn dependencies(root: &Path) -> Result<()> {
     let tree_args = [
         "tree",
         "--locked",

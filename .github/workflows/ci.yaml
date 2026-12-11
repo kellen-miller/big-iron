@@ -33,3 +33,13 @@ jobs:
       # Fetches the pinned Linux buf and plugins into target/tools itself.
       - name: Check generated code
         run: cargo xtask generate --check
+
+  dependency-gate:
+    name: Dependency gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Reject classical-only cryptography
+        run: cargo xtask dependencies
