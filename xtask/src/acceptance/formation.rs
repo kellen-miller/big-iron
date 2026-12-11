@@ -97,7 +97,12 @@ pub(super) fn form_mainframe(
         nodes.push(joined.node);
     }
 
-    let voters = check_final_status(&built, &endpoints, &mut nodes, progress)?;
+    let (voters, arches) = check_final_status(&built, &endpoints, &mut nodes, progress)?;
+    println!(
+        "acceptance: {MACHINES} machines booted ({})",
+        arches.join(", ")
+    );
+    println!("acceptance: mainframe formed, {} voters", voters.len());
     Ok(Formed {
         bi: built.bi,
         machines,
@@ -227,6 +232,7 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
         ));
     }
 
+    // An emulated machine compiles a unit far more slowly.
     let emulated = specs
         .iter()
         .any(|(spec, _)| spec.arch.name() != built.host_arch.name());
@@ -292,6 +298,7 @@ fn join(
         bail!("{name} shows the join code {code:?}, not {JOIN_CODE_SYMBOLS} symbols");
     }
 
+    // Proved once, on the first joiner: a machine nobody commissions does not get in.
     if first_joiner {
         progress.step(format!("6. leave {name} uncommissioned"));
         thread::sleep(UNCOMMISSIONED_WAIT);
@@ -337,13 +344,13 @@ fn join(
 }
 
 /// Step 7: the final status. The two joiners become voters together a moment after the last is up.
-/// Returns the voters, sorted.
+/// Returns the voters, sorted, and the CPU type of each machine as the status lists them.
 fn check_final_status(
     built: &Built,
     endpoints: &[SocketAddr],
     nodes: &mut [u64],
     progress: &mut Progress,
-) -> Result<Vec<u64>> {
+) -> Result<(Vec<u64>, Vec<String>)> {
     progress.step("7. check the final status");
     let status = built.bi.poll_status(
         endpoints,
@@ -372,21 +379,17 @@ fn check_final_status(
         bail!("the status names no leader among the machines: {status:?}");
     }
 
-    let arches: Vec<&str> = status
+    let arches: Vec<String> = status
         .machines
         .iter()
-        .map(|line| line.arch.as_str())
+        .map(|line| line.arch.clone())
         .collect();
-    if !arches.contains(&built.host_arch.name()) || !arches.contains(&built.other_arch.name()) {
+    let has = |arch: Arch| arches.iter().any(|listed| listed == arch.name());
+    if !has(built.host_arch) || !has(built.other_arch) {
         bail!("the machines are not of both CPU types: {arches:?}");
     }
 
-    println!(
-        "acceptance: {MACHINES} machines booted ({})",
-        arches.join(", ")
-    );
-    println!("acceptance: mainframe formed, {} voters", voters.len());
-    Ok(voters)
+    Ok((voters, arches))
 }
 
 /// The value after `key` in a console line of `key=value` words.

@@ -15,7 +15,7 @@ use big_iron_identity::{
     SERVER_NAME, join_tls,
 };
 use big_iron_mainframe::api::{JoinRequest, JoinResponse, Joined, Waiting};
-use big_iron_mainframe::{Claim, Command, MachineInfo, NodeId, Outcome, State};
+use big_iron_mainframe::{Claim, Command, MachineInfo, NodeId, Outcome, State, WireError};
 use big_iron_proto::connect::bigiron::v1::{
     JOIN_SERVICE_JOIN_SPEC, JoinService, JoinServiceClient,
 };
@@ -129,40 +129,8 @@ pub(crate) async fn request(
 
     loop {
         for (endpoint, client) in &clients {
-            let call = client.join_with_options(request.clone(), options.clone());
-            let answer = match tokio::time::timeout(ATTEMPT_LIMIT, call).await {
-                Ok(Ok(answer)) => JoinResponse::try_from(answer.into_owned()),
-                // A refusal never ends the wait. The usual cause is a commission that ran out
-                // between the answering machine's check and its write, and a person can
-                // commission the code again; one stale machine in the join address must not keep
-                // this machine out for good.
-                Ok(Err(error)) if error.code == ErrorCode::PermissionDenied => {
-                    tracing::warn!(%endpoint, %error, "the mainframe refused to admit this machine; asking again");
-                    continue;
-                }
-
-                Ok(Err(error)) if error.code == ErrorCode::InvalidArgument => {
-                    return Err(JoinError::BadRequest {
-                        endpoint: *endpoint,
-                        message: error.message.unwrap_or_default(),
-                    });
-                }
-
-                // `Unavailable` without a leader, a failed connection and every other error: the
-                // next endpoint.
-                Ok(Err(error)) => {
-                    tracing::debug!(%endpoint, %error, "could not ask to join");
-                    continue;
-                }
-
-                Err(_) => {
-                    tracing::debug!(%endpoint, "no answer to the join request in time");
-                    continue;
-                }
-            };
-
-            match answer {
-                Ok(JoinResponse::Joined(joined)) => {
+            match ask(*endpoint, client, &request, &options).await {
+                Answer::Admitted(joined) => {
                     return Ok(key.complete(
                         joined.certificate,
                         joined.authority,
@@ -170,17 +138,82 @@ pub(crate) async fn request(
                     )?);
                 }
 
-                Ok(JoinResponse::Waiting(_)) => {
-                    tracing::debug!(%endpoint, "not admitted yet");
+                Answer::BadRequest(message) => {
+                    return Err(JoinError::BadRequest {
+                        endpoint: *endpoint,
+                        message,
+                    });
                 }
 
-                Err(error) => {
-                    tracing::warn!(%endpoint, %error, "unreadable answer to the join request");
-                }
+                Answer::AskAgain => {}
             }
         }
 
         tokio::time::sleep(ROUND_PAUSE).await;
+    }
+}
+
+/// What one endpoint's answer to the join request means for the wait.
+enum Answer {
+    /// The machine admitted this one and sent its certificate.
+    Admitted(Joined),
+    /// The mainframe cannot read the request; asking again cannot help.
+    BadRequest(String),
+    /// Not admitted yet, or not by this endpoint: the next endpoint, then the next round.
+    AskAgain,
+}
+
+/// Sends `request` to the machine at `endpoint` and waits for its answer, within
+/// [`ATTEMPT_LIMIT`]. An attempt that fails or runs out of time is logged and means ask again.
+async fn ask(
+    endpoint: SocketAddr,
+    client: &JoinClient,
+    request: &proto::JoinRequest,
+    options: &CallOptions,
+) -> Answer {
+    let call = client.join_with_options(request.clone(), options.clone());
+    match tokio::time::timeout(ATTEMPT_LIMIT, call).await {
+        Ok(Ok(answer)) => read_answer(endpoint, JoinResponse::try_from(answer.into_owned())),
+        // A refusal never ends the wait. The usual cause is a commission that ran out
+        // between the answering machine's check and its write, and a person can
+        // commission the code again; one stale machine in the join address must not keep
+        // this machine out for good.
+        Ok(Err(error)) if error.code == ErrorCode::PermissionDenied => {
+            tracing::warn!(%endpoint, %error, "the mainframe refused to admit this machine; asking again");
+            Answer::AskAgain
+        }
+
+        Ok(Err(error)) if error.code == ErrorCode::InvalidArgument => {
+            Answer::BadRequest(error.message.unwrap_or_default())
+        }
+
+        // `Unavailable` without a leader, a failed connection and every other error: the
+        // next endpoint.
+        Ok(Err(error)) => {
+            tracing::debug!(%endpoint, %error, "could not ask to join");
+            Answer::AskAgain
+        }
+
+        Err(_) => {
+            tracing::debug!(%endpoint, "no answer to the join request in time");
+            Answer::AskAgain
+        }
+    }
+}
+
+/// Reads what `endpoint` answered, logging every answer that does not end the wait.
+fn read_answer(endpoint: SocketAddr, answer: Result<JoinResponse, WireError>) -> Answer {
+    match answer {
+        Ok(JoinResponse::Joined(joined)) => Answer::Admitted(joined),
+        Ok(JoinResponse::Waiting(_)) => {
+            tracing::debug!(%endpoint, "not admitted yet");
+            Answer::AskAgain
+        }
+
+        Err(error) => {
+            tracing::warn!(%endpoint, %error, "unreadable answer to the join request");
+            Answer::AskAgain
+        }
     }
 }
 
@@ -291,29 +324,40 @@ impl JoinService for Admissions {
                 code: digest.code(),
             }),
             Decision::Refuse => return Err(ConnectError::permission_denied(REFUSED)),
-            Decision::Admit => {
-                let Claim::Machine { node, info } = &claim else {
-                    return Err(ConnectError::permission_denied(REFUSED));
-                };
-                let admit = Command::AdmitMachine {
-                    key: digest,
-                    node: *node,
-                    info: info.clone(),
-                    now,
-                };
-                match self.consensus.propose_through_leader(admit).await {
-                    Ok(Outcome::Applied) => JoinResponse::Joined(issue(authority, &key, &claim)?),
-                    Ok(Outcome::Rejected { reason }) => {
-                        tracing::info!(code = %digest.code(), %reason, "admission rejected");
-                        return Err(ConnectError::permission_denied(REFUSED));
-                    }
-
-                    // No leader, or none that answered: the claimant asks again.
-                    Err(error) => return Err(ConnectError::unavailable(error.to_string())),
-                }
-            }
+            Decision::Admit => admit(&self.consensus, authority, &key, &claim, digest, now).await?,
         };
         Response::ok(proto::JoinResponse::from(answer))
+    }
+}
+
+/// Writes the admission of a commissioned key through the leader and, once it is applied,
+/// answers with the certificate.
+async fn admit(
+    consensus: &Consensus,
+    authority: &Authority,
+    key: &PublicKey,
+    claim: &Claim,
+    digest: KeyDigest,
+    now: u64,
+) -> Result<JoinResponse, ConnectError> {
+    let Claim::Machine { node, info } = claim else {
+        return Err(ConnectError::permission_denied(REFUSED));
+    };
+    let admit = Command::AdmitMachine {
+        key: digest,
+        node: *node,
+        info: info.clone(),
+        now,
+    };
+    match consensus.propose_through_leader(admit).await {
+        Ok(Outcome::Applied) => Ok(JoinResponse::Joined(issue(authority, key, claim)?)),
+        Ok(Outcome::Rejected { reason }) => {
+            tracing::info!(code = %digest.code(), %reason, "admission rejected");
+            Err(ConnectError::permission_denied(REFUSED))
+        }
+
+        // No leader, or none that answered: the claimant asks again.
+        Err(error) => Err(ConnectError::unavailable(error.to_string())),
     }
 }
 

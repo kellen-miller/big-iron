@@ -50,16 +50,27 @@ async fn wait_status(
 ) -> TestResult<MainframeStatus> {
     let deadline = Instant::now() + limit;
     loop {
-        let last = match operator.status(at).await {
-            Ok(status) if check(&status) => return Ok(status),
-            Ok(status) => format!("{status:?}"),
-            Err(error) => error.to_string(),
-        };
-        if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for {what}; last: {last}").into());
+        match status_that(operator, at, &check).await {
+            Ok(status) => return Ok(status),
+            Err(last) if Instant::now() >= deadline => {
+                return Err(format!("timed out waiting for {what}; last: {last}").into());
+            }
+            Err(_) => tokio::time::sleep(POLL).await,
         }
+    }
+}
 
-        tokio::time::sleep(POLL).await;
+/// One status request at `at`: the status when `check` holds, else the text of what came back
+/// instead, which is the status that failed the check or the error.
+async fn status_that(
+    operator: &Operator,
+    at: SocketAddr,
+    check: &impl Fn(&MainframeStatus) -> bool,
+) -> Result<MainframeStatus, String> {
+    match operator.status(at).await {
+        Ok(status) if check(&status) => Ok(status),
+        Ok(status) => Err(format!("{status:?}")),
+        Err(error) => Err(error.to_string()),
     }
 }
 

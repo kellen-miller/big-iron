@@ -139,8 +139,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             println!("connected to mainframe as {}", operator.name());
         }
 
-        Command::Mainframe(MainframeCommand::Status { json }) => {
-            let (endpoint, status) = load(&path, cli.endpoints)?.status_from().await?;
+        Command::Mainframe(command) => run_mainframe(command, &path, cli.endpoints).await?,
+        Command::Machine(command) => run_machine(command, &path, cli.endpoints).await?,
+        Command::Deploy { name, file, port } => {
+            let component = std::fs::read(&file)
+                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+            load(&path, cli.endpoints)?
+                .deploy(&name, port, component)
+                .await?;
+            println!("deployed {name} on port {port}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Runs one `bi mainframe` subcommand.
+async fn run_mainframe(
+    command: MainframeCommand,
+    path: &std::path::Path,
+    endpoints: Vec<SocketAddr>,
+) -> Result<(), Box<dyn Error>> {
+    match command {
+        MainframeCommand::Status { json } => {
+            let (endpoint, status) = load(path, endpoints)?.status_from().await?;
             if !status.connected {
                 eprintln!(
                     "warning: {endpoint} is disconnected from the mainframe; this may be out of date"
@@ -154,14 +176,25 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             }
         }
 
-        Command::Mainframe(MainframeCommand::Address) => {
-            println!("{}", load(&path, cli.endpoints)?.join_address().await?);
+        MainframeCommand::Address => {
+            println!("{}", load(path, endpoints)?.join_address().await?);
         }
+    }
 
-        Command::Machine(MachineCommand::Commission { code }) => {
+    Ok(())
+}
+
+/// Runs one `bi machine` subcommand.
+async fn run_machine(
+    command: MachineCommand,
+    path: &std::path::Path,
+    endpoints: Vec<SocketAddr>,
+) -> Result<(), Box<dyn Error>> {
+    match command {
+        MachineCommand::Commission { code } => {
             // Refused here, before anything is sent, when it is not a join code.
             let code: JoinCode = code.parse()?;
-            let commissioned = load(&path, cli.endpoints)?.commission(&code).await?;
+            let commissioned = load(path, endpoints)?.commission(&code).await?;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs());
@@ -172,18 +205,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             );
         }
 
-        Command::Machine(MachineCommand::Decommission { name }) => {
-            load(&path, cli.endpoints)?.decommission(&name).await?;
+        MachineCommand::Decommission { name } => {
+            load(path, endpoints)?.decommission(&name).await?;
             println!("decommissioned {name}");
-        }
-
-        Command::Deploy { name, file, port } => {
-            let component = std::fs::read(&file)
-                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
-            load(&path, cli.endpoints)?
-                .deploy(&name, port, component)
-                .await?;
-            println!("deployed {name} on port {port}");
         }
     }
 

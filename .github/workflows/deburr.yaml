@@ -22,5 +22,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # The gate: a pull request may not add a function over the complexity limit, make one that
+      # is over it worse, or add copied code. With no comparison there is no evidence, so that
+      # fails too.
       - name: Audit against the base commit
-        uses: kellen-miller/deburr@6a68781e1eab21771d20024496b72689fb20be1f # v1.2.0
+        uses: kellen-miller/deburr@d2ba77e2403f1a690689ca284a75a7116f2b986c # v1.3.0
+        with:
+          fail-on-worse: true

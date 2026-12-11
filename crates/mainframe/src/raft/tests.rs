@@ -17,6 +17,7 @@ use openraft::{
     Config, Entry, EntryPayload, LogId, Membership, OptionalSend, Raft, RaftNetworkFactory,
     RaftNetworkV2, RaftSnapshotBuilder,
 };
+use tokio::sync::watch;
 
 use super::{LogStore, StateMachine, TypeConfig};
 use crate::app::{AppName, Component};
@@ -109,9 +110,10 @@ impl RaftNetworkV2<TypeConfig> for NoPeer {
     }
 }
 
-#[tokio::test]
-async fn a_single_node_raft_applies_writes_and_publishes_the_state() {
-    let (state_machine, mut published) = StateMachine::new();
+/// A raft of one initialized member, [`NODE`], with no peers, and the receiver of the state it
+/// publishes.
+async fn single_node_raft() -> (Raft<TypeConfig, StateMachine>, watch::Receiver<Arc<State>>) {
+    let (state_machine, published) = StateMachine::new();
     let config = Arc::new(Config::default().validate().expect("config"));
     let raft = Raft::new(NODE, config, NoPeers, LogStore::default(), state_machine)
         .await
@@ -119,6 +121,12 @@ async fn a_single_node_raft_applies_writes_and_publishes_the_state() {
     raft.initialize(BTreeMap::from([(NODE, info())]))
         .await
         .expect("initialize");
+    (raft, published)
+}
+
+#[tokio::test]
+async fn a_single_node_raft_applies_writes_and_publishes_the_state() {
+    let (raft, mut published) = single_node_raft().await;
 
     let authority = Authority::create().expect("authority");
     let code = key().code();
@@ -157,14 +165,7 @@ async fn a_single_node_raft_applies_writes_and_publishes_the_state() {
 
 #[tokio::test]
 async fn a_deployed_app_is_placed_through_raft_and_cleared_when_its_machine_goes_down() {
-    let (state_machine, mut published) = StateMachine::new();
-    let config = Arc::new(Config::default().validate().expect("config"));
-    let raft = Raft::new(NODE, config, NoPeers, LogStore::default(), state_machine)
-        .await
-        .expect("raft");
-    raft.initialize(BTreeMap::from([(NODE, info())]))
-        .await
-        .expect("initialize");
+    let (raft, mut published) = single_node_raft().await;
     let app: AppName = "hello".parse().expect("app name");
 
     let founded = raft

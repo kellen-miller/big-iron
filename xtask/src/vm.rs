@@ -74,22 +74,7 @@ impl Vm {
             Arch::X86_64 => ("qemu-system-x86_64", "q35", "ttyS0"),
         };
 
-        // Hardware acceleration only works for a guest of the host's own CPU type.
-        let same_cpu = env::consts::ARCH == spec.arch.name();
-        let host_accel = match env::consts::OS {
-            "macos" if same_cpu => Some("hvf"),
-            "linux"
-                if same_cpu
-                    && OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open("/dev/kvm")
-                        .is_ok() =>
-            {
-                Some("kvm")
-            }
-            _ => None,
-        };
+        let host_accel = host_acceleration(spec.arch);
         let (accel, cpu) = match host_accel {
             Some(accel) => (accel, "host"),
             None => ("tcg", "max"),
@@ -259,6 +244,28 @@ impl Vm {
             .wait()
             .with_context(|| format!("cannot reap QEMU for {}", self.name))?;
         Ok(())
+    }
+}
+
+/// The hardware accelerator QEMU can use for a guest of this CPU type, if any. Acceleration only
+/// works for a guest of the host's own CPU type.
+fn host_acceleration(arch: Arch) -> Option<&'static str> {
+    if env::consts::ARCH != arch.name() {
+        return None;
+    }
+
+    match env::consts::OS {
+        "macos" => Some("hvf"),
+        "linux"
+            if OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+                .is_ok() =>
+        {
+            Some("kvm")
+        }
+        _ => None,
     }
 }
 
