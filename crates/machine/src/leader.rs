@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_mainframe::{MembershipChange, NodeId, Outcome, next_change, placement};
+use big_iron_mainframe::{MembershipChange, NodeId, Outcome, State, next_change, placement};
 
 use crate::consensus::{Consensus, ConsensusError};
 
@@ -22,53 +22,8 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
     loop {
         let state = Arc::clone(&changes.borrow_and_update());
         if consensus.is_leader() {
-            // Membership: the one change the policy names, if any. A failure is logged and
-            // nothing is remembered: the next wake asks again from the state as it then is,
-            // which also finishes a change of voters that was cut off half done.
-            match next_change(&state, node, &consensus.followers()) {
-                Some(MembershipChange::AddLearner(learner)) => {
-                    if let Some(record) = state.machine(learner) {
-                        let added = tokio::time::timeout(
-                            CALL_LIMIT,
-                            consensus.add_learner(learner, record.info.clone()),
-                        )
-                        .await;
-                        report("add a non-voting member", added);
-                    }
-                }
-
-                Some(MembershipChange::SetVoters(voters)) => {
-                    let set = tokio::time::timeout(CALL_LIMIT, consensus.set_voters(voters)).await;
-                    report("change the voters", set);
-                }
-
-                None => {}
-            }
-
-            // Placement: one command per unplaced app. The state may move on while they are
-            // proposed, so a rejection is expected now and then; the next wake decides again.
-            for command in placement::decide(&state) {
-                let description = command.to_string();
-                match tokio::time::timeout(CALL_LIMIT, consensus.propose(command)).await {
-                    Ok(Ok(Outcome::Applied)) => tracing::info!(%description, "placed a unit"),
-                    Ok(Ok(Outcome::Rejected { reason })) => {
-                        tracing::debug!(%description, %reason, "placement rejected");
-                    }
-
-                    Ok(Err(error)) => {
-                        tracing::warn!(%description, %error, "placement failed; trying again");
-                        break;
-                    }
-
-                    Err(_) => {
-                        tracing::warn!(
-                            %description,
-                            "placement did not finish in {CALL_LIMIT:?}; trying again"
-                        );
-                        break;
-                    }
-                }
-            }
+            change_membership(&consensus, node, &state).await;
+            place_unplaced_apps(&consensus, &state).await;
         }
 
         tokio::select! {
@@ -78,6 +33,59 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
                 }
             }
             () = tokio::time::sleep(WAKE_EVERY) => {}
+        }
+    }
+}
+
+/// Membership: the one change the policy names, if any. A failure is logged and nothing is
+/// remembered: the next wake asks again from the state as it then is, which also finishes a
+/// change of voters that was cut off half done.
+async fn change_membership(consensus: &Consensus, node: NodeId, state: &State) {
+    match next_change(state, node, &consensus.followers()) {
+        Some(MembershipChange::AddLearner(learner)) => {
+            if let Some(record) = state.machine(learner) {
+                let added = tokio::time::timeout(
+                    CALL_LIMIT,
+                    consensus.add_learner(learner, record.info.clone()),
+                )
+                .await;
+                report("add a non-voting member", added);
+            }
+        }
+
+        Some(MembershipChange::SetVoters(voters)) => {
+            let set = tokio::time::timeout(CALL_LIMIT, consensus.set_voters(voters)).await;
+            report("change the voters", set);
+        }
+
+        None => {}
+    }
+}
+
+/// Placement: one command per unplaced app. The state may move on while they are proposed, so a
+/// rejection is expected now and then; the next wake decides again. A failure or a proposal that
+/// runs out of time ends the step.
+async fn place_unplaced_apps(consensus: &Consensus, state: &State) {
+    for command in placement::decide(state) {
+        let description = command.to_string();
+        match tokio::time::timeout(CALL_LIMIT, consensus.propose(command)).await {
+            Ok(Ok(Outcome::Applied)) => tracing::info!(%description, "placed a unit"),
+            Ok(Ok(Outcome::Rejected { reason })) => {
+                tracing::debug!(%description, %reason, "placement rejected");
+            }
+
+            Ok(Err(error)) => {
+                tracing::warn!(%description, %error, "placement failed; trying again");
+                break;
+            }
+
+            Err(_) => {
+                tracing::warn!(
+                    %description,
+                    "placement did not finish in {CALL_LIMIT:?}; trying again"
+                );
+                break;
+            }
         }
     }
 }

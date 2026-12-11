@@ -214,17 +214,28 @@ fn deploy_app(root: &Path, formed: &Formed, progress: &mut Progress) -> Result<(
     Ok(())
 }
 
-/// Asks the app for `/` through `app_endpoint` every [`ANSWER_POLL_INTERVAL`] until it answers
-/// 200, then checks that the answer is the greeting from `placed_on`. While a unit compiles the
-/// answer is 502 or 503; a refused or cut connection, before a machine's listener is open, also
-/// only means "not yet". Fails once `limit` has passed.
+/// Waits until `app_endpoint` answers `/` with 200, then checks that the answer is the greeting
+/// from `placed_on`.
 fn wait_for_answer(app_endpoint: &AppEndpoint, placed_on: &str, limit: Duration) -> Result<()> {
     let machine = &app_endpoint.machine;
+    let answer = poll_until_ok(app_endpoint, limit)?;
+    if answer.body != APP_GREETING || answer.machine.as_deref() != Some(placed_on) {
+        bail!("{machine} answered / with {answer:?}, not {APP_GREETING:?} from {placed_on}");
+    }
+
+    Ok(())
+}
+
+/// Asks the app for `/` through `app_endpoint` every [`ANSWER_POLL_INTERVAL`] until it answers
+/// 200. While a unit compiles the answer is 502 or 503; a refused or cut connection, before a
+/// machine's listener is open, also only means "not yet". Fails once `limit` has passed.
+fn poll_until_ok(app_endpoint: &AppEndpoint, limit: Duration) -> Result<http::Answer> {
+    let machine = &app_endpoint.machine;
     let started = Instant::now();
-    let answer = loop {
+    loop {
         let last = http::get(app_endpoint.endpoint, "/");
         match &last {
-            Ok(answer) if answer.status == 200 => break last?,
+            Ok(answer) if answer.status == 200 => return last,
             Ok(answer) if answer.status != 502 && answer.status != 503 => {
                 bail!("{machine} answered / with {answer:?}");
             }
@@ -243,12 +254,7 @@ fn wait_for_answer(app_endpoint: &AppEndpoint, placed_on: &str, limit: Duration)
         }
 
         thread::sleep(ANSWER_POLL_INTERVAL);
-    };
-    if answer.body != APP_GREETING || answer.machine.as_deref() != Some(placed_on) {
-        bail!("{machine} answered / with {answer:?}, not {APP_GREETING:?} from {placed_on}");
     }
-
-    Ok(())
 }
 
 impl Progress {

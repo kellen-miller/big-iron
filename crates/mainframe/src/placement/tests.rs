@@ -1,26 +1,13 @@
-use std::collections::BTreeSet;
-
 use big_iron_identity::{Authority, PendingIdentity};
 
 use super::decide;
 use crate::app::{AppName, Component};
-use crate::state::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State};
+use crate::state::tests::{info, set};
+use crate::state::{Command, NodeId, OperatorGrant, Outcome, State};
 
 const FOUNDER: NodeId = 10;
 /// Seconds since the Unix epoch at which commissions are issued.
 const NOW: u64 = 1_800_000_000;
-
-fn info(name: &str) -> MachineInfo {
-    MachineInfo {
-        name: name.to_owned(),
-        address: "192.0.2.1:7443".parse().expect("address"),
-        arch: "aarch64".to_owned(),
-    }
-}
-
-fn set(nodes: &[NodeId]) -> BTreeSet<NodeId> {
-    nodes.iter().copied().collect()
-}
 
 fn name(text: &str) -> AppName {
     text.parse().expect("app name")

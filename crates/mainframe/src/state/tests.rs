@@ -13,7 +13,9 @@ const NOW: u64 = 1_800_000_000;
 /// How long a commission lasts in these tests.
 const LIFETIME: u64 = 900;
 
-fn info(name: &str) -> MachineInfo {
+/// A machine named `name`, of the CPU type `aarch64`, at an address that is never dialed. The
+/// tests of the other modules that need a machine use it too.
+pub(crate) fn info(name: &str) -> MachineInfo {
     MachineInfo {
         name: name.to_owned(),
         address: "192.0.2.1:7443".parse().expect("address"),
@@ -21,7 +23,8 @@ fn info(name: &str) -> MachineInfo {
     }
 }
 
-fn set(nodes: &[NodeId]) -> BTreeSet<NodeId> {
+/// The nodes as a set.
+pub(crate) fn set(nodes: &[NodeId]) -> BTreeSet<NodeId> {
     nodes.iter().copied().collect()
 }
 
