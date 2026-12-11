@@ -95,105 +95,17 @@ impl MachineConfig {
     /// single-valued setting, a malformed value or an IPv6 address. Also returns an error when
     /// no `bi.net` is given, and for the combinations [`MachineConfig::check`] refuses.
     pub fn from_kernel_command_line(text: &str) -> Result<MachineConfig, ConfigError> {
-        let mut name: Option<String> = None;
-        let mut advertise: Option<SocketAddr> = None;
-        let mut found = false;
-        let mut join: Option<JoinAddress> = None;
-        let mut operator: Option<OperatorGrant> = None;
-        let mut interfaces = Vec::new();
+        let mut settings = KernelSettings::default();
 
         for word in text
             .split_whitespace()
             .filter(|word| word.starts_with("bi."))
         {
-            let (key, value) = match word.split_once('=') {
-                Some((key, value)) => (key, Some(value)),
-                None => (word, None),
-            };
-            let repeated = || ConfigError::Repeated {
-                word: word.to_owned(),
-            };
-            let malformed = |reason: String| ConfigError::Malformed {
-                word: word.to_owned(),
-                reason,
-            };
-            let missing_value = || malformed("a value is required".to_owned());
-            match key {
-                "bi.name" => {
-                    let value = value
-                        .filter(|value| !value.is_empty())
-                        .ok_or_else(missing_value)?;
-                    if name.replace(value.to_owned()).is_some() {
-                        return Err(repeated());
-                    }
-                }
-
-                "bi.net" => {
-                    interfaces.push(parse_interface(word, value.ok_or_else(missing_value)?)?)
-                }
-                "bi.advertise" => {
-                    let address = parse_ipv4(word, value.ok_or_else(missing_value)?)?;
-                    if advertise
-                        .replace(SocketAddr::new(address, MACHINE_PORT))
-                        .is_some()
-                    {
-                        return Err(repeated());
-                    }
-                }
-
-                "bi.found" => {
-                    if value.is_some() {
-                        return Err(malformed("`bi.found` takes no value".to_owned()));
-                    }
-
-                    if found {
-                        return Err(repeated());
-                    }
-
-                    found = true;
-                }
-
-                "bi.join" => {
-                    let address = value
-                        .ok_or_else(missing_value)?
-                        .parse::<JoinAddress>()
-                        .map_err(|error| malformed(error.to_string()))?;
-                    if join.replace(address).is_some() {
-                        return Err(repeated());
-                    }
-                }
-
-                "bi.operator" => {
-                    let grant =
-                        parse_operator(value.ok_or_else(missing_value)?).map_err(malformed)?;
-                    if operator.replace(grant).is_some() {
-                        return Err(repeated());
-                    }
-                }
-
-                _ => {
-                    return Err(ConfigError::UnknownSetting {
-                        word: word.to_owned(),
-                    });
-                }
-            }
+            let setting = Setting::new(word);
+            settings.apply(&setting)?;
         }
 
-        if interfaces.is_empty() {
-            return Err(ConfigError::MissingNetwork);
-        }
-
-        let config = MachineConfig {
-            name: name.unwrap_or_else(|| DEFAULT_NAME.to_owned()),
-            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), MACHINE_PORT),
-            advertise,
-            found,
-            join,
-            operator,
-            interfaces,
-        };
-        config.check()?;
-        Ok(config)
+        settings.finish()
     }
 
     /// Reads settings from program arguments, for running outside a virtual machine. The first
@@ -256,53 +168,188 @@ impl MachineConfig {
     }
 }
 
+/// The `bi.` settings gathered so far from a kernel command line.
+#[derive(Default)]
+struct KernelSettings {
+    name: Option<String>,
+    advertise: Option<SocketAddr>,
+    found: bool,
+    join: Option<JoinAddress>,
+    operator: Option<OperatorGrant>,
+    interfaces: Vec<InterfaceConfig>,
+}
+
+impl KernelSettings {
+    /// Records one setting, routing it to the key's own rule.
+    fn apply(&mut self, setting: &Setting) -> Result<(), ConfigError> {
+        match setting.key {
+            "bi.name" => self.set_name(setting),
+            "bi.net" => self.add_interface(setting),
+            "bi.advertise" => self.set_advertise(setting),
+            "bi.found" => self.set_found(setting),
+            "bi.join" => self.set_join(setting),
+            "bi.operator" => self.set_operator(setting),
+            _ => Err(ConfigError::UnknownSetting {
+                word: setting.word.to_owned(),
+            }),
+        }
+    }
+
+    fn set_name(&mut self, setting: &Setting) -> Result<(), ConfigError> {
+        let value = setting.non_empty_value()?;
+        match self.name.replace(value.to_owned()) {
+            Some(_) => Err(setting.repeated()),
+            None => Ok(()),
+        }
+    }
+
+    fn add_interface(&mut self, setting: &Setting) -> Result<(), ConfigError> {
+        let interface = parse_interface(setting)?;
+        self.interfaces.push(interface);
+        Ok(())
+    }
+
+    fn set_advertise(&mut self, setting: &Setting) -> Result<(), ConfigError> {
+        let address = setting.parse_ipv4(setting.required_value()?)?;
+        match self
+            .advertise
+            .replace(SocketAddr::new(address, MACHINE_PORT))
+        {
+            Some(_) => Err(setting.repeated()),
+            None => Ok(()),
+        }
+    }
+
+    fn set_found(&mut self, setting: &Setting) -> Result<(), ConfigError> {
+        if setting.value.is_some() {
+            return Err(setting.malformed("`bi.found` takes no value"));
+        }
+
+        if self.found {
+            return Err(setting.repeated());
+        }
+
+        self.found = true;
+        Ok(())
+    }
+
+    fn set_join(&mut self, setting: &Setting) -> Result<(), ConfigError> {
+        let address = setting
+            .required_value()?
+            .parse::<JoinAddress>()
+            .map_err(|error| setting.malformed(error.to_string()))?;
+        match self.join.replace(address) {
+            Some(_) => Err(setting.repeated()),
+            None => Ok(()),
+        }
+    }
+
+    fn set_operator(&mut self, setting: &Setting) -> Result<(), ConfigError> {
+        let grant = parse_operator(setting.required_value()?)
+            .map_err(|reason| setting.malformed(reason))?;
+        match self.operator.replace(grant) {
+            Some(_) => Err(setting.repeated()),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks the settings that only make sense together and builds the configuration.
+    fn finish(self) -> Result<MachineConfig, ConfigError> {
+        if self.interfaces.is_empty() {
+            return Err(ConfigError::MissingNetwork);
+        }
+
+        let config = MachineConfig {
+            name: self.name.unwrap_or_else(|| DEFAULT_NAME.to_owned()),
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), MACHINE_PORT),
+            advertise: self.advertise,
+            found: self.found,
+            join: self.join,
+            operator: self.operator,
+            interfaces: self.interfaces,
+        };
+        config.check()?;
+        Ok(config)
+    }
+}
+
+/// One `bi.` word of a kernel command line, split into its key and optional value.
+struct Setting<'a> {
+    word: &'a str,
+    key: &'a str,
+    value: Option<&'a str>,
+}
+
+impl<'a> Setting<'a> {
+    fn new(word: &'a str) -> Self {
+        let (key, value) = match word.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (word, None),
+        };
+        Setting { word, key, value }
+    }
+
+    fn repeated(&self) -> ConfigError {
+        ConfigError::Repeated {
+            word: self.word.to_owned(),
+        }
+    }
+
+    fn malformed(&self, reason: impl Into<String>) -> ConfigError {
+        ConfigError::Malformed {
+            word: self.word.to_owned(),
+            reason: reason.into(),
+        }
+    }
+
+    fn required_value(&self) -> Result<&'a str, ConfigError> {
+        self.value
+            .ok_or_else(|| self.malformed("a value is required"))
+    }
+
+    fn non_empty_value(&self) -> Result<&'a str, ConfigError> {
+        self.value
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| self.malformed("a value is required"))
+    }
+
+    /// Parses an IP address, rejecting IPv6 with its own error.
+    fn parse_ipv4(&self, text: &str) -> Result<IpAddr, ConfigError> {
+        match text.parse::<IpAddr>() {
+            Ok(address @ IpAddr::V4(_)) => Ok(address),
+            Ok(IpAddr::V6(_)) => Err(ConfigError::Ipv6Unsupported {
+                word: self.word.to_owned(),
+            }),
+            Err(_) => Err(self.malformed("not an IP address")),
+        }
+    }
+}
+
 /// Parses `<hardware address>,<address>/<prefix length>[,<gateway>]` from one `bi.net` word.
-fn parse_interface(word: &str, value: &str) -> Result<InterfaceConfig, ConfigError> {
-    let malformed = |reason: &str| ConfigError::Malformed {
-        word: word.to_owned(),
-        reason: reason.to_owned(),
-    };
+fn parse_interface(setting: &Setting) -> Result<InterfaceConfig, ConfigError> {
+    let value = setting.required_value()?;
     let parts: Vec<&str> = value.split(',').collect();
     let (hardware_text, network_text, gateway_text) = match parts.as_slice() {
         [hardware, network] => (*hardware, *network, None),
         [hardware, network, gateway] => (*hardware, *network, Some(*gateway)),
         _ => {
-            return Err(malformed(
-                "expected <hardware address>,<address>/<prefix length>[,<gateway>]",
-            ));
+            return Err(setting
+                .malformed("expected <hardware address>,<address>/<prefix length>[,<gateway>]"));
         }
     };
 
-    let mut hardware_address = [0_u8; 6];
-    let octets: Vec<&str> = hardware_text.split(':').collect();
-    if octets.len() != hardware_address.len() {
-        return Err(malformed(
-            "a hardware address has six octets separated by `:`",
-        ));
-    }
-
-    for (byte, octet) in hardware_address.iter_mut().zip(octets) {
-        if octet.len() != 2 {
-            return Err(malformed(
-                "each hardware address octet is two hexadecimal digits",
-            ));
-        }
-
-        *byte = u8::from_str_radix(octet, 16)
-            .map_err(|_| malformed("each hardware address octet is two hexadecimal digits"))?;
-    }
-
+    let hardware_address = parse_hardware_address(setting, hardware_text)?;
     let (address_text, prefix_text) = network_text
         .split_once('/')
-        .ok_or_else(|| malformed("expected <address>/<prefix length>"))?;
-    let address = parse_ipv4(word, address_text)?;
+        .ok_or_else(|| setting.malformed("expected <address>/<prefix length>"))?;
+    let address = setting.parse_ipv4(address_text)?;
     let prefix_length = prefix_text
         .parse::<u8>()
         .ok()
         .filter(|prefix_length| *prefix_length <= 32)
-        .ok_or_else(|| malformed("the prefix length is a number from 0 to 32"))?;
+        .ok_or_else(|| setting.malformed("the prefix length is a number from 0 to 32"))?;
     let gateway = gateway_text
-        .map(|text| parse_ipv4(word, text))
+        .map(|text| setting.parse_ipv4(text))
         .transpose()?;
 
     Ok(InterfaceConfig {
@@ -311,20 +358,6 @@ fn parse_interface(word: &str, value: &str) -> Result<InterfaceConfig, ConfigErr
         prefix_length,
         gateway,
     })
-}
-
-/// Parses an IP address, rejecting IPv6 with its own error.
-fn parse_ipv4(word: &str, text: &str) -> Result<IpAddr, ConfigError> {
-    match text.parse::<IpAddr>() {
-        Ok(address @ IpAddr::V4(_)) => Ok(address),
-        Ok(IpAddr::V6(_)) => Err(ConfigError::Ipv6Unsupported {
-            word: word.to_owned(),
-        }),
-        Err(_) => Err(ConfigError::Malformed {
-            word: word.to_owned(),
-            reason: "not an IP address".to_owned(),
-        }),
-    }
 }
 
 /// Parses `<operator name>:<key fingerprint>`, the value of `bi.operator` and `--operator`. The
@@ -346,6 +379,27 @@ fn parse_operator(text: &str) -> Result<OperatorGrant, String> {
         name: name.to_owned(),
         key,
     })
+}
+
+/// Parses six colon-separated two-digit hexadecimal octets.
+fn parse_hardware_address(setting: &Setting, text: &str) -> Result<[u8; 6], ConfigError> {
+    const OCTET_REASON: &str = "each hardware address octet is two hexadecimal digits";
+
+    let mut hardware_address = [0_u8; 6];
+    let octets: Vec<&str> = text.split(':').collect();
+    if octets.len() != hardware_address.len() {
+        return Err(setting.malformed("a hardware address has six octets separated by `:`"));
+    }
+
+    for (byte, octet) in hardware_address.iter_mut().zip(octets) {
+        if octet.len() != 2 {
+            return Err(setting.malformed(OCTET_REASON));
+        }
+
+        *byte = u8::from_str_radix(octet, 16).map_err(|_| setting.malformed(OCTET_REASON))?;
+    }
+
+    Ok(hardware_address)
 }
 
 #[cfg(test)]

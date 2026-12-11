@@ -1,0 +1,150 @@
+//! The `bi` tool as the rig runs it: the way a person's script would, reading its JSON output.
+
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use super::JOIN_LIMIT;
+
+/// How often the rig asks for the status while it waits for a change.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The `bi mainframe status --json` output the rig reads. The rig reads `bi`'s output as a
+/// person's script would, so these mirror the JSON and not the program's types.
+#[derive(Debug, Deserialize)]
+pub(super) struct StatusView {
+    pub(super) machines: Vec<MachineView>,
+    pub(super) voters: Vec<u64>,
+    pub(super) apps: Vec<AppView>,
+    pub(super) leader: Option<String>,
+}
+
+/// One app in [`StatusView`].
+#[derive(Debug, Deserialize)]
+pub(super) struct AppView {
+    pub(super) name: String,
+    pub(super) placed_on: Option<String>,
+}
+
+/// One machine in [`StatusView`].
+#[derive(Debug, Deserialize)]
+pub(super) struct MachineView {
+    pub(super) node: u64,
+    pub(super) name: String,
+    pub(super) arch: String,
+    pub(super) status: String,
+}
+
+/// The `bi` binary run against one operator file, writing every invocation to `bi.log`.
+pub(super) struct Bi {
+    pub(super) program: PathBuf,
+    pub(super) config: PathBuf,
+    pub(super) log: PathBuf,
+}
+
+impl StatusView {
+    /// The machine `app` is placed on, when it is.
+    pub(super) fn placement(&self, app: &str) -> Option<&str> {
+        self.apps
+            .iter()
+            .find(|line| line.name == app)
+            .and_then(|line| line.placed_on.as_deref())
+    }
+}
+
+impl Bi {
+    /// Runs `bi --config <operator file> <args>`, appends the command and its whole output to
+    /// `bi.log`, and returns its standard output without surrounding white space.
+    pub(super) fn run(&self, args: &[&str]) -> Result<String> {
+        let output = Command::new(&self.program)
+            .arg("--config")
+            .arg(&self.config)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("cannot start {}", self.program.display()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        let mut entry = format!(
+            "$ {} --config {} {}\n",
+            self.program.display(),
+            self.config.display(),
+            args.join(" ")
+        );
+        writeln!(
+            entry,
+            "{}\nstdout:\n{stdout}stderr:\n{stderr}",
+            output.status
+        )?;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .and_then(|mut log| log.write_all(entry.as_bytes()))
+            .with_context(|| format!("cannot write {}", self.log.display()))?;
+
+        if !output.status.success() {
+            bail!(
+                "bi {} failed with {}: {}",
+                args.join(" "),
+                output.status,
+                stderr.trim()
+            );
+        }
+
+        Ok(stdout.trim().to_owned())
+    }
+
+    /// `bi mainframe status --json`, reaching the mainframe at `endpoints`.
+    pub(super) fn status(&self, endpoints: &[SocketAddr]) -> Result<StatusView> {
+        let endpoints: Vec<String> = endpoints.iter().map(ToString::to_string).collect();
+        let mut args = vec!["mainframe", "status", "--json"];
+        for endpoint in &endpoints {
+            args.extend(["--endpoint", endpoint]);
+        }
+
+        let json = self.run(&args)?;
+        serde_json::from_str(&json).with_context(|| format!("unreadable status: {json}"))
+    }
+
+    /// Asks for the status every [`STATUS_POLL_INTERVAL`] until `reached` holds, for at most
+    /// [`JOIN_LIMIT`]. A failed request only means "not yet".
+    pub(super) fn poll_status(
+        &self,
+        endpoints: &[SocketAddr],
+        goal: &str,
+        reached: impl Fn(&StatusView) -> bool,
+    ) -> Result<StatusView> {
+        let started = Instant::now();
+        loop {
+            let last = self.status(endpoints);
+            if let Ok(status) = &last
+                && reached(status)
+            {
+                return last;
+            }
+
+            if started.elapsed() >= JOIN_LIMIT {
+                let last = match last {
+                    Ok(status) => format!("{status:?}"),
+                    Err(error) => format!("{error:#}"),
+                };
+                bail!(
+                    "no {goal} after {} seconds; last status: {last}",
+                    JOIN_LIMIT.as_secs()
+                );
+            }
+
+            thread::sleep(STATUS_POLL_INTERVAL);
+        }
+    }
+}

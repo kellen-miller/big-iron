@@ -121,31 +121,8 @@ fn listen(listener: &UnixListener, stopping: &AtomicBool) {
         };
 
         next_id += 1;
-        let id = next_id;
-        // An accepted socket inherits non-blocking mode on some platforms; readers block.
-        let reader_stream = match stream
-            .set_nonblocking(false)
-            .and_then(|()| stream.try_clone())
-        {
-            Ok(reader_stream) => reader_stream,
-            Err(error) => {
-                eprintln!("hub: cannot set up connection {id}: {error}");
-                continue;
-            }
-        };
-        lock(&peers).push(Peer { id, stream });
-        let spawned = thread::Builder::new()
-            .name(format!("hub-reader-{id}"))
-            .spawn({
-                let peers = Arc::clone(&peers);
-                move || forward_frames(id, reader_stream, &peers)
-            });
-        match spawned {
-            Ok(reader) => readers.push(reader),
-            Err(error) => {
-                eprintln!("hub: cannot start a reader for connection {id}: {error}");
-                drop_peer(&mut lock(&peers), id);
-            }
+        if let Some(reader) = attach(stream, next_id, &peers) {
+            readers.push(reader);
         }
     }
 
@@ -157,6 +134,38 @@ fn listen(listener: &UnixListener, stopping: &AtomicBool) {
     for reader in readers {
         if reader.join().is_err() {
             eprintln!("hub: a reader thread panicked");
+        }
+    }
+}
+
+/// Adds an accepted connection to `peers` as connection `id` and starts its reader thread, which
+/// is returned. A connection that cannot be set up, or whose reader cannot start, is dropped and
+/// reported, and there is no reader.
+fn attach(stream: UnixStream, id: u64, peers: &Peers) -> Option<thread::JoinHandle<()>> {
+    // An accepted socket inherits non-blocking mode on some platforms; readers block.
+    let reader_stream = match stream
+        .set_nonblocking(false)
+        .and_then(|()| stream.try_clone())
+    {
+        Ok(reader_stream) => reader_stream,
+        Err(error) => {
+            eprintln!("hub: cannot set up connection {id}: {error}");
+            return None;
+        }
+    };
+    lock(peers).push(Peer { id, stream });
+    let spawned = thread::Builder::new()
+        .name(format!("hub-reader-{id}"))
+        .spawn({
+            let peers = Arc::clone(peers);
+            move || forward_frames(id, reader_stream, &peers)
+        });
+    match spawned {
+        Ok(reader) => Some(reader),
+        Err(error) => {
+            eprintln!("hub: cannot start a reader for connection {id}: {error}");
+            drop_peer(&mut lock(peers), id);
+            None
         }
     }
 }
