@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
@@ -35,42 +36,87 @@ use futures::stream::FuturesUnordered;
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::header::{HOST, HeaderValue};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use wasmtime::component::Accessor;
+use wasmtime::component::{Accessor, Instance, Linker};
 use wasmtime::{AsContextMut, Engine, Store};
 use wasmtime_wasi_http::WasiBody;
 use wasmtime_wasi_http::WasiHttpView;
 use wasmtime_wasi_http::handler::{Prepared, Proxy};
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 
+use crate::snapshot::capture_instance;
 use crate::{
-    EpochTicks, Restart, RestartReason, STATEFUL_MEMORY, STATEFUL_TURNS, STUCK_GRACE,
-    UNIT_DEADLINE, UnitBody, UnitError, UnitState, new_store, request_body_error,
+    CaptureError, Compiled, EpochTicks, Restart, RestartReason, STATEFUL_MEMORY, STATEFUL_TURNS,
+    STUCK_GRACE, UNIT_DEADLINE, UnitBody, UnitError, UnitState, compile_blocking, new_store,
+    request_body_error,
 };
 
 /// The restart feed, shared with [`Units`](crate::Units). Whoever asked for the feed last gets it.
 pub(crate) type Feed = Arc<Mutex<mpsc::UnboundedSender<(String, Restart)>>>;
 
+/// A stateful component compiled and linked, from which instances start.
+pub(crate) struct Build {
+    pub(crate) pre: ServicePre<UnitState>,
+    /// The bytes Wizer instrumented the component from, when it did, or why it could not. A unit
+    /// whose component Wizer refused runs the original and cannot be captured.
+    pub(crate) movable: Result<Arc<[u8]>, String>,
+}
+
+/// A fresh instance, before its driver takes it over.
+pub(crate) struct Started {
+    store: Store<UnitState>,
+    service: Service,
+    /// The instance behind `service`, which capturing it reads.
+    instance: Instance,
+    movable: Result<Arc<[u8]>, String>,
+    /// Entries the store's resource table held once the instance had started. A guest that holds
+    /// a handle to a resource of the host later has more, which a snapshot cannot carry.
+    handles: usize,
+    /// How many instances the unit had started by now, this one included.
+    number: u64,
+}
+
+/// What the driver is asked to do, in order with the requests.
+enum Work {
+    Serve(Job),
+    /// Captures the instance, now that every turn is taken and nothing is in flight. Only the
+    /// instance numbered `instance` is captured: a later one, which a restart started in
+    /// between, has lost the state the caller means.
+    Capture {
+        instance: u64,
+        reply: oneshot::Sender<Result<Vec<u8>, CaptureError>>,
+    },
+}
+
 /// One WASI 0.3 component and the instance serving it.
 pub(crate) struct Unit {
     app: String,
     engine: Engine,
+    linker: Linker<UnitState>,
     ticks: Arc<EpochTicks>,
-    /// The compiled component, from which every fresh instance starts.
-    pre: ServicePre<UnitState>,
+    /// The component the unit was deployed from, which every restart starts from.
+    deployed: Arc<[u8]>,
+    /// The deployed component, compiled. Ready from the start for a unit that was loaded; a unit
+    /// that was restored from a snapshot starts from that instead, and compiles this when it
+    /// first restarts, which most never do.
+    fresh: OnceCell<Arc<Build>>,
+    /// How many instances the unit has started.
+    started: AtomicU64,
     /// Closed when the component is unloaded or replaced.
     gone: Arc<Semaphore>,
-    /// [`STATEFUL_TURNS`] turns. A turn is held until the request has left [`Requests`].
-    turns: Arc<Semaphore>,
+    /// [`STATEFUL_TURNS`] turns. A turn is held until the request has left [`Requests`]. Taking
+    /// them all freezes the unit.
+    pub(crate) turns: Arc<Semaphore>,
     requests: Mutex<Requests>,
     /// Wakes the supervisor when what it waits for may have changed.
     changed: Notify,
-    /// Requests whose turn has come, for the driver. One queue serves every instance the unit has
-    /// over its life, so a request that arrives while the unit restarts waits for the new one.
-    jobs: mpsc::UnboundedSender<Job>,
-    queue: tokio::sync::Mutex<mpsc::UnboundedReceiver<Job>>,
+    /// Requests whose turn has come, and orders to capture, for the driver. One queue serves
+    /// every instance the unit has over its life, so a request that arrives while the unit
+    /// restarts waits for the new one.
+    jobs: mpsc::UnboundedSender<Work>,
+    queue: tokio::sync::Mutex<mpsc::UnboundedReceiver<Work>>,
     /// Why the unit could not start again, once it could not.
     dead: Mutex<Option<String>>,
     feed: Feed,
@@ -157,20 +203,25 @@ pub(crate) struct Turn {
 }
 
 impl Unit {
+    /// A unit with no instance yet. `fresh` is the deployed component compiled, if it is at hand.
     pub(crate) fn new(
         app: &str,
-        engine: Engine,
+        linker: Linker<UnitState>,
         ticks: Arc<EpochTicks>,
-        pre: ServicePre<UnitState>,
+        deployed: Arc<[u8]>,
+        fresh: Option<Arc<Build>>,
         gone: Arc<Semaphore>,
         feed: Feed,
     ) -> Unit {
         let (jobs, queue) = mpsc::unbounded_channel();
         Unit {
             app: app.to_owned(),
-            engine,
+            engine: linker.engine().clone(),
+            linker,
             ticks,
-            pre,
+            deployed,
+            fresh: OnceCell::new_with(fresh),
+            started: AtomicU64::new(0),
             gone,
             turns: Arc::new(Semaphore::new(STATEFUL_TURNS)),
             requests: Mutex::new(Requests::default()),
@@ -182,15 +233,64 @@ impl Unit {
         }
     }
 
-    /// A fresh store with a fresh instance of the component in it.
-    pub(crate) async fn instantiate(&self) -> Result<(Store<UnitState>, Service), UnitError> {
+    /// A fresh store with a fresh instance of `build` in it.
+    pub(crate) async fn instantiate(&self, build: &Build) -> Result<Started, UnitError> {
+        let invalid = |error: wasmtime::Error| UnitError::InvalidComponent(format!("{error:#}"));
         let mut store = new_store(&self.engine, &self.ticks, STATEFUL_MEMORY);
-        let service = self
+        let instance = build
             .pre
+            .instance_pre()
             .instantiate_async(&mut store)
             .await
-            .map_err(|error| UnitError::InvalidComponent(format!("{error:#}")))?;
-        Ok((store, service))
+            .map_err(invalid)?;
+        let service = Service::new(&mut store, &instance).map_err(invalid)?;
+        store.data_mut().limits.started();
+        let handles = store.data().table.len();
+        Ok(Started {
+            store,
+            service,
+            instance,
+            movable: build.movable.clone(),
+            handles,
+            number: self.started.fetch_add(1, Ordering::SeqCst) + 1,
+        })
+    }
+
+    /// A fresh instance of the deployed component, which is compiled first if that has not
+    /// happened yet.
+    async fn start_fresh(&self) -> Result<Started, UnitError> {
+        let build = self
+            .fresh
+            .get_or_try_init(|| async {
+                let compiled = compile_blocking(&self.engine, &self.linker, &self.deployed).await?;
+                match compiled {
+                    Compiled::Stateful(build) => Ok(Arc::new(build)),
+                    Compiled::Stateless(_) => Err(UnitError::InvalidComponent(
+                        "the deployed component is not stateful".to_owned(),
+                    )),
+                }
+            })
+            .await?;
+        self.instantiate(build).await
+    }
+
+    /// Captures the instance, which the driver does once every turn is taken: the caller holds
+    /// them all, so nothing is in flight and nothing new starts.
+    pub(crate) async fn capture(&self) -> Result<Vec<u8>, CaptureError> {
+        self.refuse_if_dead()
+            .map_err(|error| CaptureError::Host(error.to_string()))?;
+        let (reply, captured) = oneshot::channel();
+        let instance = self.started.load(Ordering::SeqCst);
+        self.jobs
+            .send(Work::Capture { instance, reply })
+            .map_err(|_| CaptureError::NotLoaded)?;
+        tokio::select! {
+            captured = captured => captured.unwrap_or_else(|_| {
+                Err(CaptureError::Host("the instance ended while it was captured".to_owned()))
+            }),
+            // Closed when the unit is unloaded, which ends its driver.
+            _ = self.gone.acquire() => Err(CaptureError::NotLoaded),
+        }
     }
 
     /// Waits for a turn and gives it, with [`UNIT_DEADLINE`] counting from now.
@@ -256,7 +356,7 @@ impl Unit {
     /// Hands a job to the driver, unless its request has already been failed.
     fn submit(&self, job: Job) -> bool {
         let requests = self.requests();
-        requests.by_id.contains_key(&job.id) && self.jobs.send(job).is_ok()
+        requests.by_id.contains_key(&job.id) && self.jobs.send(Work::Serve(job)).is_ok()
     }
 
     /// Changes request `id`, if it is still in flight. The request leaves flight, and its turn is
@@ -385,8 +485,8 @@ impl Unit {
                 .unwrap_or_else(PoisonError::into_inner)
                 .send((self.app.clone(), restart)),
         );
-        match self.instantiate().await {
-            Ok((store, service)) => Some(tokio::spawn(drive(Arc::clone(self), store, service))),
+        match self.start_fresh().await {
+            Ok(started) => Some(tokio::spawn(drive(Arc::clone(self), started))),
             Err(error) => {
                 let reason = format!("could not start again after {reason:?}: {error}");
                 *self.dead.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.clone());
@@ -521,32 +621,59 @@ impl Body for GuestBody {
     }
 }
 
-/// The driver: owns `store` and runs the requests of the unit's queue in it, side by side, until
-/// the store dies or the task is ended from outside. Returns why the store died.
-pub(crate) async fn drive(
-    unit: Arc<Unit>,
-    mut store: Store<UnitState>,
-    service: Service,
-) -> Restart {
+/// The driver: owns the instance's store and runs the requests of the unit's queue in it, side by
+/// side, until the store dies or the task is ended from outside. An order to capture takes the
+/// store out of `run_concurrent` for as long as the capture lasts. Returns why the store died.
+pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
+    let Started {
+        mut store,
+        service,
+        instance,
+        movable,
+        handles,
+        number,
+    } = started;
     let proxy = Proxy::P3(service);
     let mut queue = unit.queue.lock().await;
-    let ended = store
-        .run_concurrent(async |accessor| {
-            let mut serving = FuturesUnordered::new();
-            loop {
-                tokio::select! {
-                    Some(job) = queue.recv() => {
-                        // A request failed while it waited, by a restart, is not run.
-                        if unit.in_flight(job.id) {
-                            serving.push(serve(accessor, &proxy, &unit, job));
-                        }
+    let ended = loop {
+        let ended = store
+            .run_concurrent(async |accessor| {
+                let mut serving = FuturesUnordered::new();
+                loop {
+                    tokio::select! {
+                        Some(work) = queue.recv() => match work {
+                            Work::Serve(job) => {
+                                // A request failed while it waited, by a restart, is not run.
+                                if unit.in_flight(job.id) {
+                                    serving.push(serve(accessor, &proxy, &unit, job));
+                                }
+                            }
+                            // The caller holds every turn, so every request has ended: the
+                            // `serving` futures finish in the poll that gives their turn back.
+                            Work::Capture { instance, reply } => return Some((instance, reply)),
+                        },
+                        Some(()) = serving.next(), if !serving.is_empty() => {}
+                        else => return None,
                     }
-                    Some(()) = serving.next(), if !serving.is_empty() => {}
-                    else => return,
                 }
-            }
-        })
-        .await;
+            })
+            .await;
+
+        let (wanted, reply) = match ended {
+            Ok(Some(order)) => order,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        let captured = if wanted == number {
+            capture_instance(&mut store, instance, &movable, handles).await
+        } else {
+            Err(CaptureError::Host(
+                "the unit restarted before it was captured".to_owned(),
+            ))
+        };
+        // A caller that has gone has nothing to be told.
+        drop(reply.send(captured));
+    };
 
     let detail = match ended {
         Ok(()) => "the instance stopped serving".to_owned(),

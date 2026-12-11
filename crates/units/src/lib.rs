@@ -16,8 +16,12 @@
 //! A request is served in two steps. [`Units::admit`] waits at most [`ADMIT_LIMIT`] for a turn and
 //! [`Turn::handle`] runs the request, which has [`UNIT_DEADLINE`] from the turn to be answered. The
 //! caller does not need to know which kind a unit is.
+//!
+//! A unit can move between machines: [`Units::capture`] freezes it and returns a [`Snapshot`], and
+//! [`Units::restore`] starts a unit from one, with its state.
 
 mod limits;
+mod snapshot;
 mod stateful;
 mod stateless;
 
@@ -32,7 +36,7 @@ use http_body::Body;
 use http_body_util::LengthLimitError;
 use http_body_util::combinators::UnsyncBoxBody;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
@@ -42,8 +46,10 @@ use wasmtime_wasi_http::p3::bindings::ServicePre;
 use wasmtime_wasi_http::{
     RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
 };
+use wasmtime_wizer::Wizer;
 
 use limits::UnitLimits;
+pub use snapshot::{CaptureError, RestoreError, Snapshot, SnapshotError};
 
 /// Requests that may run in stateless units at once, across all of them.
 pub const UNIT_CONCURRENCY: usize = 4;
@@ -170,6 +176,9 @@ struct Loaded {
     /// still waiting for a turn.
     gone: Arc<Semaphore>,
     kind: Kind,
+    /// Every turn of the unit, while it is frozen: nothing is in flight and [`Units::admit`]
+    /// waits. The lock is held while the unit is captured.
+    frozen: tokio::sync::Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 enum Kind {
@@ -177,10 +186,38 @@ enum Kind {
     Stateful(Arc<stateful::Unit>),
 }
 
+impl Kind {
+    /// The semaphore a request holds one permit of from its turn until the guest's work on it has
+    /// ended, and how many permits there are.
+    fn turns(&self) -> (&Arc<Semaphore>, u32) {
+        let (turns, count) = match self {
+            Kind::Stateless(unit) => (&unit.turns, UNIT_CONCURRENCY),
+            Kind::Stateful(unit) => (&unit.turns, STATEFUL_TURNS),
+        };
+        (turns, u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    fn unit_kind(&self) -> UnitKind {
+        match self {
+            Kind::Stateless(_) => UnitKind::Stateless,
+            Kind::Stateful(_) => UnitKind::Stateful,
+        }
+    }
+}
+
 /// A component compiled and linked, not yet running.
 enum Compiled {
     Stateless(ProxyPre<UnitState>),
-    Stateful(ServicePre<UnitState>),
+    Stateful(stateful::Build),
+}
+
+impl Compiled {
+    fn kind(&self) -> UnitKind {
+        match self {
+            Compiled::Stateless(_) => UnitKind::Stateless,
+            Compiled::Stateful(_) => UnitKind::Stateful,
+        }
+    }
 }
 
 /// A request's place in a unit, from [`Units::admit`].
@@ -264,53 +301,97 @@ impl Units {
     /// the compiling thread fails.
     pub async fn load(&self, app: &str, component: &[u8]) -> Result<UnitKind, UnitError> {
         let digest: [u8; 32] = Sha256::digest(component).into();
-        let engine = self.engine.clone();
-        let linker = self.linker.clone();
-        let bytes = component.to_vec();
-
-        // Compiling takes seconds of CPU, so it runs on a blocking thread, never on an async
-        // worker.
-        let compiled = tokio::task::spawn_blocking(move || compile(&engine, &linker, &bytes))
-            .await
-            .map_err(|error| UnitError::Host(format!("the compiling thread failed: {error}")))??;
-
-        let gone = Arc::new(Semaphore::new(0));
-        let (kind, unit_kind) = match compiled {
-            Compiled::Stateless(pre) => {
-                let unit = stateless::Unit {
-                    engine: self.engine.clone(),
-                    ticks: Arc::clone(&self.ticks),
-                    pre,
-                };
-                (Kind::Stateless(Arc::new(unit)), UnitKind::Stateless)
-            }
-
-            Compiled::Stateful(pre) => {
-                let unit = Arc::new(stateful::Unit::new(
-                    app,
-                    self.engine.clone(),
-                    Arc::clone(&self.ticks),
-                    pre,
-                    Arc::clone(&gone),
-                    Arc::clone(&self.feed),
-                ));
-                let (store, service) = unit.instantiate().await?;
-                let driver = tokio::spawn(stateful::drive(Arc::clone(&unit), store, service));
-                tokio::spawn(stateful::supervise(Arc::clone(&unit), driver));
-                (Kind::Stateful(unit), UnitKind::Stateful)
-            }
-        };
+        let deployed: Arc<[u8]> = Arc::from(component);
+        let compiled = compile_blocking(&self.engine, &self.linker, &deployed).await?;
+        let (loaded, kind) = self
+            .start_unit(app, digest, deployed, compiled, false)
+            .await?;
 
         let replaced = self
             .components
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(app.to_owned(), Arc::new(Loaded { digest, gone, kind }));
+            .insert(app.to_owned(), loaded);
         if let Some(replaced) = replaced {
             replaced.gone.close();
         }
 
-        Ok(unit_kind)
+        Ok(kind)
+    }
+
+    /// Makes the unit for `compiled`, which is not under any app name yet. A stateful unit starts
+    /// its instance here, and its driver and supervisor with it, after everything that can fail.
+    /// `deployed` is the component the unit was deployed from. A restored unit, which starts from
+    /// a snapshot instead, is frozen from the start: every turn is taken.
+    async fn start_unit(
+        &self,
+        app: &str,
+        digest: [u8; 32],
+        deployed: Arc<[u8]>,
+        compiled: Compiled,
+        restoring: bool,
+    ) -> Result<(Arc<Loaded>, UnitKind), UnitError> {
+        let gone = Arc::new(Semaphore::new(0));
+        let (kind, started) = match compiled {
+            Compiled::Stateless(pre) => {
+                let unit = stateless::Unit {
+                    engine: self.engine.clone(),
+                    ticks: Arc::clone(&self.ticks),
+                    pre,
+                    turns: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
+                };
+                (Kind::Stateless(Arc::new(unit)), None)
+            }
+
+            Compiled::Stateful(build) => {
+                let build = Arc::new(build);
+                // A restored unit compiles the deployed component only when it restarts.
+                let fresh = (!restoring).then(|| Arc::clone(&build));
+                let unit = Arc::new(stateful::Unit::new(
+                    app,
+                    self.linker.clone(),
+                    Arc::clone(&self.ticks),
+                    deployed,
+                    fresh,
+                    Arc::clone(&gone),
+                    Arc::clone(&self.feed),
+                ));
+                let started = unit.instantiate(&build).await?;
+                (Kind::Stateful(unit), Some(started))
+            }
+        };
+
+        let frozen = if restoring {
+            let (turns, count) = kind.turns();
+            let every_turn = Arc::clone(turns)
+                .try_acquire_many_owned(count)
+                .map_err(|error| UnitError::Host(error.to_string()))?;
+            Some(every_turn)
+        } else {
+            None
+        };
+        if let (Kind::Stateful(unit), Some(started)) = (&kind, started) {
+            let driver = tokio::spawn(stateful::drive(Arc::clone(unit), started));
+            tokio::spawn(stateful::supervise(Arc::clone(unit), driver));
+        }
+
+        let unit_kind = kind.unit_kind();
+        let loaded = Loaded {
+            digest,
+            gone,
+            kind,
+            frozen: tokio::sync::Mutex::new(frozen),
+        };
+        Ok((Arc::new(loaded), unit_kind))
+    }
+
+    /// The unit loaded under `app`.
+    fn find(&self, app: &str) -> Option<Arc<Loaded>> {
+        self.components
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(app)
+            .map(Arc::clone)
     }
 
     /// Unloads the component loaded under `app`, if any. Requests waiting for a turn fail with
@@ -328,10 +409,7 @@ impl Units {
 
     /// Whether a component whose bytes have this SHA-256 digest is loaded under `app`.
     pub fn loaded(&self, app: &str, digest: &[u8; 32]) -> bool {
-        self.components
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(app)
+        self.find(app)
             .is_some_and(|loaded| loaded.digest == *digest)
     }
 
@@ -345,25 +423,25 @@ impl Units {
     /// replaced while the request waits, [`UnitError::InvalidComponent`] if a stateful unit could
     /// not start again after a restart, and [`UnitError::Host`] if the unit host failed.
     pub async fn admit(&self, app: &str) -> Result<Turn, UnitError> {
-        let loaded = self
-            .components
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(app)
-            .map(Arc::clone)
-            .ok_or(UnitError::NotLoaded)?;
+        let loaded = self.find(app).ok_or(UnitError::NotLoaded)?;
 
         let waiting = async {
             match &loaded.kind {
                 Kind::Stateless(unit) => {
-                    // The semaphore is never closed, so the only way not to get a place is to
-                    // wait for one.
+                    // The semaphores are never closed, so the only way not to get a turn or a
+                    // place is to wait for one. The unit's turn comes first, so that a frozen
+                    // unit's requests wait without holding a place other units could use.
+                    let turn = Arc::clone(&unit.turns)
+                        .acquire_owned()
+                        .await
+                        .map_err(|error| UnitError::Host(error.to_string()))?;
                     let place = Arc::clone(&self.places)
                         .acquire_owned()
                         .await
                         .map_err(|error| UnitError::Host(error.to_string()))?;
                     Ok(TurnKind::Stateless(stateless::Turn {
                         unit: Arc::clone(unit),
+                        turn,
                         place,
                         started: Instant::now(),
                     }))
@@ -445,14 +523,43 @@ impl Turn {
     }
 }
 
+/// Compiles `bytes` on a blocking thread, never on an async worker: it takes seconds of CPU.
+async fn compile_blocking(
+    engine: &Engine,
+    linker: &Linker<UnitState>,
+    bytes: &Arc<[u8]>,
+) -> Result<Compiled, UnitError> {
+    let engine = engine.clone();
+    let linker = linker.clone();
+    let bytes = Arc::clone(bytes);
+    tokio::task::spawn_blocking(move || compile(&engine, &linker, &bytes))
+        .await
+        .map_err(|error| UnitError::Host(format!("the compiling thread failed: {error}")))?
+}
+
 /// Compiles `bytes` and links it, and reads from its exports which kind of unit it is.
+///
+/// A stateful unit has to be capturable, which the component can only be if Wizer instruments it:
+/// that adds accessors for every memory and mutable global, at a cost of 3 to 4 % in speed. So
+/// the instrumented component is compiled and run. If Wizer refuses it, or what it makes does not
+/// compile, the original is compiled and run instead and the unit is not movable, for the reason
+/// Wizer gave. A stateless unit keeps no state to capture, and runs the original.
 fn compile(
     engine: &Engine,
     linker: &Linker<UnitState>,
-    bytes: &[u8],
+    bytes: &Arc<[u8]>,
 ) -> Result<Compiled, UnitError> {
     let invalid = |error: wasmtime::Error| UnitError::InvalidComponent(format!("{error:#}"));
-    let component = Component::from_binary(engine, bytes).map_err(invalid)?;
+    let instrumented = Wizer::new()
+        .instrument_component(bytes)
+        .and_then(|(_context, wasm)| Component::from_binary(engine, &wasm));
+    let (mut component, movable) = match instrumented {
+        Ok(component) => (component, Ok(Arc::clone(bytes))),
+        Err(refusal) => (
+            Component::from_binary(engine, bytes).map_err(invalid)?,
+            Err(format!("{refusal:#}")),
+        ),
+    };
     let component_type = component.component_type();
     let exports: Vec<&str> = component_type
         .exports(engine)
@@ -468,12 +575,20 @@ fn compile(
         ));
     }
 
-    let pre = linker.instantiate_pre(&component).map_err(invalid)?;
     if stateful {
-        Ok(Compiled::Stateful(ServicePre::new(pre).map_err(invalid)?))
-    } else {
-        Ok(Compiled::Stateless(ProxyPre::new(pre).map_err(invalid)?))
+        let pre = linker.instantiate_pre(&component).map_err(invalid)?;
+        return Ok(Compiled::Stateful(stateful::Build {
+            pre: ServicePre::new(pre).map_err(invalid)?,
+            movable,
+        }));
     }
+
+    if movable.is_ok() {
+        component = Component::from_binary(engine, bytes).map_err(invalid)?;
+    }
+
+    let pre = linker.instantiate_pre(&component).map_err(invalid)?;
+    Ok(Compiled::Stateless(ProxyPre::new(pre).map_err(invalid)?))
 }
 
 /// A store for one instance with no files, environment, arguments or network, capped at

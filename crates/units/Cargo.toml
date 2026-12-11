@@ -17,6 +17,7 @@ tokio = { workspace = true, features = ["sync"] }
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 wasmtime-wasi-http.workspace = true
+wasmtime-wizer.workspace = true
 
 [dev-dependencies]
 http-body-util = { workspace = true, features = ["channel"] }

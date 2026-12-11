@@ -66,6 +66,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 wasmtime = "=51.0.1"
 wasmtime-wasi = "=51.0.1"
 wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2", "p3", "component-model-async"] }
+# Freezes a running component into a new component with its memory and globals baked in, which is
+# how a stateful unit moves between machines.
+wasmtime-wizer = { version = "=51.0.1", features = ["wasmtime", "component-model"] }
 x509-parser = "0.18"
 
 # Mirrors research/experiments/ci-policy/lints.toml so plain `cargo clippy`

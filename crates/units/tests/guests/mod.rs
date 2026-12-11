@@ -17,14 +17,17 @@ struct Guest {
     package: &'static str,
     /// The Rust target the guest is built for: the WASI version it speaks.
     target: &'static str,
+    /// Bytes the guest's linear memory declares as its largest size, if it declares one.
+    max_memory: Option<u32>,
 }
 
-const GUESTS: [Guest; 4] = [
+const GUESTS: [Guest; 5] = [
     // The demo app, which keeps no state.
     Guest {
         name: "hello",
         package: "../../apps/hello",
         target: "wasm32-wasip2",
+        max_memory: None,
     },
     // Computes forever, grows past its memory limit, crashes halfway through a body and tries to
     // call out.
@@ -32,18 +35,28 @@ const GUESTS: [Guest; 4] = [
         name: "misbehave",
         package: "tests/guests/misbehave",
         target: "wasm32-wasip2",
+        max_memory: None,
     },
     // The demo app that counts across requests.
     Guest {
         name: "counter",
         package: "../../apps/counter",
         target: "wasm32-wasip3",
+        max_memory: None,
     },
     // Counts, and crashes, hangs, computes, grows and holds a handle on request.
     Guest {
         name: "stateful",
         package: "tests/guests/stateful",
         target: "wasm32-wasip3",
+        max_memory: None,
+    },
+    // The same guest, linked with a 16 MiB maximum for its memory.
+    Guest {
+        name: "bounded",
+        package: "tests/guests/stateful",
+        target: "wasm32-wasip3",
+        max_memory: Some(16 * 1024 * 1024),
     },
 ];
 
@@ -60,28 +73,54 @@ pub(crate) fn component(name: &str) -> Arc<[u8]> {
         .find(|guest| guest.name == name)
         .unwrap_or_else(|| panic!("no guest is called {name}"));
     let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::clone(
-        built.entry(guest.name).or_insert_with(|| {
-            build(&crate_dir.join(guest.package), guest.name, guest.target).into()
-        }),
+        built
+            .entry(guest.name)
+            .or_insert_with(|| build(guest).into()),
     )
 }
 
-/// Builds a guest package for `target` and reads its component.
-fn build(package: &Path, name: &str, target: &str) -> Vec<u8> {
-    // The outer build's flags and target directory must not leak into the guest's build.
-    let status = Command::new("cargo")
+/// Builds a guest package for its target and reads its component.
+fn build(guest: &Guest) -> Vec<u8> {
+    let name = guest.name;
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join(guest.package);
+    let target = guest.target;
+    // A guest linked with a memory maximum builds on its own, in a directory of its own.
+    let target_dir = package.join(format!("target/{name}"));
+    let mut cargo = Command::new("cargo");
+    cargo
         .args(["build", "--release", "--locked", "--target", target])
         .arg("--manifest-path")
-        .arg(package.join("Cargo.toml"))
+        .arg(package.join("Cargo.toml"));
+    if let Some(max_memory) = guest.max_memory {
+        cargo
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .arg("--config")
+            .arg(format!(
+                "target.{target}.rustflags=[\"-C\", \"link-arg=--max-memory={max_memory}\"]"
+            ));
+    }
+
+    // The outer build's flags and target directory must not leak into the guest's build.
+    let status = cargo
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_TARGET_DIR")
         .status()
         .unwrap_or_else(|error| panic!("starting cargo to build {name}: {error}"));
     assert!(status.success(), "building {name} failed with {status}");
-    let wasm = package.join(format!("target/{target}/release/{name}.wasm"));
+    let output = if guest.max_memory.is_some() {
+        target_dir
+    } else {
+        package.join("target")
+    };
+    // The package's directory is named after its binary.
+    let binary = package
+        .file_name()
+        .and_then(|binary| binary.to_str())
+        .unwrap_or(name);
+    let wasm = output.join(format!("{target}/release/{binary}.wasm"));
     std::fs::read(&wasm).unwrap_or_else(|error| panic!("reading {}: {error}", wasm.display()))
 }
 

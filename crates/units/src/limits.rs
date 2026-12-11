@@ -23,6 +23,21 @@ pub(crate) struct UnitLimits {
     memory: usize,
     /// Set once a growth was refused for lack of room under the cap.
     refused: bool,
+    /// Every linear memory the store holds. The limiter is not told which memory it is asked
+    /// about. All memories are created while the instance starts, and a new memory starts from
+    /// nothing, so a request from nothing before [`UnitLimits::started`] is for a new memory, and
+    /// every other one for the growth of a memory of that size and maximum. Two memories that
+    /// agree on both are interchangeable.
+    memories: Vec<Memory>,
+    started: bool,
+}
+
+/// One linear memory, as the limiter sees it.
+struct Memory {
+    /// Bytes now.
+    size: usize,
+    /// Bytes the memory declares as its largest size, if it declares one.
+    maximum: Option<usize>,
 }
 
 impl UnitLimits {
@@ -31,6 +46,8 @@ impl UnitLimits {
             cap,
             memory: 0,
             refused: false,
+            memories: Vec::new(),
+            started: false,
         }
     }
 
@@ -38,6 +55,23 @@ impl UnitLimits {
     /// memory it needs usually crashes, so this is how a crash is told from running out of memory.
     pub(crate) fn refused(&self) -> bool {
         self.refused
+    }
+
+    /// Marks the instance as started: every memory it has exists now.
+    pub(crate) fn started(&mut self) {
+        self.started = true;
+    }
+
+    /// Whether every linear memory could grow by `bytes` right now, each within its own maximum
+    /// and all of them together within the cap.
+    pub(crate) fn can_grow_each(&self, bytes: usize) -> bool {
+        let together = self.memories.len().saturating_mul(bytes);
+        self.memory.saturating_add(together) <= self.cap
+            && self.memories.iter().all(|memory| {
+                memory
+                    .maximum
+                    .is_none_or(|maximum| memory.size.saturating_add(bytes) <= maximum)
+            })
     }
 }
 
@@ -60,6 +94,21 @@ impl ResourceLimiter for UnitLimits {
         }
 
         self.memory = memory;
+        if self.started || current > 0 {
+            if let Some(grown) = self
+                .memories
+                .iter_mut()
+                .find(|known| known.size == current && known.maximum == maximum)
+            {
+                grown.size = desired;
+            }
+        } else {
+            self.memories.push(Memory {
+                size: desired,
+                maximum,
+            });
+        }
+
         Ok(true)
     }
 
