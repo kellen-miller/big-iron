@@ -190,7 +190,10 @@ impl Vm {
                         .with_context(|| format!("cannot read {}", self.log.display()));
                 }
             };
-            if let Some(line) = console.lines().find(|line| line.contains(needle)) {
+            // Only whole lines count. The log is read while the machine is still writing it, so
+            // its last line can be cut short, and a caller would get a line without its end.
+            let whole_lines = console.rfind('\n').map_or("", |end| &console[..end]);
+            if let Some(line) = whole_lines.lines().find(|line| line.contains(needle)) {
                 return Ok(line.trim_end().to_owned());
             }
 
