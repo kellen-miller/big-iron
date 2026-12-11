@@ -9,6 +9,7 @@ pub mod consensus;
 mod ingress;
 mod join;
 mod leader;
+pub mod local;
 pub mod machine;
 mod operator;
 pub mod transport;

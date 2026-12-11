@@ -19,6 +19,7 @@ use crate::config::{ConfigError, MachineConfig};
 use crate::consensus::{Consensus, ConsensusError};
 use crate::ingress::Ingress;
 pub use crate::join::JoinError;
+use crate::local::Local;
 use crate::transport::{BoundListener, Listener, Peers, RouteTable, Services, TransportError};
 use crate::{ingress, join, leader, operator};
 
@@ -81,6 +82,8 @@ pub struct Machine {
     listener: Listener,
     duties: JoinHandle<()>,
     ingress: JoinHandle<()>,
+    /// Loads, adopts, resumes and unloads the units placed here.
+    reconciler: JoinHandle<()>,
     /// Logs the restarts of stateful units and tells the mainframe.
     restarts: JoinHandle<()>,
 }
@@ -188,11 +191,13 @@ impl Machine {
         }
     }
 
-    /// Stops the ingress, which closes every app's port, the leader duties and the report of unit
-    /// restarts, closes the listener with every connection, and stops consensus.
+    /// Stops the ingress, which closes every app's port, the reconciler of units, the leader
+    /// duties and the report of unit restarts, closes the listener with every connection, and
+    /// stops consensus.
     pub async fn stop(self) {
         for (task, handle) in [
             ("ingress", self.ingress),
+            ("reconciler", self.reconciler),
             ("leader duties", self.duties),
             ("unit restarts", self.restarts),
         ] {
@@ -250,7 +255,7 @@ impl Prepared {
 
         // 2. The engine that runs units, with nothing loaded yet. Restarts of stateful units
         //    queue in `restarts` until step 7 starts the task that reports them.
-        let units = Units::start()?;
+        let units = Arc::new(Units::start()?);
         let restarts = units.restarts();
 
         // 3. Consensus, empty until it is initialized or the leader adds this machine. Its
@@ -259,12 +264,14 @@ impl Prepared {
         let consensus = Arc::new(Consensus::start(node, info.clone(), Arc::clone(&peers)).await?);
         let name = HeaderValue::from_str(&info.name)
             .map_err(|_| ConfigError::Details(InvalidInfo::Name))?;
+        let (local, reconciler) = Local::new(node, Arc::clone(&units), consensus.state());
         let ingress = Arc::new(Ingress::new(
             node,
             name,
             units,
             Arc::clone(&consensus),
             peers,
+            local,
         ));
 
         // 4. Accepting connections, with the complete route table: `/unit/` for machines and the
@@ -305,9 +312,11 @@ impl Prepared {
         // 6. The leader duties, which act only while this machine leads.
         let duties = tokio::spawn(leader::run(Arc::clone(&consensus), node));
 
-        // 7. The ingress: a listener on every app's port, the units placed here loaded, and
-        //    requests answered here or passed to the machine that has the unit. Beside it, the
-        //    task that logs every restart of a stateful unit and tells the mainframe.
+        // 7. The reconciler, which loads and unloads the units placed here; the ingress, a
+        //    listener on every app's port, whose requests are answered here or passed to the
+        //    machine that has the unit; and the task that logs every restart of a stateful unit
+        //    and tells the mainframe.
+        let reconciler = tokio::spawn(reconciler.run());
         let restarts = tokio::spawn(ingress::report_restarts(Arc::clone(&ingress), restarts));
         let ingress = tokio::spawn(ingress::run(ingress, listen_ip));
 
@@ -319,6 +328,7 @@ impl Prepared {
             listener,
             duties,
             ingress,
+            reconciler,
             restarts,
         })
     }
@@ -351,6 +361,7 @@ mod tests {
     use super::services;
     use crate::consensus::Consensus;
     use crate::ingress::Ingress;
+    use crate::local::Local;
     use crate::transport::{Access, Peers};
 
     /// The security rule, on the real table: `JoinService/Join` is the only entry open to anyone,
@@ -381,12 +392,15 @@ mod tests {
                 .await
                 .expect("consensus"),
         );
+        let units = Arc::new(Units::start().expect("units"));
+        let (local, _reconciler) = Local::new(1, Arc::clone(&units), consensus.state());
         let ingress = Arc::new(Ingress::new(
             1,
             HeaderValue::from_static("one"),
-            Units::start().expect("units"),
+            units,
             Arc::clone(&consensus),
             peers,
+            local,
         ));
 
         let unit = ingress.route();

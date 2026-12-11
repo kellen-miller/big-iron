@@ -24,7 +24,7 @@ use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{ConnectRpcService, DeadlinePolicy, Limits, Protocol, Router, ServiceRegister};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes, Incoming};
 use hyper::client::conn::http2::SendRequest;
 use hyper::header::{
     CONNECTION, CONTENT_TYPE, HeaderName, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
@@ -665,19 +665,23 @@ impl Peers {
     /// `Unreachable` if it cannot connect, the connection breaks or `limit` passes before the
     /// response begins; `WrongMachine` if the machine at the address is not `to.node`; `Encode`
     /// if `path` does not make a URI.
-    pub async fn forward(
+    pub async fn forward<B>(
         &self,
         to: &Peer,
         path: &str,
-        request: Request<Incoming>,
+        request: Request<B>,
         limit: Duration,
-    ) -> Result<Response<ResponseBody>, TransportError> {
+    ) -> Result<Response<ResponseBody>, TransportError>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BodyError>,
+    {
         let (mut parts, body) = request.into_parts();
         parts.uri = format!("https://{SERVER_NAME}{path}").parse().map_err(
             |error: hyper::http::uri::InvalidUri| TransportError::Encode(error.to_string()),
         )?;
         strip_hop_by_hop(&mut parts.headers);
-        let request = Request::from_parts(parts, body.map_err(BodyError::from).boxed_unsync());
+        let request = Request::from_parts(parts, body.map_err(Into::into).boxed_unsync());
         let exchange = async {
             let mut sender = self.connection(to).await?;
             sender.send_request(request).await.map_err(|error| {
