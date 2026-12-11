@@ -13,6 +13,7 @@ use big_iron::transport::{
 use big_iron_identity::{Authority, Identity, PendingIdentity, Role, SERVER_NAME, join_tls};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
+use hyper::client::conn::http2::SendRequest;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
@@ -44,6 +45,21 @@ fn echo_route(path: &str, access: Access) -> Route {
     })
 }
 
+/// A fresh HTTP/2 connection made with `tls`.
+async fn connect(
+    tls: Arc<ClientConfig>,
+    address: SocketAddr,
+) -> TestResult<SendRequest<Full<Bytes>>> {
+    let tcp = TcpStream::connect(address).await?;
+    let tls = TlsConnector::from(tls)
+        .connect(ServerName::try_from(SERVER_NAME)?, tcp)
+        .await?;
+    let (sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
+    tokio::spawn(connection);
+    Ok(sender)
+}
+
 /// One request on a fresh connection made with `tls`. Fails if the connection cannot be made
 /// or the server drops it.
 async fn call(
@@ -53,13 +69,7 @@ async fn call(
     body: Vec<u8>,
 ) -> TestResult<(StatusCode, String)> {
     let exchange = async {
-        let tcp = TcpStream::connect(address).await?;
-        let tls = TlsConnector::from(tls)
-            .connect(ServerName::try_from(SERVER_NAME)?, tcp)
-            .await?;
-        let (mut sender, connection) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
-        tokio::spawn(connection);
+        let mut sender = connect(tls, address).await?;
         let request = Request::post(format!("https://{SERVER_NAME}{path}"))
             .body(Full::new(Bytes::from(body)))?;
         let response = sender.send_request(request).await?;

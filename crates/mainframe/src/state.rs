@@ -265,6 +265,24 @@ pub struct State {
     placements: BTreeMap<AppName, NodeId>,
 }
 
+/// Checks what a deploy asks for without the state: the port is one apps may take and the
+/// component of `size` bytes is neither empty nor over [`COMPONENT_LIMIT`].
+fn check_app_request(port: u16, size: usize) -> Result<(), &'static str> {
+    if port < FIRST_APP_PORT || port == MAINFRAME_PORT {
+        return Err("an app port must be 1024 or above and not 7443");
+    }
+
+    if size == 0 {
+        return Err("the component is empty");
+    }
+
+    if size > COMPONENT_LIMIT {
+        return Err("the component is larger than 16 MiB");
+    }
+
+    Ok(())
+}
+
 impl State {
     /// Applies one command. The result depends only on the state and the command: no clock, no
     /// randomness. A rejected command changes nothing.
@@ -275,31 +293,7 @@ impl State {
                 founder,
                 info,
                 operator,
-            } => {
-                if self.authority.is_some() {
-                    return Outcome::rejected("the mainframe is already founded");
-                }
-
-                if let Err(invalid) = info.validate() {
-                    return Outcome::rejected(&invalid.to_string());
-                }
-
-                if !is_operator_name(&operator.name) {
-                    return Outcome::rejected(
-                        "an operator name must be 1 to 64 ASCII letters, digits, '-' or '_'",
-                    );
-                }
-
-                self.authority = Some(authority.clone());
-                self.register(*founder, info.clone());
-                self.admissions.insert(
-                    operator.key,
-                    Claim::Operator {
-                        name: operator.name.clone(),
-                    },
-                );
-                Outcome::Applied
-            }
+            } => self.found(authority, *founder, info, operator),
 
             _ if self.authority.is_none() => Outcome::rejected("the mainframe is not founded yet"),
             Command::Commission {
@@ -321,6 +315,40 @@ impl State {
             } => self.deploy(name, *port, component),
             Command::PlaceUnit { app, node } => self.place(app, *node),
         }
+    }
+
+    /// Founds the mainframe: records its authority, registers the founder and admits the
+    /// operator's key. Rejected when the mainframe is already founded or a name is invalid.
+    fn found(
+        &mut self,
+        authority: &Authority,
+        founder: NodeId,
+        info: &MachineInfo,
+        operator: &OperatorGrant,
+    ) -> Outcome {
+        if self.authority.is_some() {
+            return Outcome::rejected("the mainframe is already founded");
+        }
+
+        if let Err(invalid) = info.validate() {
+            return Outcome::rejected(&invalid.to_string());
+        }
+
+        if !is_operator_name(&operator.name) {
+            return Outcome::rejected(
+                "an operator name must be 1 to 64 ASCII letters, digits, '-' or '_'",
+            );
+        }
+
+        self.authority = Some(authority.clone());
+        self.register(founder, info.clone());
+        self.admissions.insert(
+            operator.key,
+            Claim::Operator {
+                name: operator.name.clone(),
+            },
+        );
+        Outcome::Applied
     }
 
     /// Implements `MarkDown(m)` of `specs/Placement.tla`, the effect `Detect` and `Suspect`
@@ -345,17 +373,9 @@ impl State {
     /// changing its port is not supported. The components of all apps, as they would be after
     /// this deploy, must fit in [`APPS_BUDGET`].
     fn deploy(&mut self, name: &AppName, port: u16, component: &Component) -> Outcome {
-        if port < FIRST_APP_PORT || port == MAINFRAME_PORT {
-            return Outcome::rejected("an app port must be 1024 or above and not 7443");
-        }
-
         let size = component.bytes().len();
-        if size == 0 {
-            return Outcome::rejected("the component is empty");
-        }
-
-        if size > COMPONENT_LIMIT {
-            return Outcome::rejected("the component is larger than 16 MiB");
+        if let Err(reason) = check_app_request(port, size) {
+            return Outcome::rejected(reason);
         }
 
         if self
@@ -639,4 +659,4 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -251,24 +251,7 @@ impl Ingress {
 
             Err(UnitError::Busy) => unavailable("machine is busy\n"),
             Err(UnitError::NotLoaded) => unavailable("unit is starting\n"),
-            Err(error) => {
-                tracing::warn!(%app, %error, "the unit did not answer");
-                match error {
-                    UnitError::Trapped(_) => {
-                        plain(StatusCode::INTERNAL_SERVER_ERROR, "unit crashed\n")
-                    }
-
-                    UnitError::DeadlineExceeded => {
-                        plain(StatusCode::GATEWAY_TIMEOUT, "unit missed its deadline\n")
-                    }
-
-                    UnitError::InvalidRequest(_) => plain(
-                        StatusCode::BAD_REQUEST,
-                        "the request cannot be handed to the unit\n",
-                    ),
-                    _ => plain(StatusCode::INTERNAL_SERVER_ERROR, "unit failed to answer\n"),
-                }
-            }
+            Err(error) => unit_failure(app, &error),
         }
     }
 
@@ -309,9 +292,43 @@ pub(crate) async fn run(ingress: Arc<Ingress>, ip: IpAddr) {
 impl Local {
     /// Brings this machine in line with `state`.
     fn align(&mut self, ingress: &Arc<Ingress>, state: &State, ip: IpAddr) {
-        // 1. A listener on every app's port. A port that cannot be bound, for example because
-        //    another machine on the same computer has it, is warned about once and tried again
-        //    at the next alignment. An app keeps its port for as long as it exists.
+        // 1. A listener on every app's port.
+        self.listen_for_apps(ingress, state, ip);
+
+        // 2. Close the listeners of apps that no longer exist.
+        self.listeners.retain(|app, accepting| {
+            let exists = state.app(app).is_some();
+            if !exists {
+                accepting.abort();
+            }
+
+            exists
+        });
+        self.refused.retain(|app| state.app(app).is_some());
+
+        // 3. Load every unit placed here whose component is not loaded.
+        self.load_placed_units(ingress, state);
+
+        // 4. Unload the units of apps not placed here, and give up their loads.
+        let node = ingress.node;
+        self.held.retain(|app| {
+            if state.placement(app) == Some(node) {
+                return true;
+            }
+
+            if let Some(load) = self.loads.remove(app) {
+                load.task.abort();
+            }
+
+            ingress.units.unload(app.as_str());
+            false
+        });
+    }
+
+    /// Opens a listener on the port of every app that has none. A port that cannot be bound, for
+    /// example because another machine on the same computer has it, is warned about once and
+    /// tried again at the next alignment. An app keeps its port for as long as it exists.
+    fn listen_for_apps(&mut self, ingress: &Arc<Ingress>, state: &State, ip: IpAddr) {
         for (app, record) in state.apps() {
             if self.listeners.contains_key(app) {
                 continue;
@@ -340,21 +357,12 @@ impl Local {
                 }
             }
         }
+    }
 
-        // 2. Close the listeners of apps that no longer exist.
-        self.listeners.retain(|app, accepting| {
-            let exists = state.app(app).is_some();
-            if !exists {
-                accepting.abort();
-            }
-
-            exists
-        });
-        self.refused.retain(|app| state.app(app).is_some());
-
-        // 3. Load every unit placed here whose component is not loaded, unless that component's
-        //    load is under way or failed. A failure is forgotten once the state names another
-        //    component, or places the app elsewhere.
+    /// Starts loading every unit placed here whose component is not loaded, unless that
+    /// component's load is under way or failed. A failure is forgotten once the state names
+    /// another component, or places the app elsewhere.
+    fn load_placed_units(&mut self, ingress: &Arc<Ingress>, state: &State) {
         let node = ingress.node;
         ingress.failed().retain(|app, failed| {
             state.placement(app) == Some(node)
@@ -391,20 +399,6 @@ impl Local {
             });
             self.loads.insert(app.clone(), Load { digest, task });
         }
-
-        // 4. Unload the units of apps not placed here, and give up their loads.
-        self.held.retain(|app| {
-            if state.placement(app) == Some(node) {
-                return true;
-            }
-
-            if let Some(load) = self.loads.remove(app) {
-                load.task.abort();
-            }
-
-            ingress.units.unload(app.as_str());
-            false
-        });
     }
 
     /// Records how the load of `digest` for `app` ended. Only the load still wanted can fail:
@@ -435,6 +429,24 @@ impl Local {
 
             Err(_) => {}
         }
+    }
+}
+
+/// Logs that `app`'s unit did not answer and gives the response that says why, by the kind of
+/// failure.
+fn unit_failure(app: &AppName, error: &UnitError) -> Response<ResponseBody> {
+    tracing::warn!(%app, %error, "the unit did not answer");
+    match error {
+        UnitError::Trapped(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "unit crashed\n"),
+        UnitError::DeadlineExceeded => {
+            plain(StatusCode::GATEWAY_TIMEOUT, "unit missed its deadline\n")
+        }
+
+        UnitError::InvalidRequest(_) => plain(
+            StatusCode::BAD_REQUEST,
+            "the request cannot be handed to the unit\n",
+        ),
+        _ => plain(StatusCode::INTERNAL_SERVER_ERROR, "unit failed to answer\n"),
     }
 }
 

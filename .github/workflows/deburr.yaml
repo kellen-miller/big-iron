@@ -22,5 +22,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # The gate: a pull request may not add a function over the complexity limit, make one that
+      # is over it worse, or add copied code. With no comparison there is no evidence, so that
+      # fails too.
+      #
+      # The pin is a commit of Deburr that is not released yet: it adds the gate and stops
+      # counting the Rust `?` operator as a branch. Move the pin to the release that has both.
       - name: Audit against the base commit
-        uses: kellen-miller/deburr@6a68781e1eab21771d20024496b72689fb20be1f # v1.2.0
+        uses: kellen-miller/deburr@790de558ba82648e7b04c9d6bc53f1b562e43d69 # feat/fail-on-worse
+        with:
+          fail-on-worse: true

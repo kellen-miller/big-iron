@@ -115,6 +115,12 @@ struct FirstReplication {
 /// clears its own record of it during an election, which is not a loss of contact.
 type LastContact = Mutex<Option<InstantOf<TypeConfig>>>;
 
+/// How one try of a proposal ended: with the answer to give, or with a reason to try again.
+enum Attempt {
+    Answered(Result<Outcome, ConsensusError>),
+    Retry(String),
+}
+
 /// This machine's part in the consensus group.
 pub struct Consensus {
     node: NodeId,
@@ -230,36 +236,17 @@ impl Consensus {
     ) -> Result<Outcome, ConsensusError> {
         let deadline = tokio::time::Instant::now() + RELAY_PATIENCE;
         loop {
-            let failure = match self.leader() {
-                None => "no leader is known".to_owned(),
+            let attempt = match self.leader() {
+                None => Attempt::Retry("no leader is known".to_owned()),
                 Some(leader) if leader.node == self.node => {
-                    match write(&self.raft, command.clone()).await {
-                        Err(error @ ConsensusError::NotLeader { .. }) => error.to_string(),
-                        result => return result,
-                    }
+                    self.propose_here(command.clone()).await
                 }
 
-                Some(leader) => {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    match self
-                        .peers
-                        .post::<_, Outcome>(&leader, PROPOSE_PATH, &command, remaining)
-                        .await
-                    {
-                        Ok(outcome) => return Ok(outcome),
-                        Err(
-                            error @ (TransportError::Unreachable { .. }
-                            | TransportError::WrongMachine { .. }),
-                        ) => error.to_string(),
-                        Err(TransportError::Refused { status, message })
-                            if status == StatusCode::MISDIRECTED_REQUEST =>
-                        {
-                            message
-                        }
-
-                        Err(error) => return Err(ConsensusError::Relay(error)),
-                    }
-                }
+                Some(leader) => self.relay_to(&leader, &command, deadline).await,
+            };
+            let failure = match attempt {
+                Attempt::Answered(result) => return result,
+                Attempt::Retry(failure) => failure,
             };
 
             if tokio::time::Instant::now() + RELAY_PAUSE >= deadline {
@@ -267,6 +254,42 @@ impl Consensus {
             }
 
             tokio::time::sleep(RELAY_PAUSE).await;
+        }
+    }
+
+    /// One try of [`Consensus::propose_through_leader`] on the machine that is the leader.
+    async fn propose_here(&self, command: Command) -> Attempt {
+        match write(&self.raft, command).await {
+            Err(error @ ConsensusError::NotLeader { .. }) => Attempt::Retry(error.to_string()),
+            result => Attempt::Answered(result),
+        }
+    }
+
+    /// One try of [`Consensus::propose_through_leader`]: relays `command` to `leader` over the
+    /// network, within what is left of `deadline`.
+    async fn relay_to(
+        &self,
+        leader: &Peer,
+        command: &Command,
+        deadline: tokio::time::Instant,
+    ) -> Attempt {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match self
+            .peers
+            .post::<_, Outcome>(leader, PROPOSE_PATH, command, remaining)
+            .await
+        {
+            Ok(outcome) => Attempt::Answered(Ok(outcome)),
+            Err(
+                error @ (TransportError::Unreachable { .. } | TransportError::WrongMachine { .. }),
+            ) => Attempt::Retry(error.to_string()),
+            Err(TransportError::Refused { status, message })
+                if status == StatusCode::MISDIRECTED_REQUEST =>
+            {
+                Attempt::Retry(message)
+            }
+
+            Err(error) => Attempt::Answered(Err(ConsensusError::Relay(error))),
         }
     }
 

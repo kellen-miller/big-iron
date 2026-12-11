@@ -102,60 +102,90 @@ pub(crate) async fn request(
 
     loop {
         for endpoint in &address.endpoints {
-            let attempt = tokio::time::timeout(
-                ATTEMPT_LIMIT,
-                post_join(&connector, *endpoint, body.clone()),
-            )
-            .await;
-            let (status, answer) = match attempt {
-                Ok(Ok(answered)) => answered,
-                Ok(Err(error)) => {
-                    tracing::debug!(%endpoint, %error, "could not ask to join");
-                    continue;
-                }
-
-                Err(_) => {
-                    tracing::debug!(%endpoint, "no answer to the join request in time");
-                    continue;
-                }
+            let Some((status, answer)) = ask(&connector, *endpoint, body.clone()).await else {
+                continue;
             };
-
-            match status {
-                StatusCode::OK => match serde_json::from_slice::<Joined>(&answer) {
-                    Ok(joined) => {
-                        return Ok(key.complete(
-                            joined.certificate,
-                            joined.authority,
-                            &address.authority,
-                        )?);
-                    }
-
-                    Err(error) => {
-                        tracing::warn!(%endpoint, %error, "unreadable answer to the join request");
-                    }
-                },
-                // A refusal never ends the wait. The usual cause is a commission that ran out
-                // between the answering machine's check and its write, and a person can
-                // commission the code again; one stale machine in the join address must not keep
-                // this machine out for good.
-                StatusCode::FORBIDDEN => {
-                    let message = refusal_message(&answer);
-                    tracing::warn!(%endpoint, %message, "the mainframe refused to admit this machine; asking again");
+            match read_answer(*endpoint, status, &answer) {
+                Answer::Admitted(joined) => {
+                    return Ok(key.complete(
+                        joined.certificate,
+                        joined.authority,
+                        &address.authority,
+                    )?);
                 }
 
-                StatusCode::BAD_REQUEST => {
+                Answer::BadRequest(message) => {
                     return Err(JoinError::BadRequest {
                         endpoint: *endpoint,
-                        message: refusal_message(&answer),
+                        message,
                     });
                 }
 
-                // 202 while the code is not commissioned, 503 and other errors: the next one.
-                status => tracing::debug!(%endpoint, %status, "not admitted yet"),
+                Answer::AskAgain => {}
             }
         }
 
         tokio::time::sleep(ROUND_PAUSE).await;
+    }
+}
+
+/// What one endpoint's answer to the join request means for the wait.
+enum Answer {
+    /// The machine admitted this one and sent its certificate.
+    Admitted(Joined),
+    /// The mainframe cannot read the request; asking again cannot help.
+    BadRequest(String),
+    /// Not admitted yet, or not by this endpoint: the next endpoint, then the next round.
+    AskAgain,
+}
+
+/// Asks one `endpoint` to admit this machine, within [`ATTEMPT_LIMIT`]. An attempt that fails or
+/// runs out of time is logged and gives no answer.
+async fn ask(
+    connector: &TlsConnector,
+    endpoint: SocketAddr,
+    body: Bytes,
+) -> Option<(StatusCode, Bytes)> {
+    match tokio::time::timeout(ATTEMPT_LIMIT, post_join(connector, endpoint, body)).await {
+        Ok(Ok(answered)) => Some(answered),
+        Ok(Err(error)) => {
+            tracing::debug!(%endpoint, %error, "could not ask to join");
+            None
+        }
+
+        Err(_) => {
+            tracing::debug!(%endpoint, "no answer to the join request in time");
+            None
+        }
+    }
+}
+
+/// Reads what `endpoint` answered, logging every answer that does not end the wait.
+fn read_answer(endpoint: SocketAddr, status: StatusCode, answer: &[u8]) -> Answer {
+    match status {
+        StatusCode::OK => match serde_json::from_slice::<Joined>(answer) {
+            Ok(joined) => Answer::Admitted(joined),
+            Err(error) => {
+                tracing::warn!(%endpoint, %error, "unreadable answer to the join request");
+                Answer::AskAgain
+            }
+        },
+        // A refusal never ends the wait. The usual cause is a commission that ran out
+        // between the answering machine's check and its write, and a person can
+        // commission the code again; one stale machine in the join address must not keep
+        // this machine out for good.
+        StatusCode::FORBIDDEN => {
+            let message = refusal_message(answer);
+            tracing::warn!(%endpoint, %message, "the mainframe refused to admit this machine; asking again");
+            Answer::AskAgain
+        }
+
+        StatusCode::BAD_REQUEST => Answer::BadRequest(refusal_message(answer)),
+        // 202 while the code is not commissioned, 503 and other errors: the next one.
+        status => {
+            tracing::debug!(%endpoint, %status, "not admitted yet");
+            Answer::AskAgain
+        }
     }
 }
 
@@ -275,27 +305,38 @@ async fn answer_join(
             },
         ),
         Decision::Refuse => refusal(StatusCode::FORBIDDEN, REFUSED),
-        Decision::Admit => {
-            let Claim::Machine { node, info } = &claim else {
-                return refusal(StatusCode::FORBIDDEN, REFUSED);
-            };
-            let admit = Command::AdmitMachine {
-                key: digest,
-                node: *node,
-                info: info.clone(),
-                now,
-            };
-            match consensus.propose_through_leader(admit).await {
-                Ok(Outcome::Applied) => issue(authority, &key, &claim),
-                Ok(Outcome::Rejected { reason }) => {
-                    tracing::info!(code = %digest.code(), %reason, "admission rejected");
-                    refusal(StatusCode::FORBIDDEN, REFUSED)
-                }
+        Decision::Admit => admit(consensus, authority, &key, &claim, digest, now).await,
+    }
+}
 
-                // No leader, or none that answered: the claimant asks again.
-                Err(error) => refusal(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
-            }
+/// Writes the admission of a commissioned key through the leader and, once it is applied,
+/// answers with the certificate.
+async fn admit(
+    consensus: &Consensus,
+    authority: &Authority,
+    key: &PublicKey,
+    claim: &Claim,
+    digest: KeyDigest,
+    now: u64,
+) -> Response<ResponseBody> {
+    let Claim::Machine { node, info } = claim else {
+        return refusal(StatusCode::FORBIDDEN, REFUSED);
+    };
+    let admit = Command::AdmitMachine {
+        key: digest,
+        node: *node,
+        info: info.clone(),
+        now,
+    };
+    match consensus.propose_through_leader(admit).await {
+        Ok(Outcome::Applied) => issue(authority, key, claim),
+        Ok(Outcome::Rejected { reason }) => {
+            tracing::info!(code = %digest.code(), %reason, "admission rejected");
+            refusal(StatusCode::FORBIDDEN, REFUSED)
         }
+
+        // No leader, or none that answered: the claimant asks again.
+        Err(error) => refusal(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
     }
 }
 
