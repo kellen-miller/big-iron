@@ -256,17 +256,22 @@ impl State {
                 info,
                 now,
             } => self.admit_machine(key, *node, info, *now),
-            Command::MarkMachineDown { node } => match self.machines.get_mut(node) {
-                None => Outcome::rejected("no such machine"),
-                Some(record) if record.status == MachineStatus::Down => {
-                    Outcome::rejected("the machine is already down")
-                }
+            Command::MarkMachineDown { node } => self.mark_down(*node),
+        }
+    }
 
-                Some(record) => {
-                    record.status = MachineStatus::Down;
-                    Outcome::Applied
-                }
-            },
+    /// Marks a registered machine down. A machine that is unknown or already down is rejected.
+    fn mark_down(&mut self, node: NodeId) -> Outcome {
+        match self.machines.get_mut(&node) {
+            None => Outcome::rejected("no such machine"),
+            Some(record) if record.status == MachineStatus::Down => {
+                Outcome::rejected("the machine is already down")
+            }
+
+            Some(record) => {
+                record.status = MachineStatus::Down;
+                Outcome::Applied
+            }
         }
     }
 
