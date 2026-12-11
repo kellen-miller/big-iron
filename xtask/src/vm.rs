@@ -210,10 +210,7 @@ impl Vm {
                         .with_context(|| format!("cannot read {}", self.log.display()));
                 }
             };
-            // Only whole lines count. The log is read while the machine is still writing it, so
-            // its last line can be cut short, and a caller would get a line without its end.
-            let whole_lines = console.rfind('\n').map_or("", |end| &console[..end]);
-            if let Some(line) = whole_lines.lines().find(|line| line.contains(needle)) {
+            if let Some(line) = first_whole_line(&console, needle) {
                 return Ok(line.trim_end().to_owned());
             }
 
@@ -270,5 +267,46 @@ impl Drop for Vm {
         if let Err(error) = self.kill() {
             eprintln!("vm: {error:#}");
         }
+    }
+}
+
+/// The first line of `console` that contains `needle` and has its newline. The log is read while
+/// the machine is still writing it, so the last line can be cut short, and a caller would get a
+/// line without its end.
+fn first_whole_line<'a>(console: &'a str, needle: &str) -> Option<&'a str> {
+    let whole_lines = console.rfind('\n').map_or("", |end| &console[..end]);
+    whole_lines.lines().find(|line| line.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_whole_line;
+
+    #[test]
+    fn skips_a_matching_line_until_it_is_terminated() {
+        assert_eq!(
+            first_whole_line("boot\nbig-iron: rea", "big-iron: rea"),
+            None
+        );
+        assert_eq!(
+            first_whole_line("boot\nbig-iron: ready node=1", "big-iron: ready"),
+            None
+        );
+        assert_eq!(
+            first_whole_line("boot\nbig-iron: ready node=1\n", "big-iron: ready"),
+            Some("big-iron: ready node=1")
+        );
+    }
+
+    #[test]
+    fn prefers_an_earlier_whole_line() {
+        let console = "x ready one\ny ready two\nz ready thr";
+        assert_eq!(first_whole_line(console, "ready"), Some("x ready one"));
+    }
+
+    #[test]
+    fn finds_nothing_without_a_newline() {
+        assert_eq!(first_whole_line("big-iron: ready", "ready"), None);
+        assert_eq!(first_whole_line("", "ready"), None);
     }
 }

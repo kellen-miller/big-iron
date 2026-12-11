@@ -5,14 +5,13 @@
 //! code off that machine's console. No secret is passed to any machine.
 
 mod bi;
+mod formation;
 mod http;
 
-use std::env;
 use std::fs;
-use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{self, Command};
+use std::process;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,10 +20,10 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use self::bi::Bi;
+use self::formation::form_mainframe;
+use crate::app;
 use crate::hub::Hub;
-use crate::image::{self, Arch};
-use crate::vm::{HostForward, PeerNetwork, Vm, VmSpec};
-use crate::{app, toolchain};
+use crate::vm::Vm;
 
 /// How long a machine may take from starting to its waiting line, or the founder to its ready
 /// line, when any machine is emulated.
@@ -158,273 +157,6 @@ fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) ->
     }
 
     Ok(())
-}
-
-/// Steps 1 to 7: builds everything, starts the machines, forms the mainframe and checks it.
-fn form_mainframe(root: &Path, run_dir: &Path, progress: &mut Progress) -> Result<Formed> {
-    let logs = run_dir.join("logs");
-
-    // 1. Images for both CPU types, and `bi` for the host.
-    progress.step("1. build the images and bi");
-    let host_arch = match env::consts::ARCH {
-        "aarch64" => Arch::Aarch64,
-        "x86_64" => Arch::X86_64,
-        other => bail!("no image is built for this host's CPU type {other}"),
-    };
-    let other_arch = match host_arch {
-        Arch::Aarch64 => Arch::X86_64,
-        Arch::X86_64 => Arch::Aarch64,
-    };
-    let tools = toolchain::install(root)?;
-    let host_image = image::build(root, &tools, host_arch)?;
-    let other_image = image::build(root, &tools, other_arch)?;
-    crate::run(
-        Command::new("cargo")
-            .args(["build", "--locked", "--package", "bi"])
-            .current_dir(root),
-    )?;
-    let bi = Bi {
-        program: root.join("target/debug/bi"),
-        config: run_dir.join("private/operator.toml"),
-        log: logs.join("bi.log"),
-    };
-
-    // 2. The operator's key, and the setting that names it to the founder.
-    progress.step("2. bi init");
-    let operator_setting = bi.run(&["init", "--name", "acceptance"])?;
-    if operator_setting.lines().count() != 1
-        || !operator_setting.starts_with("bi.operator=acceptance:")
-    {
-        bail!("bi init printed {operator_setting:?}, not one bi.operator=acceptance:<key> line");
-    }
-
-    // 3. A hub for the segment the machines share, and the machines: two of the host's CPU type,
-    //    which are accelerated, and one of the other. Unix socket paths are limited to about 100
-    //    bytes, too short for a path under target/, so the socket lives in the temp directory.
-    //    Every listener is held until all ports are chosen, so no port is chosen twice.
-    progress.step("3. start the hub and choose the machines");
-    let hub = Hub::start(&env::temp_dir().join(format!("big-iron-hub-{}.sock", process::id())))?;
-    println!("acceptance: hub listening on {}", hub.socket().display());
-    let listeners = (0..MACHINES * 2)
-        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
-        .collect::<io::Result<Vec<_>>>()
-        .context("cannot find free local ports")?;
-    let ports = listeners
-        .iter()
-        .map(|listener| listener.local_addr().map(|address| address.port()))
-        .collect::<io::Result<Vec<_>>>()
-        .context("cannot read a local port")?;
-    drop(listeners);
-
-    // Each machine's spec, with the host endpoint forwarded to its machine port, and the host
-    // endpoint forwarded to its unit port.
-    let mut specs: Vec<(VmSpec, SocketAddr)> = Vec::new();
-    let mut app_endpoints: Vec<AppEndpoint> = Vec::new();
-    for (index, (arch, image)) in [
-        (host_arch, &host_image),
-        (host_arch, &host_image),
-        (other_arch, &other_image),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let number = index + 1;
-        let name = format!("machine-{number}");
-        let mac = format!("52:54:00:00:01:{number:02x}");
-        app_endpoints.push(AppEndpoint {
-            machine: name.clone(),
-            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[2 * index + 1])),
-        });
-        let spec = VmSpec {
-            kernel_arguments: vec![
-                format!("bi.name={name}"),
-                format!("bi.net={mac},{USER_NET_PREFIX},{USER_NET_GATEWAY}"),
-            ],
-            host_forwards: vec![
-                HostForward {
-                    host_port: ports[2 * index],
-                    guest_port: MACHINE_PORT,
-                },
-                HostForward {
-                    host_port: ports[2 * index + 1],
-                    guest_port: UNIT_PORT,
-                },
-            ],
-            peer_network: Some(PeerNetwork {
-                hub_socket: hub.socket().to_owned(),
-                index: u8::try_from(number).context("too many machines for the peer network")?,
-            }),
-            log: logs.join(format!("{name}.log")),
-            name,
-            arch,
-            image: image.clone(),
-            mac,
-        };
-        specs.push((
-            spec,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, ports[2 * index])),
-        ));
-    }
-
-    let emulated = specs
-        .iter()
-        .any(|(spec, _)| spec.arch.name() != host_arch.name());
-
-    // The machines started so far, the forwarded endpoints at which `bi` reaches them, and the
-    // node id each one printed when ready.
-    let mut machines: Vec<Vm> = Vec::new();
-    let mut endpoints: Vec<SocketAddr> = Vec::new();
-    let mut nodes: Vec<u64> = Vec::new();
-    let mut specs = specs.into_iter();
-
-    // 4. The founder, named with the operator's key. Its founded line gives the join address.
-    let (mut founder, founder_endpoint) =
-        specs.next().context("there is no machine to found with")?;
-    progress.step(format!(
-        "4. start {} ({}) founding the mainframe",
-        founder.name,
-        founder.arch.name()
-    ));
-    founder
-        .kernel_arguments
-        .extend(["bi.found".to_owned(), operator_setting]);
-    let mut machine = Vm::start(&founder)?;
-    let ready = machine.wait_for_line(READY_LINE, BOOT_LIMIT)?;
-    println!("acceptance: {ready}");
-    nodes.push(ready_node(&ready, &founder)?);
-    let founded = machine.wait_for_line(FOUNDED_LINE, BOOT_LIMIT)?;
-    let join_address = field(&founded, "join=")?.to_owned();
-    machines.push(machine);
-    endpoints.push(founder_endpoint);
-
-    // 5. The operator collects their certificate, reaching the founder through its forwarded port.
-    progress.step("5. bi connect");
-    bi.run(&[
-        "connect",
-        &join_address,
-        "--endpoint",
-        &founder_endpoint.to_string(),
-    ])?;
-
-    // 6. Each other machine joins, one at a time: it waits until the operator commissions the code
-    //    it shows, and is then admitted.
-    for (mut spec, endpoint) in specs {
-        let name = spec.name.clone();
-        progress.step(format!("6. bi mainframe address for {name}"));
-        let address = bi.run(&["mainframe", "address"])?;
-        spec.kernel_arguments.push(format!("bi.join={address}"));
-
-        progress.step(format!("6. start {name} ({}) joining", spec.arch.name()));
-        let mut machine = Vm::start(&spec)?;
-        endpoints.push(endpoint);
-        let waiting = machine.wait_for_line(WAITING_LINE, BOOT_LIMIT)?;
-        println!("acceptance: {waiting}");
-        let code = field(&waiting, "code=")?.to_owned();
-        let symbols = code.chars().filter(|symbol| *symbol != '-').count();
-        if symbols != JOIN_CODE_SYMBOLS
-            || !code.chars().all(|c| c == '-' || c.is_ascii_alphanumeric())
-        {
-            bail!("{name} shows the join code {code:?}, not {JOIN_CODE_SYMBOLS} symbols");
-        }
-
-        // Proved once, on the first joiner: a machine nobody commissions does not get in.
-        let first_joiner = machines.len() == 1;
-        if first_joiner {
-            progress.step(format!("6. leave {name} uncommissioned"));
-            thread::sleep(UNCOMMISSIONED_WAIT);
-            let status = bi.status(&endpoints)?;
-            if status.machines.len() != 1 {
-                bail!("before commissioning {name}, the status lists {status:?}");
-            }
-
-            let console = fs::read_to_string(&spec.log)
-                .with_context(|| format!("cannot read {}", spec.log.display()))?;
-            if console.contains(READY_LINE) {
-                bail!("{name} printed its ready line before it was commissioned");
-            }
-
-            println!("acceptance: {name} waits until commissioned");
-        }
-
-        progress.step(format!("6. commission {name}"));
-        bi.run(&["machine", "commission", &code])?;
-        let ready = machine.wait_for_line(READY_LINE, JOIN_LIMIT)?;
-        println!("acceptance: {ready}");
-        nodes.push(ready_node(&ready, &spec)?);
-
-        progress.step(format!("6. wait for {name} to be up"));
-        let status = bi.poll_status(
-            &endpoints,
-            &format!("{name} up"),
-            Instant::now(),
-            JOIN_LIMIT,
-            |status| {
-                status
-                    .machines
-                    .iter()
-                    .any(|line| line.name == name && line.status == "Up")
-            },
-        )?;
-        // A mainframe goes from one voter to three, never two.
-        if first_joiner && status.voters.len() != 1 {
-            bail!("with {name} up the voters are {:?}, not one", status.voters);
-        }
-
-        machines.push(machine);
-    }
-
-    // 7. The final status. The two joiners become voters together a moment after the last is up.
-    progress.step("7. check the final status");
-    let status = bi.poll_status(
-        &endpoints,
-        "three voters",
-        Instant::now(),
-        JOIN_LIMIT,
-        |status| status.voters.len() == 3,
-    )?;
-    if status.machines.len() != MACHINES || status.machines.iter().any(|line| line.status != "Up") {
-        bail!("the mainframe is not {MACHINES} machines all up: {status:?}");
-    }
-
-    let mut voters = status.voters.clone();
-    voters.sort_unstable();
-    nodes.sort_unstable();
-    let listed: Vec<u64> = status.machines.iter().map(|line| line.node).collect();
-    if voters != nodes || nodes.iter().any(|node| !listed.contains(node)) {
-        bail!("the voters {voters:?} are not the machines' nodes {nodes:?}: {status:?}");
-    }
-
-    let leader_is_a_machine = status
-        .leader
-        .as_ref()
-        .is_some_and(|leader| status.machines.iter().any(|line| &line.name == leader));
-    if !leader_is_a_machine {
-        bail!("the status names no leader among the machines: {status:?}");
-    }
-
-    let arches: Vec<&str> = status
-        .machines
-        .iter()
-        .map(|line| line.arch.as_str())
-        .collect();
-    if !arches.contains(&host_arch.name()) || !arches.contains(&other_arch.name()) {
-        bail!("the machines are not of both CPU types: {arches:?}");
-    }
-
-    println!(
-        "acceptance: {MACHINES} machines booted ({})",
-        arches.join(", ")
-    );
-    println!("acceptance: mainframe formed, {} voters", voters.len());
-    Ok(Formed {
-        bi,
-        machines,
-        hub,
-        endpoints,
-        app_endpoints,
-        voters,
-        emulated,
-    })
 }
 
 /// Step 8: deploys the demo app, waits for its placement, and reaches it through every machine,
@@ -697,34 +429,6 @@ impl Progress {
     }
 }
 
-/// The value after `key` in a console line of `key=value` words.
-fn field<'a>(line: &'a str, key: &str) -> Result<&'a str> {
-    line.split_whitespace()
-        .find_map(|word| word.strip_prefix(key))
-        .with_context(|| format!("no {key} in {line:?}"))
-}
-
-/// Checks that a ready line shows the machine's address on the shared segment and returns the
-/// node id it shows.
-fn ready_node(line: &str, spec: &VmSpec) -> Result<u64> {
-    let index = spec.peer_network.as_ref().map_or(0, |peer| peer.index);
-    let expected = format!("10.10.0.{index}:{MACHINE_PORT}");
-    if field(line, "address=")? != expected {
-        bail!(
-            "{}'s ready line does not show address={expected}: {line}",
-            spec.name
-        );
-    }
-
-    let node = field(line, "node=")?;
-    node.parse().with_context(|| {
-        format!(
-            "{}'s ready line shows node={node}, not a node id",
-            spec.name
-        )
-    })
-}
-
 /// Formats a time as `YYYYMMDDTHHMMSSZ` in UTC.
 fn utc_timestamp(time: SystemTime) -> Result<String> {
     let seconds = time
@@ -763,7 +467,7 @@ fn utc_timestamp(time: SystemTime) -> Result<String> {
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::{field, utc_timestamp};
+    use super::utc_timestamp;
 
     #[test]
     fn formats_utc_timestamps() {
@@ -772,14 +476,5 @@ mod tests {
         assert_eq!(at(951_782_400), "20000229T000000Z");
         assert_eq!(at(1_796_860_800 + 3_723), "20261210T010203Z");
         assert_eq!(at(1_798_761_599), "20261231T235959Z");
-    }
-
-    #[test]
-    fn reads_console_fields() {
-        let line =
-            "big-iron: waiting to be commissioned name=machine-2 code=K7QF-2M9X-PTRA-4WZC-81DN";
-        assert_eq!(field(line, "code=").unwrap(), "K7QF-2M9X-PTRA-4WZC-81DN");
-        assert_eq!(field(line, "name=").unwrap(), "machine-2");
-        assert!(field(line, "join=").is_err());
     }
 }
