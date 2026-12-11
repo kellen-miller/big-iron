@@ -9,6 +9,12 @@ use serde::Serialize;
 
 use crate::app::{AppName, Component};
 
+mod moves;
+
+pub use moves::{
+    LastMove, LastMoveStatus, MOVES_AT_ONCE, Move, MoveEnd, MoveFailure, MoveStatus, STALE_MOVE_ID,
+};
+
 /// A machine's id in the consensus group. It is never reused: a machine that boots again joins
 /// under a fresh id.
 pub type NodeId = u64;
@@ -144,8 +150,9 @@ pub enum Command {
         info: MachineInfo,
         now: u64,
     },
-    /// Marks a machine down for good, and clears every placement on it. Marking one that is
-    /// already down is applied and changes nothing.
+    /// Marks a machine down for good, clears every placement on it and ends every move that has
+    /// it as its target or its source. Marking one that is already down is applied and changes
+    /// nothing.
     MarkMachineDown { node: NodeId },
     /// Deploys a new app, or replaces the component of a deployed one.
     DeployApp {
@@ -164,6 +171,29 @@ pub enum Command {
         reason: RestartReason,
         at: u64,
     },
+    /// Starts move number `id` of the unit of `app` to `to`. Applied only when `id` is the next
+    /// one, so a proposer that read an older state is rejected and tries again.
+    BeginMove {
+        id: u64,
+        app: AppName,
+        to: NodeId,
+        now: u64,
+    },
+    /// Ends move `id` of `app`: the unit is placed on the move's target, under a new
+    /// incarnation. It was frozen for `frozen_millis`.
+    CompleteMove {
+        app: AppName,
+        id: u64,
+        frozen_millis: u32,
+        now: u64,
+    },
+    /// Ends move `id` of `app` for `reason` and leaves the placement as it was.
+    AbortMove {
+        app: AppName,
+        id: u64,
+        reason: MoveFailure,
+        now: u64,
+    },
 }
 
 impl fmt::Display for Command {
@@ -178,6 +208,12 @@ impl fmt::Display for Command {
             Command::NoteUnitRestart {
                 app, incarnation, ..
             } => write!(f, "note a restart of app {app} incarnation {incarnation}"),
+            Command::BeginMove { id, app, to, .. } => {
+                write!(f, "begin move {id} of app {app} to node {to}")
+            }
+
+            Command::CompleteMove { app, id, .. } => write!(f, "complete move {id} of app {app}"),
+            Command::AbortMove { app, id, .. } => write!(f, "abort move {id} of app {app}"),
         }
     }
 }
@@ -219,8 +255,11 @@ pub struct AppRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub node: NodeId,
-    /// Every placement and every deploy of a placed app takes a new one, higher than any before.
+    /// Every placement, every completed move and every deploy of a placed app takes a new one,
+    /// higher than any before.
     pub incarnation: u64,
+    /// The id of the move that put the unit where it is, or none for a fresh placement.
+    pub carried: Option<u64>,
 }
 
 /// Why a machine restarted a unit, as the mainframe records it.
@@ -270,6 +309,13 @@ pub struct AppStatusLine {
     /// The last restart of the unit under its current placement. A new placement or a deploy
     /// clears it.
     pub last_restart: Option<UnitRestart>,
+    /// The incarnation of the app's placement, so a tool can tell that a machine has seen a
+    /// redeploy or a move.
+    pub incarnation: Option<u64>,
+    /// The move in progress.
+    pub moving: Option<MoveStatus>,
+    /// The last move that ended, until the app is deployed again.
+    pub last_move: Option<LastMoveStatus>,
 }
 
 /// How much of [`APPS_BUDGET`] the components use.
@@ -314,6 +360,13 @@ pub struct State {
     /// The last restart of each placed app's unit, only while it is under the placement's
     /// incarnation.
     pub(crate) restarts: BTreeMap<AppName, UnitRestart>,
+    /// The move in progress of each app, at most [`MOVES_AT_ONCE`] in all. An app that has one is
+    /// placed.
+    pub(crate) moves: BTreeMap<AppName, Move>,
+    /// The last move of each app, for people to read. No rule depends on it.
+    pub(crate) last_moves: BTreeMap<AppName, LastMove>,
+    /// The id of the last move begun; zero before the first.
+    pub(crate) last_move_id: u64,
 }
 
 /// Checks what a deploy asks for without the state: the port is one apps may take and the
@@ -371,6 +424,27 @@ impl State {
                 reason,
                 at,
             } => self.note_unit_restart(app, *incarnation, *reason, *at),
+            Command::BeginMove { id, app, to, now } => self.begin_move(*id, app, *to, *now),
+            Command::CompleteMove {
+                app,
+                id,
+                frozen_millis,
+                now,
+            } => self.end_move(
+                app,
+                *id,
+                MoveEnd::Completed {
+                    frozen_millis: *frozen_millis,
+                },
+                *now,
+            ),
+
+            Command::AbortMove {
+                app,
+                id,
+                reason,
+                now,
+            } => self.end_move(app, *id, MoveEnd::Aborted(*reason), *now),
         }
     }
 
@@ -419,6 +493,7 @@ impl State {
 
             Some(record) => {
                 record.status = MachineStatus::Down;
+                self.end_moves_broken_by(node);
                 self.placements.retain(|_, placed| placed.node != node);
                 self.restarts
                     .retain(|app, _| self.placements.contains_key(app));
@@ -472,9 +547,14 @@ impl State {
                 component: component.clone(),
             },
         );
+        // A deploy supersedes a move in progress, and nothing is left to say about it or about
+        // the move before.
+        self.moves.remove(name);
+        self.last_moves.remove(name);
         if let Some(placement) = self.placements.get_mut(name) {
             self.last_incarnation += 1;
             placement.incarnation = self.last_incarnation;
+            placement.carried = None;
             self.restarts.remove(name);
         }
 
@@ -503,6 +583,7 @@ impl State {
             Placement {
                 node,
                 incarnation: self.last_incarnation,
+                carried: None,
             },
         );
         self.restarts.remove(app);
@@ -738,15 +819,21 @@ impl State {
         machines.sort_by(|a, b| a.name.cmp(&b.name).then(a.node.cmp(&b.node)));
         let apps = self
             .apps()
-            .map(|(name, record)| AppStatusLine {
-                name: name.clone(),
-                port: record.port,
-                placed_on: self
-                    .placement(name)
-                    .and_then(|placement| self.machine(placement.node))
-                    .map(|machine| machine.info.name.clone()),
-                digest: record.component.digest_hex(),
-                last_restart: self.restarts.get(name).copied(),
+            .map(|(name, record)| {
+                let (moving, last_move) = self.move_lines(name);
+                AppStatusLine {
+                    name: name.clone(),
+                    port: record.port,
+                    placed_on: self
+                        .placement(name)
+                        .and_then(|placement| self.machine(placement.node))
+                        .map(|machine| machine.info.name.clone()),
+                    digest: record.component.digest_hex(),
+                    last_restart: self.restarts.get(name).copied(),
+                    incarnation: self.placement(name).map(|placement| placement.incarnation),
+                    moving,
+                    last_move,
+                }
             })
             .collect();
         Status {

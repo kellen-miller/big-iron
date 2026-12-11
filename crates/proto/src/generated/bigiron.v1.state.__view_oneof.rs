@@ -58,6 +58,38 @@ pub mod command {
                 super::super::super::super::__buffa::view::NoteUnitRestartCommandView<'a>,
             >,
         ),
+        BeginMove(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::BeginMoveCommandView<'a>,
+            >,
+        ),
+        CompleteMove(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::CompleteMoveCommandView<'a>,
+            >,
+        ),
+        AbortMove(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AbortMoveCommandView<'a>,
+            >,
+        ),
+    }
+}
+pub mod move_end {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub enum Kind<'a> {
+        Completed(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::MoveCompletedView<'a>,
+            >,
+        ),
+        Aborted(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::MoveAbortedView<'a>,
+            >,
+        ),
     }
 }
 pub mod outcome {

@@ -15,7 +15,9 @@ use crate::api::{
     JoinResponse, Joined, MainframeStatus, Waiting,
 };
 use crate::app::{Component, digest_from_hex, digest_to_hex};
-use crate::state::{AppStatusLine, MachineStatusLine, Outcome, Status, StorageStatus, UnitRestart};
+use crate::state::{
+    AppStatusLine, LastMoveStatus, MachineStatusLine, Outcome, Status, StorageStatus, UnitRestart,
+};
 
 impl From<MachineStatusLine> for proto::MachineStatusLine {
     fn from(line: MachineStatusLine) -> Self {
@@ -62,6 +64,9 @@ impl TryFrom<AppStatusLine> for proto::AppStatusLine {
             placed_on: line.placed_on,
             digest: digest.to_vec(),
             last_restart: line.last_restart.map(proto::UnitRestart::from).into(),
+            incarnation: line.incarnation,
+            moving: line.moving.map(proto::MoveStatus::from).into(),
+            last_move: line.last_move.map(proto::LastMoveStatus::from).into(),
             ..Default::default()
         })
     }
@@ -88,6 +93,13 @@ impl TryFrom<proto::AppStatusLine> for AppStatusLine {
                 .last_restart
                 .into_option()
                 .map(UnitRestart::try_from)
+                .transpose()?,
+            incarnation: message.incarnation,
+            moving: message.moving.into_option().map(Into::into),
+            last_move: message
+                .last_move
+                .into_option()
+                .map(LastMoveStatus::try_from)
                 .transpose()?,
         })
     }
