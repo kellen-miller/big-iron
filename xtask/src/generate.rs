@@ -16,8 +16,8 @@ use crate::{run, toolchain};
 const GENERATED: &str = "crates/proto/src/generated";
 /// Where `--check` generates: `buf` puts the code in `CHECK_ROOT/GENERATED`.
 const CHECK_ROOT: &str = "target/generate-check";
-/// The first line of every generated file.
-const GENERATED_MARKER: &str = "// @generated\n";
+/// What a generated file starts with.
+const GENERATED_MARKER: &str = "// @generated";
 
 /// Lints the schema, generates the code and formats the generated `mod.rs` files, into the
 /// checked-in directory, or with `check` under `target/` and then compares the two.
@@ -48,12 +48,16 @@ pub(crate) fn generate(root: &Path, check: bool) -> Result<()> {
         .env("BUF_CACHE_DIR", &cache)
         .current_dir(root))?;
 
-    // Code analysis tools skip a file whose first line is this comment, and the plugins write
-    // other first lines, so every generated file gets it.
+    // Code analysis tools skip a file that starts with this comment. One plugin writes it and
+    // the other does not, so the files without it get it as their first line.
     let generated_dir = output_root.join(GENERATED);
     let generated = read_tree(&generated_dir)?;
     for (path, content) in &generated {
-        let mut marked = GENERATED_MARKER.as_bytes().to_vec();
+        if content.starts_with(GENERATED_MARKER.as_bytes()) {
+            continue;
+        }
+
+        let mut marked = format!("{GENERATED_MARKER}\n").into_bytes();
         marked.extend_from_slice(content);
         let path = generated_dir.join(path);
         fs::write(&path, marked).with_context(|| format!("cannot write {}", path.display()))?;
