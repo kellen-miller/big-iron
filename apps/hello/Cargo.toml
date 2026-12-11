@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# An app is its own workspace root, so a checkout nested inside another checkout of this repository
+# (a git worktree under the main one) does not make Cargo look upward for a workspace.
+[workspace]
+
 [dependencies]
 wstd = "0.6"
 
