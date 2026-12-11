@@ -394,13 +394,24 @@ async fn a_call_reaches_only_the_machine_it_names() -> TestResult {
         peers.consensus(&right).vote(vote_request(3)).await?;
     }
 
-    // Nothing answers on a stopped listener.
+    // Nothing answers on a stopped listener. A call that meets the old connection while it is
+    // still closing fails with that; the first one that dials again finds nobody there.
     target.stop().await;
-    let gone = peers.consensus(&right).vote(vote_request(3)).await;
-    let error = gone.err().ok_or("a stopped machine answered")?;
-    let reason = transport_error(&error).ok_or_else(|| format!("{error}"))?;
-    assert!(reason.starts_with("Unreachable"), "{reason}");
-    Ok(())
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let gone = peers.consensus(&right).vote(vote_request(3)).await;
+        let error = gone.err().ok_or("a stopped machine answered")?;
+        if let Some(reason) = transport_error(&error) {
+            assert!(reason.starts_with("Unreachable"), "{reason}");
+            return Ok(());
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("no call dialed again within {WAIT:?}: {error}").into());
+        }
+
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
