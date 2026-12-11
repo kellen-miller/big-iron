@@ -226,6 +226,10 @@ pub struct AppStatusLine {
     ///
     /// Field 4: `digest`
     pub digest: ::buffa::alloc::vec::Vec<u8>,
+    /// The last time a machine restarted the app's unit under its current placement, when it did.
+    ///
+    /// Field 5: `last_restart`
+    pub last_restart: ::buffa::MessageField<UnitRestart, ::buffa::Inline<UnitRestart>>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -236,6 +240,7 @@ impl ::core::fmt::Debug for AppStatusLine {
             .field("port", &self.port)
             .field("placed_on", &self.placed_on)
             .field("digest", &self.digest)
+            .field("last_restart", &self.last_restart)
             .finish()
     }
 }
@@ -274,7 +279,7 @@ impl ::buffa::Message for AppStatusLine {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -290,12 +295,20 @@ impl ::buffa::Message for AppStatusLine {
         if !self.digest.is_empty() {
             size += 1u64 + ::buffa::types::bytes_encoded_len(&self.digest) as u64;
         }
+        if self.last_restart.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.last_restart.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -311,6 +324,14 @@ impl ::buffa::Message for AppStatusLine {
         }
         if !self.digest.is_empty() {
             ::buffa::types::put_shared_bytes_field(4u32, &self.digest, buf);
+        }
+        if self.last_restart.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                5u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.last_restart.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -358,6 +379,17 @@ impl ::buffa::Message for AppStatusLine {
                 )?;
                 ::buffa::types::merge_bytes(&mut self.digest, buf)?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.last_restart.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -370,6 +402,7 @@ impl ::buffa::Message for AppStatusLine {
         self.port = 0u32;
         self.placed_on = ::core::option::Option::None;
         self.digest.clear();
+        self.last_restart = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }

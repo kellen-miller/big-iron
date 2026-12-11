@@ -239,7 +239,11 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
     let apps = status["apps"].as_array().ok_or("apps is a list")?;
     assert_eq!(apps.len(), 1);
     let app = &apps[0];
-    assert_eq!(keys(app)?, ["digest", "name", "placed_on", "port"]);
+    assert_eq!(
+        keys(app)?,
+        ["digest", "last_restart", "name", "placed_on", "port"]
+    );
+    assert!(app["last_restart"].is_null());
     assert_eq!(app["name"], "hello");
     assert_eq!(app["port"], port);
     assert!(app["placed_on"].is_string());

@@ -2132,6 +2132,37 @@ impl<'a> ::buffa::MessageView<'a> for CommandView<'a> {
                     );
                 }
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                if let Some(
+                    super::super::__buffa::view::oneof::command::Kind::NoteUnitRestart(
+                        ref mut existing,
+                    ),
+                ) = view.kind
+                {
+                    ::buffa::MessageView::merge_into_view(
+                        &mut **existing,
+                        sub,
+                        __sub_ctx,
+                    )?;
+                } else {
+                    view.kind = Some(
+                        super::super::__buffa::view::oneof::command::Kind::NoteUnitRestart(
+                            ::buffa::alloc::boxed::Box::new(
+                                <super::super::__buffa::view::NoteUnitRestartCommandView as ::buffa::MessageView>::decode_view_ctx(
+                                    sub,
+                                    __sub_ctx,
+                                )?,
+                            ),
+                        ),
+                    );
+                }
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -2212,6 +2243,15 @@ impl<'a> ::buffa::MessageView<'a> for CommandView<'a> {
                                     ),
                                 )
                             }
+                            super::super::__buffa::view::oneof::command::Kind::NoteUnitRestart(
+                                v,
+                            ) => {
+                                super::super::__buffa::oneof::command::Kind::NoteUnitRestart(
+                                    ::buffa::alloc::boxed::Box::new(
+                                        v.to_owned_from_source(__buffa_src)?,
+                                    ),
+                                )
+                            }
                         },
                     )
                 }
@@ -2280,6 +2320,16 @@ impl<'a> ::buffa::ViewEncode<'a> for CommandView<'a> {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                super::super::__buffa::view::oneof::command::Kind::NoteUnitRestart(
+                    x,
+                ) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -2340,6 +2390,16 @@ impl<'a> ::buffa::ViewEncode<'a> for CommandView<'a> {
                 super::super::__buffa::view::oneof::command::Kind::PlaceUnit(x) => {
                     ::buffa::types::put_len_delimited_header(
                         6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                super::super::__buffa::view::oneof::command::Kind::NoteUnitRestart(
+                    x,
+                ) => {
+                    ::buffa::types::put_len_delimited_header(
+                        7u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -4228,6 +4288,578 @@ for PlaceUnitCommandOwnedView {
 impl ::buffa::HasMessageView for super::super::PlaceUnitCommand {
     type View<'a> = PlaceUnitCommandView<'a>;
     type ViewHandle = PlaceUnitCommandOwnedView;
+}
+/// Records that a machine restarted the unit of the app, which ran under the incarnation. Applied
+/// only while the app's placement still has that incarnation.
+#[derive(Clone, Debug, Default)]
+pub struct NoteUnitRestartCommandView<'a> {
+    /// Field 1: `app`
+    pub app: &'a str,
+    /// Field 2: `incarnation`
+    pub incarnation: u64,
+    /// Field 3: `reason`
+    pub reason: ::buffa::EnumValue<super::super::RestartReason>,
+    /// Seconds since the Unix epoch, read by the machine that restarted the unit.
+    ///
+    /// Field 4: `at`
+    pub at: u64,
+    pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+}
+impl<'a> ::buffa::MessageView<'a> for NoteUnitRestartCommandView<'a> {
+    type Owned = super::super::NoteUnitRestartCommand;
+    fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
+        let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
+        <Self as ::buffa::MessageView>::decode_view_ctx(
+            buf,
+            ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                .with_element_memory(&__elem),
+        )
+    }
+    fn decode_view_with_ctx(
+        buf: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+    }
+    #[inline]
+    fn merge_view_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        cur: &'a [u8],
+        before_tag: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+        let _ = ctx;
+        #[allow(unused_variables)]
+        let view = self;
+        let mut cur = cur;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                view.app = ::buffa::types::borrow_str(&mut cur)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.incarnation = ::buffa::types::decode_uint64(&mut cur)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.reason = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(&mut cur)?,
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.at = ::buffa::types::decode_uint64(&mut cur)?;
+            }
+            _ => {
+                ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                let span_len = before_tag.len() - cur.len();
+                view.__buffa_unknown_fields.push_record(before_tag, span_len, ctx)?;
+            }
+        }
+        ::core::result::Result::Ok(cur)
+    }
+    fn to_owned_message(
+        &self,
+    ) -> ::core::result::Result<
+        super::super::NoteUnitRestartCommand,
+        ::buffa::DecodeError,
+    > {
+        self.to_owned_from_source(None)
+    }
+    #[allow(clippy::useless_conversion, clippy::needless_update)]
+    fn to_owned_from_source(
+        &self,
+        __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+    ) -> ::core::result::Result<
+        super::super::NoteUnitRestartCommand,
+        ::buffa::DecodeError,
+    > {
+        #[allow(unused_imports)]
+        use ::buffa::alloc::string::ToString as _;
+        let _ = __buffa_src;
+        ::core::result::Result::Ok(super::super::NoteUnitRestartCommand {
+            app: self.app.to_string(),
+            incarnation: self.incarnation,
+            reason: self.reason,
+            at: self.at,
+            __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
+            ..::core::default::Default::default()
+        })
+    }
+}
+impl<'a> ::buffa::ViewEncode<'a> for NoteUnitRestartCommandView<'a> {
+    #[allow(clippy::needless_borrow, clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    #[allow(clippy::needless_borrow)]
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.incarnation, buf);
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(3u32, val, buf);
+            }
+        }
+        if self.at != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+}
+impl<'a> ::buffa::MessageName for NoteUnitRestartCommandView<'a> {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "NoteUnitRestartCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.NoteUnitRestartCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.NoteUnitRestartCommand";
+}
+::buffa::impl_default_view_instance!(NoteUnitRestartCommandView);
+::buffa::impl_view_reborrow!(NoteUnitRestartCommandView);
+/** Self-contained, `'static` owned view of a `NoteUnitRestartCommand` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`NoteUnitRestartCommandView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`NoteUnitRestartCommandView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+#[derive(Clone, Debug)]
+pub struct NoteUnitRestartCommandOwnedView(
+    ::buffa::OwnedView<NoteUnitRestartCommandView<'static>>,
+);
+impl NoteUnitRestartCommandOwnedView {
+    /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+    ///
+    /// The view borrows directly from the buffer's data; the buffer is
+    /// retained inside the returned handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+    /// protobuf data.
+    pub fn decode(
+        bytes: ::buffa::bytes::Bytes,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            NoteUnitRestartCommandOwnedView(::buffa::OwnedView::decode(bytes)?),
+        )
+    }
+    /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+    /// max message size).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+    /// exceeds the configured limits.
+    pub fn decode_with_options(
+        bytes: ::buffa::bytes::Bytes,
+        opts: &::buffa::DecodeOptions,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            NoteUnitRestartCommandOwnedView(
+                ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+            ),
+        )
+    }
+    /// Build from an owned message via an encode → decode round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+    /// message's encoded size exceeds the 2 GiB protobuf limit, or
+    /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+    /// somehow invalid (should not happen for well-formed messages).
+    pub fn from_owned(
+        msg: &super::super::NoteUnitRestartCommand,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            NoteUnitRestartCommandOwnedView(::buffa::OwnedView::from_owned(msg)?),
+        )
+    }
+    /// Borrow the full [`NoteUnitRestartCommandView`] with its lifetime tied to `&self`.
+    #[must_use]
+    pub fn view(&self) -> &NoteUnitRestartCommandView<'_> {
+        self.0.reborrow()
+    }
+    /// Convert to the owned message type.
+    ///
+    /// Infallible: this type's constructors wire-decode their
+    /// buffer, and a view produced by wire decoding always
+    /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+    /// whose contract also governs handles converted from a raw
+    /// [`::buffa::OwnedView`].
+    #[must_use]
+    pub fn to_owned_message(&self) -> super::super::NoteUnitRestartCommand {
+        self.0.to_owned_message()
+    }
+    /// The underlying bytes buffer.
+    #[must_use]
+    pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+        self.0.bytes()
+    }
+    /// Consume the handle, returning the underlying bytes buffer.
+    #[must_use]
+    pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+        self.0.into_bytes()
+    }
+    /// Field 1: `app`
+    #[must_use]
+    pub fn app(&self) -> &'_ str {
+        self.0.reborrow().app
+    }
+    /// Field 2: `incarnation`
+    #[must_use]
+    pub fn incarnation(&self) -> u64 {
+        self.0.reborrow().incarnation
+    }
+    /// Field 3: `reason`
+    #[must_use]
+    pub fn reason(&self) -> ::buffa::EnumValue<super::super::RestartReason> {
+        self.0.reborrow().reason
+    }
+    /// Seconds since the Unix epoch, read by the machine that restarted the unit.
+    ///
+    /// Field 4: `at`
+    #[must_use]
+    pub fn at(&self) -> u64 {
+        self.0.reborrow().at
+    }
+}
+impl ::core::convert::From<::buffa::OwnedView<NoteUnitRestartCommandView<'static>>>
+for NoteUnitRestartCommandOwnedView {
+    fn from(inner: ::buffa::OwnedView<NoteUnitRestartCommandView<'static>>) -> Self {
+        NoteUnitRestartCommandOwnedView(inner)
+    }
+}
+impl ::core::convert::From<NoteUnitRestartCommandOwnedView>
+for ::buffa::OwnedView<NoteUnitRestartCommandView<'static>> {
+    fn from(wrapper: NoteUnitRestartCommandOwnedView) -> Self {
+        wrapper.0
+    }
+}
+impl ::core::convert::AsRef<::buffa::OwnedView<NoteUnitRestartCommandView<'static>>>
+for NoteUnitRestartCommandOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<NoteUnitRestartCommandView<'static>> {
+        &self.0
+    }
+}
+impl ::buffa::HasMessageView for super::super::NoteUnitRestartCommand {
+    type View<'a> = NoteUnitRestartCommandView<'a>;
+    type ViewHandle = NoteUnitRestartCommandOwnedView;
+}
+/// The last time a machine restarted an app's unit.
+#[derive(Clone, Debug, Default)]
+pub struct UnitRestartView<'a> {
+    /// The incarnation of the placement the unit ran under.
+    ///
+    /// Field 1: `incarnation`
+    pub incarnation: u64,
+    /// Field 2: `reason`
+    pub reason: ::buffa::EnumValue<super::super::RestartReason>,
+    /// Seconds since the Unix epoch.
+    ///
+    /// Field 3: `at`
+    pub at: u64,
+    pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+}
+impl<'a> ::buffa::MessageView<'a> for UnitRestartView<'a> {
+    type Owned = super::super::UnitRestart;
+    fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
+        let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
+        <Self as ::buffa::MessageView>::decode_view_ctx(
+            buf,
+            ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                .with_element_memory(&__elem),
+        )
+    }
+    fn decode_view_with_ctx(
+        buf: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+    }
+    #[inline]
+    fn merge_view_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        cur: &'a [u8],
+        before_tag: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+        let _ = ctx;
+        #[allow(unused_variables)]
+        let view = self;
+        let mut cur = cur;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.incarnation = ::buffa::types::decode_uint64(&mut cur)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.reason = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(&mut cur)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.at = ::buffa::types::decode_uint64(&mut cur)?;
+            }
+            _ => {
+                ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                let span_len = before_tag.len() - cur.len();
+                view.__buffa_unknown_fields.push_record(before_tag, span_len, ctx)?;
+            }
+        }
+        ::core::result::Result::Ok(cur)
+    }
+    fn to_owned_message(
+        &self,
+    ) -> ::core::result::Result<super::super::UnitRestart, ::buffa::DecodeError> {
+        self.to_owned_from_source(None)
+    }
+    #[allow(clippy::useless_conversion, clippy::needless_update)]
+    fn to_owned_from_source(
+        &self,
+        __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+    ) -> ::core::result::Result<super::super::UnitRestart, ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::alloc::string::ToString as _;
+        let _ = __buffa_src;
+        ::core::result::Result::Ok(super::super::UnitRestart {
+            incarnation: self.incarnation,
+            reason: self.reason,
+            at: self.at,
+            __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
+            ..::core::default::Default::default()
+        })
+    }
+}
+impl<'a> ::buffa::ViewEncode<'a> for UnitRestartView<'a> {
+    #[allow(clippy::needless_borrow, clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    #[allow(clippy::needless_borrow)]
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.incarnation, buf);
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        if self.at != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+}
+impl<'a> ::buffa::MessageName for UnitRestartView<'a> {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "UnitRestart";
+    const FULL_NAME: &'static str = "bigiron.v1.UnitRestart";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.UnitRestart";
+}
+::buffa::impl_default_view_instance!(UnitRestartView);
+::buffa::impl_view_reborrow!(UnitRestartView);
+/** Self-contained, `'static` owned view of a `UnitRestart` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`UnitRestartView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`UnitRestartView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+#[derive(Clone, Debug)]
+pub struct UnitRestartOwnedView(::buffa::OwnedView<UnitRestartView<'static>>);
+impl UnitRestartOwnedView {
+    /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+    ///
+    /// The view borrows directly from the buffer's data; the buffer is
+    /// retained inside the returned handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+    /// protobuf data.
+    pub fn decode(
+        bytes: ::buffa::bytes::Bytes,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            UnitRestartOwnedView(::buffa::OwnedView::decode(bytes)?),
+        )
+    }
+    /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+    /// max message size).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+    /// exceeds the configured limits.
+    pub fn decode_with_options(
+        bytes: ::buffa::bytes::Bytes,
+        opts: &::buffa::DecodeOptions,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            UnitRestartOwnedView(::buffa::OwnedView::decode_with_options(bytes, opts)?),
+        )
+    }
+    /// Build from an owned message via an encode → decode round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+    /// message's encoded size exceeds the 2 GiB protobuf limit, or
+    /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+    /// somehow invalid (should not happen for well-formed messages).
+    pub fn from_owned(
+        msg: &super::super::UnitRestart,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            UnitRestartOwnedView(::buffa::OwnedView::from_owned(msg)?),
+        )
+    }
+    /// Borrow the full [`UnitRestartView`] with its lifetime tied to `&self`.
+    #[must_use]
+    pub fn view(&self) -> &UnitRestartView<'_> {
+        self.0.reborrow()
+    }
+    /// Convert to the owned message type.
+    ///
+    /// Infallible: this type's constructors wire-decode their
+    /// buffer, and a view produced by wire decoding always
+    /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+    /// whose contract also governs handles converted from a raw
+    /// [`::buffa::OwnedView`].
+    #[must_use]
+    pub fn to_owned_message(&self) -> super::super::UnitRestart {
+        self.0.to_owned_message()
+    }
+    /// The underlying bytes buffer.
+    #[must_use]
+    pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+        self.0.bytes()
+    }
+    /// Consume the handle, returning the underlying bytes buffer.
+    #[must_use]
+    pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+        self.0.into_bytes()
+    }
+    /// The incarnation of the placement the unit ran under.
+    ///
+    /// Field 1: `incarnation`
+    #[must_use]
+    pub fn incarnation(&self) -> u64 {
+        self.0.reborrow().incarnation
+    }
+    /// Field 2: `reason`
+    #[must_use]
+    pub fn reason(&self) -> ::buffa::EnumValue<super::super::RestartReason> {
+        self.0.reborrow().reason
+    }
+    /// Seconds since the Unix epoch.
+    ///
+    /// Field 3: `at`
+    #[must_use]
+    pub fn at(&self) -> u64 {
+        self.0.reborrow().at
+    }
+}
+impl ::core::convert::From<::buffa::OwnedView<UnitRestartView<'static>>>
+for UnitRestartOwnedView {
+    fn from(inner: ::buffa::OwnedView<UnitRestartView<'static>>) -> Self {
+        UnitRestartOwnedView(inner)
+    }
+}
+impl ::core::convert::From<UnitRestartOwnedView>
+for ::buffa::OwnedView<UnitRestartView<'static>> {
+    fn from(wrapper: UnitRestartOwnedView) -> Self {
+        wrapper.0
+    }
+}
+impl ::core::convert::AsRef<::buffa::OwnedView<UnitRestartView<'static>>>
+for UnitRestartOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<UnitRestartView<'static>> {
+        &self.0
+    }
+}
+impl ::buffa::HasMessageView for super::super::UnitRestart {
+    type View<'a> = UnitRestartView<'a>;
+    type ViewHandle = UnitRestartOwnedView;
 }
 /// What applying a command did.
 #[derive(Clone, Debug, Default)]
@@ -6599,13 +7231,18 @@ impl ::buffa::HasMessageView for super::super::AppEntry {
     type View<'a> = AppEntryView<'a>;
     type ViewHandle = AppEntryOwnedView;
 }
-/// The machine one app's unit is placed on: one entry of the state's placements.
+/// The machine one app's unit is placed on, and the incarnation it runs under: one entry of the
+/// state's placements.
 #[derive(Clone, Debug, Default)]
 pub struct PlacementEntryView<'a> {
     /// Field 1: `app`
     pub app: &'a str,
     /// Field 2: `node`
     pub node: u64,
+    /// Every placement, and every deploy of a placed app, takes a new one.
+    ///
+    /// Field 3: `incarnation`
+    pub incarnation: u64,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for PlacementEntryView<'a> {
@@ -6652,6 +7289,13 @@ impl<'a> ::buffa::MessageView<'a> for PlacementEntryView<'a> {
                 )?;
                 view.node = ::buffa::types::decode_uint64(&mut cur)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.incarnation = ::buffa::types::decode_uint64(&mut cur)?;
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -6676,6 +7320,7 @@ impl<'a> ::buffa::MessageView<'a> for PlacementEntryView<'a> {
         ::core::result::Result::Ok(super::super::PlacementEntry {
             app: self.app.to_string(),
             node: self.node,
+            incarnation: self.incarnation,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -6693,6 +7338,9 @@ impl<'a> ::buffa::ViewEncode<'a> for PlacementEntryView<'a> {
         if self.node != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
         }
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -6709,6 +7357,9 @@ impl<'a> ::buffa::ViewEncode<'a> for PlacementEntryView<'a> {
         }
         if self.node != 0u64 {
             ::buffa::types::put_uint64_field(2u32, self.node, buf);
+        }
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.incarnation, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -6813,6 +7464,13 @@ impl PlacementEntryOwnedView {
     pub fn node(&self) -> u64 {
         self.0.reborrow().node
     }
+    /// Every placement, and every deploy of a placed app, takes a new one.
+    ///
+    /// Field 3: `incarnation`
+    #[must_use]
+    pub fn incarnation(&self) -> u64 {
+        self.0.reborrow().incarnation
+    }
 }
 impl ::core::convert::From<::buffa::OwnedView<PlacementEntryView<'static>>>
 for PlacementEntryOwnedView {
@@ -6835,6 +7493,277 @@ for PlacementEntryOwnedView {
 impl ::buffa::HasMessageView for super::super::PlacementEntry {
     type View<'a> = PlacementEntryView<'a>;
     type ViewHandle = PlacementEntryOwnedView;
+}
+/// The last restart of one app's unit: one entry of the state's restarts.
+#[derive(Clone, Debug, Default)]
+pub struct RestartEntryView<'a> {
+    /// Field 1: `app`
+    pub app: &'a str,
+    /// Field 2: `restart`
+    pub restart: ::buffa::MessageFieldView<
+        super::super::__buffa::view::UnitRestartView<'a>,
+    >,
+    pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+}
+impl<'a> ::buffa::MessageView<'a> for RestartEntryView<'a> {
+    type Owned = super::super::RestartEntry;
+    fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
+        let __elem = ::core::cell::Cell::new(::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT);
+        <Self as ::buffa::MessageView>::decode_view_ctx(
+            buf,
+            ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                .with_element_memory(&__elem),
+        )
+    }
+    fn decode_view_with_ctx(
+        buf: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+    }
+    #[inline]
+    fn merge_view_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        cur: &'a [u8],
+        before_tag: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+        let _ = ctx;
+        #[allow(unused_variables)]
+        let view = self;
+        let mut cur = cur;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                view.app = ::buffa::types::borrow_str(&mut cur)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                match view.restart.as_mut() {
+                    Some(existing) => {
+                        ::buffa::MessageView::merge_into_view(existing, sub, __sub_ctx)?
+                    }
+                    None => {
+                        view.restart = ::buffa::MessageFieldView::set(
+                            <super::super::__buffa::view::UnitRestartView as ::buffa::MessageView>::decode_view_ctx(
+                                sub,
+                                __sub_ctx,
+                            )?,
+                        );
+                    }
+                }
+            }
+            _ => {
+                ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                let span_len = before_tag.len() - cur.len();
+                view.__buffa_unknown_fields.push_record(before_tag, span_len, ctx)?;
+            }
+        }
+        ::core::result::Result::Ok(cur)
+    }
+    fn to_owned_message(
+        &self,
+    ) -> ::core::result::Result<super::super::RestartEntry, ::buffa::DecodeError> {
+        self.to_owned_from_source(None)
+    }
+    #[allow(clippy::useless_conversion, clippy::needless_update)]
+    fn to_owned_from_source(
+        &self,
+        __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+    ) -> ::core::result::Result<super::super::RestartEntry, ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::alloc::string::ToString as _;
+        let _ = __buffa_src;
+        ::core::result::Result::Ok(super::super::RestartEntry {
+            app: self.app.to_string(),
+            restart: match self.restart.as_option() {
+                Some(v) => {
+                    ::buffa::MessageField::<
+                        super::super::UnitRestart,
+                        ::buffa::Inline<super::super::UnitRestart>,
+                    >::some(v.to_owned_from_source(__buffa_src)?)
+                }
+                None => ::buffa::MessageField::none(),
+            },
+            __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
+            ..::core::default::Default::default()
+        })
+    }
+}
+impl<'a> ::buffa::ViewEncode<'a> for RestartEntryView<'a> {
+    #[allow(clippy::needless_borrow, clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.restart.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.restart.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    #[allow(clippy::needless_borrow)]
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.restart.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.restart.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+}
+impl<'a> ::buffa::MessageName for RestartEntryView<'a> {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "RestartEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.RestartEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.RestartEntry";
+}
+::buffa::impl_default_view_instance!(RestartEntryView);
+::buffa::impl_view_reborrow!(RestartEntryView);
+/** Self-contained, `'static` owned view of a `RestartEntry` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`RestartEntryView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RestartEntryView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+#[derive(Clone, Debug)]
+pub struct RestartEntryOwnedView(::buffa::OwnedView<RestartEntryView<'static>>);
+impl RestartEntryOwnedView {
+    /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+    ///
+    /// The view borrows directly from the buffer's data; the buffer is
+    /// retained inside the returned handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+    /// protobuf data.
+    pub fn decode(
+        bytes: ::buffa::bytes::Bytes,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            RestartEntryOwnedView(::buffa::OwnedView::decode(bytes)?),
+        )
+    }
+    /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+    /// max message size).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+    /// exceeds the configured limits.
+    pub fn decode_with_options(
+        bytes: ::buffa::bytes::Bytes,
+        opts: &::buffa::DecodeOptions,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            RestartEntryOwnedView(::buffa::OwnedView::decode_with_options(bytes, opts)?),
+        )
+    }
+    /// Build from an owned message via an encode → decode round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+    /// message's encoded size exceeds the 2 GiB protobuf limit, or
+    /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+    /// somehow invalid (should not happen for well-formed messages).
+    pub fn from_owned(
+        msg: &super::super::RestartEntry,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            RestartEntryOwnedView(::buffa::OwnedView::from_owned(msg)?),
+        )
+    }
+    /// Borrow the full [`RestartEntryView`] with its lifetime tied to `&self`.
+    #[must_use]
+    pub fn view(&self) -> &RestartEntryView<'_> {
+        self.0.reborrow()
+    }
+    /// Convert to the owned message type.
+    ///
+    /// Infallible: this type's constructors wire-decode their
+    /// buffer, and a view produced by wire decoding always
+    /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+    /// whose contract also governs handles converted from a raw
+    /// [`::buffa::OwnedView`].
+    #[must_use]
+    pub fn to_owned_message(&self) -> super::super::RestartEntry {
+        self.0.to_owned_message()
+    }
+    /// The underlying bytes buffer.
+    #[must_use]
+    pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+        self.0.bytes()
+    }
+    /// Consume the handle, returning the underlying bytes buffer.
+    #[must_use]
+    pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+        self.0.into_bytes()
+    }
+    /// Field 1: `app`
+    #[must_use]
+    pub fn app(&self) -> &'_ str {
+        self.0.reborrow().app
+    }
+    /// Field 2: `restart`
+    #[must_use]
+    pub fn restart(
+        &self,
+    ) -> &::buffa::MessageFieldView<super::super::__buffa::view::UnitRestartView<'_>> {
+        &self.0.reborrow().restart
+    }
+}
+impl ::core::convert::From<::buffa::OwnedView<RestartEntryView<'static>>>
+for RestartEntryOwnedView {
+    fn from(inner: ::buffa::OwnedView<RestartEntryView<'static>>) -> Self {
+        RestartEntryOwnedView(inner)
+    }
+}
+impl ::core::convert::From<RestartEntryOwnedView>
+for ::buffa::OwnedView<RestartEntryView<'static>> {
+    fn from(wrapper: RestartEntryOwnedView) -> Self {
+        wrapper.0
+    }
+}
+impl ::core::convert::AsRef<::buffa::OwnedView<RestartEntryView<'static>>>
+for RestartEntryOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<RestartEntryView<'static>> {
+        &self.0
+    }
+}
+impl ::buffa::HasMessageView for super::super::RestartEntry {
+    type View<'a> = RestartEntryView<'a>;
+    type ViewHandle = RestartEntryOwnedView;
 }
 /// The replicated state, and the content of a snapshot. Every repeated field is in strictly
 /// ascending key order, and a message that is not is refused.
@@ -6877,6 +7806,15 @@ pub struct StateView<'a> {
     pub placements: ::buffa::RepeatedView<
         'a,
         super::super::__buffa::view::PlacementEntryView<'a>,
+    >,
+    /// The last incarnation given to a placement; the next is one more.
+    ///
+    /// Field 10: `last_incarnation`
+    pub last_incarnation: u64,
+    /// Field 11: `restarts`
+    pub restarts: ::buffa::RepeatedView<
+        'a,
+        super::super::__buffa::view::RestartEntryView<'a>,
     >,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
@@ -6951,6 +7889,13 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                         );
                     }
                 }
+            }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.last_incarnation = ::buffa::types::decode_uint64(&mut cur)?;
             }
             2u32 => {
                 ::buffa::encoding::check_wire_type(
@@ -7088,6 +8033,26 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                         )?,
                     );
             }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                ctx.register_element_memory(
+                    ::core::mem::size_of::<
+                        super::super::__buffa::view::RestartEntryView,
+                    >(),
+                )?;
+                view.restarts
+                    .push(
+                        <super::super::__buffa::view::RestartEntryView as ::buffa::MessageView>::decode_view_ctx(
+                            sub,
+                            __sub_ctx,
+                        )?,
+                    );
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -7152,6 +8117,12 @@ impl<'a> ::buffa::MessageView<'a> for StateView<'a> {
                 .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
             placements: self
                 .placements
+                .iter()
+                .map(|v| v.to_owned_from_source(__buffa_src))
+                .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+            last_incarnation: self.last_incarnation,
+            restarts: self
+                .restarts
                 .iter()
                 .map(|v| v.to_owned_from_source(__buffa_src))
                 .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
@@ -7231,6 +8202,19 @@ impl<'a> ::buffa::ViewEncode<'a> for StateView<'a> {
                     + inner_size as u64;
         }
         for v in &self.placements {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.last_incarnation != 0u64 {
+            size
+                += 1u64
+                    + ::buffa::types::uint64_encoded_len(self.last_incarnation) as u64;
+        }
+        for v in &self.restarts {
             let __slot = __cache.reserve();
             let inner_size = v.compute_size(__cache);
             __cache.set(__slot, inner_size);
@@ -7322,6 +8306,17 @@ impl<'a> ::buffa::ViewEncode<'a> for StateView<'a> {
         for v in &self.placements {
             ::buffa::types::put_len_delimited_header(
                 9u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        if self.last_incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(10u32, self.last_incarnation, buf);
+        }
+        for v in &self.restarts {
+            ::buffa::types::put_len_delimited_header(
+                11u32,
                 u64::from(__cache.consume_next()),
                 buf,
             );
@@ -7485,6 +8480,20 @@ impl StateOwnedView {
         super::super::__buffa::view::PlacementEntryView<'_>,
     > {
         &self.0.reborrow().placements
+    }
+    /// The last incarnation given to a placement; the next is one more.
+    ///
+    /// Field 10: `last_incarnation`
+    #[must_use]
+    pub fn last_incarnation(&self) -> u64 {
+        self.0.reborrow().last_incarnation
+    }
+    /// Field 11: `restarts`
+    #[must_use]
+    pub fn restarts(
+        &self,
+    ) -> &::buffa::RepeatedView<'_, super::super::__buffa::view::RestartEntryView<'_>> {
+        &self.0.reborrow().restarts
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<StateView<'static>>> for StateOwnedView {

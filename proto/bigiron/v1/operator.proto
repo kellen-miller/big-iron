@@ -38,6 +38,8 @@ message AppStatusLine {
   string placed_on = 3 [features.field_presence = EXPLICIT];
   // The SHA-256 of the component: exactly 32 bytes.
   bytes digest = 4;
+  // The last time a machine restarted the app's unit under its current placement, when it did.
+  UnitRestart last_restart = 5;
 }
 
 // How much of the storage budget for apps the components use, in bytes.

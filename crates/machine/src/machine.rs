@@ -11,9 +11,8 @@ use big_iron_identity::{
 use big_iron_mainframe::{
     Command, InvalidInfo, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome,
 };
-use big_iron_units::{Restart, UnitError, Units};
+use big_iron_units::{UnitError, Units};
 use hyper::header::HeaderValue;
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::config::{ConfigError, MachineConfig};
@@ -82,7 +81,7 @@ pub struct Machine {
     listener: Listener,
     duties: JoinHandle<()>,
     ingress: JoinHandle<()>,
-    /// Logs the restarts of stateful units.
+    /// Logs the restarts of stateful units and tells the mainframe.
     restarts: JoinHandle<()>,
 }
 
@@ -189,7 +188,7 @@ impl Machine {
         }
     }
 
-    /// Stops the ingress, which closes every app's port, the leader duties and the log of unit
+    /// Stops the ingress, which closes every app's port, the leader duties and the report of unit
     /// restarts, closes the listener with every connection, and stops consensus.
     pub async fn stop(self) {
         for (task, handle) in [
@@ -249,10 +248,10 @@ impl Prepared {
             }
         };
 
-        // 2. The engine that runs units, with nothing loaded yet, and the task that logs every
-        //    restart of a stateful unit. A later task sends them to the mainframe from here.
+        // 2. The engine that runs units, with nothing loaded yet. Restarts of stateful units
+        //    queue in `restarts` until step 7 starts the task that reports them.
         let units = Units::start()?;
-        let restarts = tokio::spawn(log_restarts(units.restarts()));
+        let restarts = units.restarts();
 
         // 3. Consensus, empty until it is initialized or the leader adds this machine. Its
         //    connections to other machines also carry the app requests forwarded to them.
@@ -307,7 +306,9 @@ impl Prepared {
         let duties = tokio::spawn(leader::run(Arc::clone(&consensus), node));
 
         // 7. The ingress: a listener on every app's port, the units placed here loaded, and
-        //    requests answered here or passed to the machine that has the unit.
+        //    requests answered here or passed to the machine that has the unit. Beside it, the
+        //    task that logs every restart of a stateful unit and tells the mainframe.
+        let restarts = tokio::spawn(ingress::report_restarts(Arc::clone(&ingress), restarts));
         let ingress = tokio::spawn(ingress::run(ingress, listen_ip));
 
         Ok(Machine {
@@ -320,18 +321,6 @@ impl Prepared {
             ingress,
             restarts,
         })
-    }
-}
-
-/// Logs every restart of a stateful unit until the units are gone.
-async fn log_restarts(mut restarts: UnboundedReceiver<(String, Restart)>) {
-    while let Some((app, restart)) = restarts.recv().await {
-        tracing::warn!(
-            %app,
-            reason = ?restart.reason,
-            detail = %restart.detail,
-            "a unit started a fresh instance"
-        );
     }
 }
 

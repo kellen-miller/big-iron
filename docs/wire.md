@@ -35,6 +35,26 @@ an outcome or not-leader, `Deploy` answers applied or rejected). Errors are gRPC
 `PermissionDenied`, `NotFound`, `Unavailable` (try another machine or retry),
 `ResourceExhausted` and `DeadlineExceeded`.
 
+## Commands and the status
+
+A command is what `Propose` carries and the log replicates (`Command` in `state.proto`):
+`Found`, `Commission`, `AdmitMachine`, `MarkMachineDown`, `DeployApp`, `PlaceUnit` and
+`NoteUnitRestart`. Operators reach only `Commission`, `Deploy` and `Decommission`; the leader
+proposes `PlaceUnit` and `MarkMachineDown`, and a machine proposes `NoteUnitRestart`.
+
+- A placement is a machine and an *incarnation*, a number from a counter in the state that only
+  grows. `PlaceUnit`, and `DeployApp` of an app that is already placed, take the next one. A
+  machine runs a unit under one incarnation and replaces it, and its state, when the placement's
+  incarnation changes, so deploying the same file again starts the unit empty.
+- `NoteUnitRestart` says that the machine restarted the unit that ran under `incarnation`, why
+  (`RestartReason`: crashed, out of memory, or a request stuck past its deadline) and when
+  (seconds since the Unix epoch, read by that machine). It is rejected unless the app's
+  placement still has that incarnation. The last one is kept for each app and dropped when the
+  incarnation changes or the machine is marked down.
+- The status (`AppStatusLine` in `operator.proto`) carries that last restart as `last_restart`,
+  absent when there is none. `bi mainframe status` prints it as a time of day in UTC and plain
+  words; `--json` carries `incarnation`, `reason` and `at`.
+
 ## The gate
 
 `gate` in `crates/machine/src/transport.rs` decides, before any body is read, whether a request

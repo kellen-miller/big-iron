@@ -46,6 +46,9 @@ pub mod command {
         ),
         DeployApp(::buffa::alloc::boxed::Box<super::super::super::DeployAppCommand>),
         PlaceUnit(::buffa::alloc::boxed::Box<super::super::super::PlaceUnitCommand>),
+        NoteUnitRestart(
+            ::buffa::alloc::boxed::Box<super::super::super::NoteUnitRestartCommand>,
+        ),
     }
     impl ::buffa::Oneof for Kind {}
     impl From<super::super::super::FoundCommand> for Kind {
@@ -107,6 +110,17 @@ pub mod command {
     }
     impl From<super::super::super::PlaceUnitCommand> for ::core::option::Option<Kind> {
         fn from(v: super::super::super::PlaceUnitCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::NoteUnitRestartCommand> for Kind {
+        fn from(v: super::super::super::NoteUnitRestartCommand) -> Self {
+            Self::NoteUnitRestart(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::NoteUnitRestartCommand>
+    for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::NoteUnitRestartCommand) -> Self {
             Self::Some(Kind::from(v))
         }
     }

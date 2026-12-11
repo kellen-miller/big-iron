@@ -128,6 +128,14 @@ pub use self::__buffa::view::PlaceUnitCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::PlaceUnitCommandOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::NoteUnitRestartCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::NoteUnitRestartCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::UnitRestartView;
+#[doc(inline)]
+pub use self::__buffa::view::UnitRestartOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::OutcomeView;
 #[doc(inline)]
 pub use self::__buffa::view::OutcomeOwnedView;
@@ -167,6 +175,10 @@ pub use self::__buffa::view::AppEntryOwnedView;
 pub use self::__buffa::view::PlacementEntryView;
 #[doc(inline)]
 pub use self::__buffa::view::PlacementEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::RestartEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::RestartEntryOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::StateView;
 #[doc(inline)]

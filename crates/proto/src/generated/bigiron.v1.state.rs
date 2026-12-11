@@ -78,6 +78,85 @@ impl ::buffa::Enumeration for MachineStatus {
         ]
     }
 }
+/// Why a machine restarted a unit.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum RestartReason {
+    RESTART_REASON_UNSPECIFIED = 0i32,
+    /// The unit crashed.
+    RESTART_REASON_TRAPPED = 1i32,
+    /// The unit was refused memory beyond its limit.
+    RESTART_REASON_OUT_OF_MEMORY = 2i32,
+    /// A request ran well past its deadline.
+    RESTART_REASON_STUCK = 3i32,
+}
+impl RestartReason {
+    ///Idiomatic alias for [`Self::RESTART_REASON_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::RESTART_REASON_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::RESTART_REASON_TRAPPED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Trapped: Self = Self::RESTART_REASON_TRAPPED;
+    ///Idiomatic alias for [`Self::RESTART_REASON_OUT_OF_MEMORY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const OutOfMemory: Self = Self::RESTART_REASON_OUT_OF_MEMORY;
+    ///Idiomatic alias for [`Self::RESTART_REASON_STUCK`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Stuck: Self = Self::RESTART_REASON_STUCK;
+}
+impl ::core::default::Default for RestartReason {
+    fn default() -> Self {
+        Self::RESTART_REASON_UNSPECIFIED
+    }
+}
+impl ::buffa::Enumeration for RestartReason {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::RESTART_REASON_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::RESTART_REASON_TRAPPED),
+            2i32 => ::core::option::Option::Some(Self::RESTART_REASON_OUT_OF_MEMORY),
+            3i32 => ::core::option::Option::Some(Self::RESTART_REASON_STUCK),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::RESTART_REASON_UNSPECIFIED => "RESTART_REASON_UNSPECIFIED",
+            Self::RESTART_REASON_TRAPPED => "RESTART_REASON_TRAPPED",
+            Self::RESTART_REASON_OUT_OF_MEMORY => "RESTART_REASON_OUT_OF_MEMORY",
+            Self::RESTART_REASON_STUCK => "RESTART_REASON_STUCK",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "RESTART_REASON_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_UNSPECIFIED)
+            }
+            "RESTART_REASON_TRAPPED" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_TRAPPED)
+            }
+            "RESTART_REASON_OUT_OF_MEMORY" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_OUT_OF_MEMORY)
+            }
+            "RESTART_REASON_STUCK" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_STUCK)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::RESTART_REASON_UNSPECIFIED,
+            Self::RESTART_REASON_TRAPPED,
+            Self::RESTART_REASON_OUT_OF_MEMORY,
+            Self::RESTART_REASON_STUCK,
+        ]
+    }
+}
 /// An IP address and port, without loss: a SocketAddr.
 #[derive(Clone, PartialEq, Default)]
 pub struct SocketAddress {
@@ -1145,6 +1224,14 @@ impl ::buffa::Message for Command {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::command::Kind::NoteUnitRestart(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1202,6 +1289,14 @@ impl ::buffa::Message for Command {
                 __buffa::oneof::command::Kind::PlaceUnit(x) => {
                     ::buffa::types::put_len_delimited_header(
                         6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::command::Kind::NoteUnitRestart(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        7u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -1337,6 +1432,26 @@ impl ::buffa::Message for Command {
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.kind = ::core::option::Option::Some(
                         __buffa::oneof::command::Kind::PlaceUnit(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::command::Kind::NoteUnitRestart(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::command::Kind::NoteUnitRestart(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -2231,6 +2346,312 @@ impl ::buffa::Message for PlaceUnitCommand {
 }
 impl ::buffa::ExtensionSet for PlaceUnitCommand {
     const PROTO_FQN: &'static str = "bigiron.v1.PlaceUnitCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// Records that a machine restarted the unit of the app, which ran under the incarnation. Applied
+/// only while the app's placement still has that incarnation.
+#[derive(Clone, PartialEq, Default)]
+pub struct NoteUnitRestartCommand {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `incarnation`
+    pub incarnation: u64,
+    /// Field 3: `reason`
+    pub reason: ::buffa::EnumValue<RestartReason>,
+    /// Seconds since the Unix epoch, read by the machine that restarted the unit.
+    ///
+    /// Field 4: `at`
+    pub at: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for NoteUnitRestartCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("NoteUnitRestartCommand")
+            .field("app", &self.app)
+            .field("incarnation", &self.incarnation)
+            .field("reason", &self.reason)
+            .field("at", &self.at)
+            .finish()
+    }
+}
+impl NoteUnitRestartCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.NoteUnitRestartCommand";
+}
+::buffa::impl_default_instance!(NoteUnitRestartCommand);
+impl ::buffa::MessageName for NoteUnitRestartCommand {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "NoteUnitRestartCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.NoteUnitRestartCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.NoteUnitRestartCommand";
+}
+impl ::buffa::Message for NoteUnitRestartCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.incarnation, buf);
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(3u32, val, buf);
+            }
+        }
+        if self.at != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.reason = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.at = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.incarnation = 0u64;
+        self.reason = ::buffa::EnumValue::from(0);
+        self.at = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for NoteUnitRestartCommand {
+    const PROTO_FQN: &'static str = "bigiron.v1.NoteUnitRestartCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// The last time a machine restarted an app's unit.
+#[derive(Clone, PartialEq, Default)]
+pub struct UnitRestart {
+    /// The incarnation of the placement the unit ran under.
+    ///
+    /// Field 1: `incarnation`
+    pub incarnation: u64,
+    /// Field 2: `reason`
+    pub reason: ::buffa::EnumValue<RestartReason>,
+    /// Seconds since the Unix epoch.
+    ///
+    /// Field 3: `at`
+    pub at: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for UnitRestart {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("UnitRestart")
+            .field("incarnation", &self.incarnation)
+            .field("reason", &self.reason)
+            .field("at", &self.at)
+            .finish()
+    }
+}
+impl UnitRestart {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.UnitRestart";
+}
+::buffa::impl_default_instance!(UnitRestart);
+impl ::buffa::MessageName for UnitRestart {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "UnitRestart";
+    const FULL_NAME: &'static str = "bigiron.v1.UnitRestart";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.UnitRestart";
+}
+impl ::buffa::Message for UnitRestart {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.incarnation, buf);
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        if self.at != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.reason = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.at = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.incarnation = 0u64;
+        self.reason = ::buffa::EnumValue::from(0);
+        self.at = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for UnitRestart {
+    const PROTO_FQN: &'static str = "bigiron.v1.UnitRestart";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3378,13 +3799,18 @@ impl ::buffa::ExtensionSet for AppEntry {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The machine one app's unit is placed on: one entry of the state's placements.
+/// The machine one app's unit is placed on, and the incarnation it runs under: one entry of the
+/// state's placements.
 #[derive(Clone, PartialEq, Default)]
 pub struct PlacementEntry {
     /// Field 1: `app`
     pub app: ::buffa::alloc::string::String,
     /// Field 2: `node`
     pub node: u64,
+    /// Every placement, and every deploy of a placed app, takes a new one.
+    ///
+    /// Field 3: `incarnation`
+    pub incarnation: u64,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -3393,6 +3819,7 @@ impl ::core::fmt::Debug for PlacementEntry {
         f.debug_struct("PlacementEntry")
             .field("app", &self.app)
             .field("node", &self.node)
+            .field("incarnation", &self.incarnation)
             .finish()
     }
 }
@@ -3429,6 +3856,9 @@ impl ::buffa::Message for PlacementEntry {
         if self.node != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
         }
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -3444,6 +3874,9 @@ impl ::buffa::Message for PlacementEntry {
         }
         if self.node != 0u64 {
             ::buffa::types::put_uint64_field(2u32, self.node, buf);
+        }
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.incarnation, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -3472,6 +3905,13 @@ impl ::buffa::Message for PlacementEntry {
                 )?;
                 self.node = ::buffa::types::decode_uint64(buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3482,11 +3922,142 @@ impl ::buffa::Message for PlacementEntry {
     fn clear(&mut self) {
         self.app.clear();
         self.node = 0u64;
+        self.incarnation = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }
 impl ::buffa::ExtensionSet for PlacementEntry {
     const PROTO_FQN: &'static str = "bigiron.v1.PlacementEntry";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// The last restart of one app's unit: one entry of the state's restarts.
+#[derive(Clone, PartialEq, Default)]
+pub struct RestartEntry {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `restart`
+    pub restart: ::buffa::MessageField<UnitRestart, ::buffa::Inline<UnitRestart>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for RestartEntry {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RestartEntry")
+            .field("app", &self.app)
+            .field("restart", &self.restart)
+            .finish()
+    }
+}
+impl RestartEntry {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.RestartEntry";
+}
+::buffa::impl_default_instance!(RestartEntry);
+impl ::buffa::MessageName for RestartEntry {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "RestartEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.RestartEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.RestartEntry";
+}
+impl ::buffa::Message for RestartEntry {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.restart.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.restart.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.restart.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.restart.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.restart.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.restart = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for RestartEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.RestartEntry";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3520,6 +4091,12 @@ pub struct State {
     pub apps: ::buffa::alloc::vec::Vec<AppEntry>,
     /// Field 9: `placements`
     pub placements: ::buffa::alloc::vec::Vec<PlacementEntry>,
+    /// The last incarnation given to a placement; the next is one more.
+    ///
+    /// Field 10: `last_incarnation`
+    pub last_incarnation: u64,
+    /// Field 11: `restarts`
+    pub restarts: ::buffa::alloc::vec::Vec<RestartEntry>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -3535,6 +4112,8 @@ impl ::core::fmt::Debug for State {
             .field("learners", &self.learners)
             .field("apps", &self.apps)
             .field("placements", &self.placements)
+            .field("last_incarnation", &self.last_incarnation)
+            .field("restarts", &self.restarts)
             .finish()
     }
 }
@@ -3637,6 +4216,19 @@ impl ::buffa::Message for State {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.last_incarnation != 0u64 {
+            size
+                += 1u64
+                    + ::buffa::types::uint64_encoded_len(self.last_incarnation) as u64;
+        }
+        for v in &self.restarts {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -3720,6 +4312,17 @@ impl ::buffa::Message for State {
         for v in &self.placements {
             ::buffa::types::put_len_delimited_header(
                 9u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        if self.last_incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(10u32, self.last_incarnation, buf);
+        }
+        for v in &self.restarts {
+            ::buffa::types::put_len_delimited_header(
+                11u32,
                 u64::from(__cache.consume_next()),
                 buf,
             );
@@ -3900,6 +4503,25 @@ impl ::buffa::Message for State {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.placements.push(elem);
             }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.last_incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.restarts.push(elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3917,6 +4539,8 @@ impl ::buffa::Message for State {
         self.learners.clear();
         self.apps.clear();
         self.placements.clear();
+        self.last_incarnation = 0u64;
+        self.restarts.clear();
         self.__buffa_unknown_fields.clear();
     }
 }

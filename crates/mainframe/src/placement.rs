@@ -17,8 +17,8 @@ pub fn decide(state: &State) -> Vec<Command> {
         .map(|(node, _)| (node, 0))
         .collect();
     for (app, _) in state.apps() {
-        if let Some(node) = state.placement(app)
-            && let Some(count) = load.get_mut(&node)
+        if let Some(placement) = state.placement(app)
+            && let Some(count) = load.get_mut(&placement.node)
         {
             *count += 1;
         }
