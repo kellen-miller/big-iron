@@ -16,6 +16,12 @@
 //! the supervisor share; the store is never consulted. A guest keeps no task of its own beyond its
 //! handler (its runtime traps if it tries), so the answer and its body are all of a request's
 //! work.
+//!
+//! The response body is the one part of a request that its caller can keep alive, by not reading
+//! it: the HTTP server polls a body only while it can write to the connection. So at
+//! [`UNIT_DEADLINE`] the supervisor ends the body itself. It empties the [`BodySlot`] that
+//! [`GuestBody`] reads from, which drops the guest's stream: the guest's write fails, its task
+//! ends, and the request leaves flight. A caller that reads on finds the deadline error.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -82,8 +88,10 @@ struct InFlight {
     /// When its turn was given; its deadline counts from here.
     turn: Instant,
     _permit: OwnedSemaphorePermit,
-    /// Parts of the request's work still running: the guest's answer, and the response body.
-    holds: u8,
+    /// Whether the guest's handler is still running.
+    answering: bool,
+    /// The response body, until it has ended, been dropped or been cut off at the deadline.
+    body: Option<BodySlot>,
     /// Where the supervisor sends the error that ends the request for its caller, once.
     fail: Option<oneshot::Sender<UnitError>>,
 }
@@ -95,10 +103,14 @@ struct Job {
     respond: oneshot::Sender<Result<Answer, UnitError>>,
 }
 
+/// The guest's response body, shared by the caller's [`GuestBody`] and the request's [`InFlight`]
+/// so that the supervisor can drop it at the deadline. `None` once it has been dropped.
+type BodySlot = Arc<Mutex<Option<WasiBody>>>;
+
 /// The guest's answer to a request: its head, and the body with the hold that keeps the request in
 /// flight until the body has ended or been dropped.
 struct Answer {
-    response: hyper::Response<WasiBody>,
+    response: hyper::Response<BodySlot>,
     hold: BodyHold,
 }
 
@@ -110,7 +122,7 @@ struct BodyHold {
 
 impl Drop for BodyHold {
     fn drop(&mut self) {
-        self.unit.release(self.id);
+        self.unit.update(self.id, |request| request.body = None);
     }
 }
 
@@ -199,7 +211,8 @@ impl Unit {
             InFlight {
                 turn: Instant::now(),
                 _permit: permit,
-                holds: 2,
+                answering: true,
+                body: None,
                 fail: Some(fail),
             },
         );
@@ -246,18 +259,41 @@ impl Unit {
         requests.by_id.contains_key(&job.id) && self.jobs.send(job).is_ok()
     }
 
-    /// Ends one part of a request's work. The request leaves flight, and its turn is given back,
-    /// when every part has ended.
-    fn release(&self, id: u64) {
+    /// Changes request `id`, if it is still in flight. The request leaves flight, and its turn is
+    /// given back, when the guest's handler and the response body have both ended.
+    fn update(&self, id: u64, change: impl FnOnce(&mut InFlight)) {
         let mut requests = self.requests();
         if let Some(request) = requests.by_id.get_mut(&id) {
-            request.holds = request.holds.saturating_sub(1);
-            if request.holds == 0 {
+            change(request);
+            if !request.answering && request.body.is_none() {
                 requests.by_id.remove(&id);
                 drop(requests);
                 self.changed.notify_one();
             }
         }
+    }
+
+    /// Puts the guest's response body in the caller's hands and in the request's flight record,
+    /// where the supervisor can reach it. Fails when the request has already left flight.
+    fn attach(
+        self: &Arc<Self>,
+        id: u64,
+        response: hyper::Response<WasiBody>,
+    ) -> Result<Answer, UnitError> {
+        let mut requests = self.requests();
+        let request = requests.by_id.get_mut(&id).ok_or(UnitError::Abandoned)?;
+        let (head, body) = response.into_parts();
+        let slot = BodySlot::new(Mutex::new(Some(body)));
+        request.body = Some(Arc::clone(&slot));
+        let hold = BodyHold {
+            unit: Arc::clone(self),
+            id,
+        };
+
+        Ok(Answer {
+            response: hyper::Response::from_parts(head, slot),
+            hold,
+        })
     }
 
     /// Takes back a turn that was never used.
@@ -294,19 +330,36 @@ impl Unit {
             .min()
     }
 
-    /// Fails for their callers the requests past [`UNIT_DEADLINE`]; their work carries on. Returns
-    /// whether any request is still in flight [`STUCK_GRACE`] after its deadline.
+    /// Fails for their callers the requests past [`UNIT_DEADLINE`] and drops their response
+    /// bodies, so that a caller that does not read cannot keep a request in flight. A guest still
+    /// answering carries on. Returns whether any request is still in flight [`STUCK_GRACE`] after
+    /// its deadline.
     fn enforce(&self, now: Instant) -> bool {
-        let mut stuck = false;
-        for request in self.requests().by_id.values_mut() {
-            if now >= request.turn + UNIT_DEADLINE
-                && let Some(fail) = request.fail.take()
-            {
+        let mut requests = self.requests();
+        for request in requests.by_id.values_mut() {
+            if now < request.turn + UNIT_DEADLINE {
+                continue;
+            }
+
+            if let Some(fail) = request.fail.take() {
                 drop(fail.send(UnitError::DeadlineExceeded));
             }
 
-            stuck |= now >= request.turn + UNIT_DEADLINE + STUCK_GRACE;
+            // Dropping the body ends the guest's write; the guest's task then ends by itself.
+            if let Some(body) = request.body.take() {
+                drop(body.lock().unwrap_or_else(PoisonError::into_inner).take());
+            }
         }
+
+        requests
+            .by_id
+            .retain(|_, request| request.answering || request.body.is_some());
+        let stuck = requests
+            .by_id
+            .values()
+            .any(|request| now >= request.turn + UNIT_DEADLINE + STUCK_GRACE);
+        drop(requests);
+        self.changed.notify_one();
 
         stuck
     }
@@ -392,9 +445,9 @@ impl Turn {
             failed = &mut fail => return Err(failed.unwrap_or(UnitError::Abandoned)),
         };
         match answer {
-            Ok(Ok(Answer { response, hold })) => Ok(response.map(|inner| {
+            Ok(Ok(Answer { response, hold })) => Ok(response.map(|slot| {
                 GuestBody {
-                    inner,
+                    slot,
                     fail: Some(fail),
                     hold: Some(hold),
                 }
@@ -408,9 +461,10 @@ impl Turn {
 }
 
 /// The guest's response body, cut off with an error when the request fails for its caller. It
-/// keeps the request in flight until the body ends or is dropped.
+/// keeps the request in flight until the body ends or is dropped, or until the supervisor drops
+/// the guest's body at the deadline.
 struct GuestBody {
-    inner: WasiBody,
+    slot: BodySlot,
     fail: Option<oneshot::Receiver<UnitError>>,
     /// `None` once the body has ended, cleanly or with an error.
     hold: Option<BodyHold>,
@@ -441,7 +495,18 @@ impl Body for GuestBody {
             }
         }
 
-        match Pin::new(&mut this.inner).poll_frame(cx) {
+        // The slot is unlocked before the hold is dropped: the supervisor locks the other way round.
+        let mut slot = this.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(inner) = slot.as_mut() else {
+            // The supervisor dropped the guest's body at the deadline, after this poll saw no error.
+            drop(slot);
+            this.hold = None;
+            return Poll::Ready(Some(Err(UnitError::DeadlineExceeded)));
+        };
+        let polled = Pin::new(inner).poll_frame(cx);
+        drop(slot);
+
+        match polled {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
             Poll::Ready(Some(Err(error))) => {
@@ -502,11 +567,6 @@ async fn serve(accessor: &Accessor<UnitState>, proxy: &Proxy, unit: &Arc<Unit>, 
         request,
         respond,
     } = job;
-    let hold = BodyHold {
-        unit: Arc::clone(unit),
-        id,
-    };
-
     let (sender, receiver) = futures::channel::oneshot::channel();
     let prepared = accessor.with(|mut store| {
         Prepared::new(
@@ -530,13 +590,13 @@ async fn serve(accessor: &Accessor<UnitState>, proxy: &Proxy, unit: &Arc<Unit>, 
     };
 
     let answer = match answer {
-        Ok(Ok(response)) => Ok(Answer { response, hold }),
+        Ok(Ok(response)) => unit.attach(id, response),
         Ok(Err(error)) => Err(UnitError::Failed(format!("{error:#}"))),
         Err(error) => Err(error),
     };
     // A caller that has gone drops the answer, and with it the body's hold.
     drop(respond.send(answer));
-    unit.release(id);
+    unit.update(id, |request| request.answering = false);
 }
 
 /// The supervisor: runs outside the store loop until the unit is unloaded and nothing is in flight,
