@@ -10,87 +10,50 @@
 mod answered_by;
 mod app_reply;
 mod app_requests;
+mod entrances;
 mod formation;
+mod misbehave;
+mod unit_route;
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use app_reply::Reply;
+use app_requests::{ANSWERS_WITHIN, POLL, get, wait_for, wait_ok};
 #[cfg(target_os = "linux")]
-use app_requests::send;
-use app_requests::{ANSWERS_WITHIN, POLL, REQUEST_LIMIT, get, wait_for, wait_ok};
+use app_requests::{REQUEST_LIMIT, send};
 use bi::Operator;
-use big_iron_identity::{Identity, SERVER_NAME, join_tls};
+use big_iron_identity::{Identity, join_tls};
 use big_iron_mainframe::Component;
 use big_iron_mainframe::api::MainframeStatus;
-use formation::{
-    TestResult, build_component, form, form_on, free_port, hello_component, wait_status,
-};
+use entrances::{entrances, loopbacks};
+use formation::{TestResult, form, form_on, free_port, hello_component, wait_status};
+#[cfg(target_os = "linux")]
 use http_body_util::Empty;
 #[cfg(target_os = "linux")]
-use hyper::body::Body;
-use hyper::body::Bytes;
+use hyper::Request;
+use hyper::StatusCode;
+#[cfg(target_os = "linux")]
+use hyper::body::{Body, Bytes};
 #[cfg(target_os = "linux")]
 use hyper::header::HOST;
-use hyper::{Request, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use misbehave::{MISBEHAVE, misbehave_component};
 use serde::Deserialize;
-use tokio::net::TcpStream;
 use tokio::time::Instant;
-use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
-use tokio_rustls::rustls::pki_types::ServerName;
 
 /// How long a deployed app may take to be placed.
 const PLACED_WITHIN: Duration = Duration::from_secs(30);
 const HELLO: &str = "hello from big iron\n";
-const MISBEHAVE: &str = "misbehave\n";
 /// The names `form_on` gives its machines, in the order of its addresses.
 #[cfg(target_os = "linux")]
 const MACHINES: [&str; 3] = ["first", "second", "third"];
 /// A valid component with nothing in it: no HTTP handler, so it loads nowhere.
 const EMPTY_COMPONENT: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
-
-/// The guest that misbehaves on purpose, from the units tests, built once per test run.
-fn misbehave_component() -> TestResult<PathBuf> {
-    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    Ok(BUILT
-        .get_or_init(|| {
-            build_component(
-                "crates/units/tests/guests/misbehave",
-                "misbehave",
-                "wasm32-wasip2",
-            )
-        })
-        .clone()?)
-}
-
-/// The addresses of the machines in the tests that run everywhere: three on Linux, and the one
-/// loopback address elsewhere.
-fn loopbacks() -> [Ipv4Addr; 3] {
-    if cfg!(target_os = "linux") {
-        [
-            Ipv4Addr::new(127, 0, 0, 1),
-            Ipv4Addr::new(127, 0, 0, 2),
-            Ipv4Addr::new(127, 0, 0, 3),
-        ]
-    } else {
-        [Ipv4Addr::LOCALHOST; 3]
-    }
-}
-
-/// Every distinct address at which `port` is reached through the machines on `ips`.
-fn entrances(ips: [Ipv4Addr; 3], port: u16) -> Vec<SocketAddr> {
-    let distinct: BTreeSet<Ipv4Addr> = ips.into_iter().collect();
-    distinct
-        .into_iter()
-        .map(|ip| SocketAddr::from((ip, port)))
-        .collect()
-}
 
 /// The machine the status places `app` on.
 fn placement(status: &MainframeStatus, app: &str) -> Option<String> {
@@ -114,17 +77,7 @@ async fn mainframe_get(
     address: SocketAddr,
     path: &str,
 ) -> TestResult<StatusCode> {
-    let tcp = TcpStream::connect(address).await?;
-    let tls = TlsConnector::from(tls)
-        .connect(ServerName::try_from(SERVER_NAME)?, tcp)
-        .await?;
-    let (mut sender, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
-    tokio::spawn(connection);
-    let request =
-        Request::get(format!("https://{SERVER_NAME}{path}")).body(Empty::<Bytes>::new())?;
-    let response = tokio::time::timeout(REQUEST_LIMIT, sender.send_request(request)).await??;
-    Ok(response.status())
+    Ok(unit_route::get(tls, address, path, &[]).await?.status())
 }
 
 /// An operator whose only endpoint is the machine named `name`.
