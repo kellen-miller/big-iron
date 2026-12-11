@@ -34,11 +34,23 @@ this (which machine gets the app, and the time, vary):
     acceptance: mainframe formed, 3 voters
     acceptance: app hello placed on machine-2
     acceptance: hello answered through machine-1, machine-2, machine-3
+    acceptance: app counter placed on machine-1
+    acceptance: counter answered 1, 2, 3 through machine-1, machine-2, machine-3
+    acceptance: app counter placed on machine-1
+    acceptance: counter starts again from 1 when deployed again
     acceptance: killed machine-2
     acceptance: app hello placed on machine-3
     acceptance: hello answered through machine-1, machine-3
+    acceptance: counter restarted from 1 after its machine was killed
     acceptance: recovered in 21 s
     acceptance: passed
+
+The second app, `counter`, keeps a count in memory. It shows that a unit
+keeps its state between requests, through whichever machine they enter, that
+deploying it again starts it from 1, and that a counter whose machine is
+killed starts from 1 on another machine. The last of those lines appears only
+when the counter ran on the machine that was killed; otherwise the counter
+goes on counting.
 
 Each run has its own directory, `target/acceptance/<time>/`. Machine
 consoles and every `bi` command with its output are in `logs/`; the
