@@ -1,53 +1,68 @@
 //! Running WebAssembly units with Wasmtime. This crate hides Wasmtime: callers load a component
-//! under an app name and hand it HTTP requests.
+//! under an app name, ask for a turn, and hand the turn an HTTP request.
 //!
-//! A unit is one running component. Every request gets a fresh store and instance, so no state
-//! survives between requests. Each request is held to three limits: [`UNIT_DEADLINE`] of wall
-//! time, one of [`UNIT_CONCURRENCY`] places, and [`UNIT_MEMORY`] bytes of linear memory.
+//! A unit is one loaded component, and it is one of two kinds, which [`Units::load`] reads from
+//! what the component exports and reports as a [`UnitKind`]:
+//!
+//! - A WASI 0.2 component (`wasi:http/incoming-handler@0.2`) is stateless. Every request gets a
+//!   fresh store and instance, so no state survives between requests. At most
+//!   [`UNIT_CONCURRENCY`] requests run at once, across all stateless units, each with
+//!   [`UNIT_MEMORY`] bytes of linear memory.
+//! - A WASI 0.3 component (`wasi:http/handler@0.3`) is stateful. It is one instance that lives
+//!   across requests and serves up to [`STATEFUL_TURNS`] of them at once, with [`STATEFUL_MEMORY`]
+//!   bytes for its state and everything in flight together. A supervisor starts a fresh instance
+//!   when it traps, runs out of memory or gets stuck; its state is lost.
+//!
+//! A request is served in two steps. [`Units::admit`] waits at most [`ADMIT_LIMIT`] for a turn and
+//! [`Turn::handle`] runs the request, which has [`UNIT_DEADLINE`] from the turn to be answered. The
+//! caller does not need to know which kind a unit is.
+
+mod limits;
+mod stateful;
+mod stateless;
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body::{Body, Frame};
+use http_body::Body;
+use http_body_util::LengthLimitError;
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, LengthLimitError};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::task::{JoinError, JoinHandle};
-use tokio::time::{Instant, Sleep};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::Instant;
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, UpdateDeadline};
+use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
-use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
-use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
+use wasmtime_wasi_http::p3::bindings::ServicePre;
 use wasmtime_wasi_http::{
     RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
 };
 
-/// Requests that may run in guests at once, across all apps.
+use limits::UnitLimits;
+
+/// Requests that may run in stateless units at once, across all of them.
 pub const UNIT_CONCURRENCY: usize = 4;
-/// Bytes one request's instance may hold, all its linear memories together.
+/// Bytes of linear memory one request of a stateless unit may hold, all its memories together.
 pub const UNIT_MEMORY: usize = 32 * 1024 * 1024;
-/// Time from the call to [`Units::handle`] to the last byte of the response body, including time
-/// spent waiting for a place.
+/// Bytes of linear memory a stateful unit may hold, all its memories together: its state and
+/// everything in flight on it. A guest that needs more dies, and the unit starts fresh.
+pub const STATEFUL_MEMORY: usize = 64 * 1024 * 1024;
+/// Requests one stateful unit serves at once. Further requests wait for a turn.
+pub const STATEFUL_TURNS: usize = 16;
+/// How long [`Units::admit`] waits for a turn.
+pub const ADMIT_LIMIT: Duration = Duration::from_secs(25);
+/// Time from a request's turn to the last byte of its response body. The request's caller is
+/// failed when it runs out; a stateful unit's work on the request carries on, because Wasmtime
+/// cannot cancel a guest task.
 pub const UNIT_DEADLINE: Duration = Duration::from_secs(30);
-/// Core instances one request's component may create.
-const UNIT_INSTANCES: usize = 16;
-/// Linear memories one request's instance may create. Equal to the instance cap: empty memories
-/// cost nothing against [`UNIT_MEMORY`], but each reserves address space, so Wasmtime's default
-/// of 10,000 would let a guest use up the machine's address space.
-const UNIT_MEMORIES: usize = UNIT_INSTANCES;
-/// Tables one request's instance may create.
-const UNIT_TABLES: usize = 16;
-/// Elements one table may grow to; each costs the host a pointer.
-const UNIT_TABLE_ELEMENTS: usize = 100_000;
+/// How long a stateful unit may go on with a request after its [`UNIT_DEADLINE`] before the unit
+/// is restarted.
+pub const STUCK_GRACE: Duration = Duration::from_secs(30);
 /// How often the ticker thread bumps the engine's epoch. A running guest yields on every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
@@ -61,8 +76,13 @@ pub enum UnitError {
     /// No component is loaded under the app name.
     #[error("no component is loaded under this app name")]
     NotLoaded,
+    /// The unit was unloaded or replaced while the request waited for its turn. The request never
+    /// reached the unit, so it may be sent again, to this machine or another: the machine's
+    /// routing of requests relies on that.
+    #[error("the unit left this machine")]
+    Gone,
     /// The bytes are not a component that answers `wasi:http` requests with the interfaces a unit
-    /// gets.
+    /// gets, or a stateful unit could not start (again).
     #[error("not a usable component: {0}")]
     InvalidComponent(String),
     /// The request cannot be handed to a guest, for example because it names no host.
@@ -71,11 +91,15 @@ pub enum UnitError {
     /// The guest crashed.
     #[error("the unit trapped: {0}")]
     Trapped(String),
+    /// The unit was restarted because a request, perhaps another one, was stuck. Everything in
+    /// flight when it happened fails with this.
+    #[error("the unit was restarted while the request was in flight")]
+    Restarted,
     /// The response was not complete within [`UNIT_DEADLINE`].
     #[error("the unit missed its deadline")]
     DeadlineExceeded,
-    /// No place among the [`UNIT_CONCURRENCY`] freed up before the request's deadline.
-    #[error("no place for the request freed up before its deadline")]
+    /// No turn freed up within [`ADMIT_LIMIT`].
+    #[error("no turn freed up in time")]
     Busy,
     /// The guest answered with a `wasi:http` error instead of a response.
     #[error("the unit answered with an error: {0}")]
@@ -88,13 +112,49 @@ pub enum UnitError {
     Host(String),
 }
 
+/// How a unit keeps state, decided by what its component exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitKind {
+    /// A WASI 0.2 component: a fresh instance for every request.
+    Stateless,
+    /// A WASI 0.3 component: one instance that lives across requests and serves several at once.
+    Stateful,
+}
+
+/// Why a stateful unit started a fresh instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartReason {
+    /// The guest crashed, or its task panicked. The requests in flight failed with
+    /// [`UnitError::Trapped`].
+    Trapped,
+    /// The guest was refused memory beyond [`STATEFUL_MEMORY`], which kills it. The requests in
+    /// flight failed with [`UnitError::Trapped`].
+    OutOfMemory,
+    /// A request was still in flight [`STUCK_GRACE`] after its deadline. The requests in flight
+    /// failed with [`UnitError::Restarted`].
+    Stuck,
+}
+
+/// A stateful unit starting a fresh instance, with the state of the old one lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restart {
+    pub reason: RestartReason,
+    /// What the guest or the supervisor reported, for people to read.
+    pub detail: String,
+}
+
 /// The WebAssembly engine and the components loaded on this machine, by app name.
 pub struct Units {
     engine: Engine,
     linker: Linker<UnitState>,
     components: Mutex<HashMap<String, Arc<Loaded>>>,
+    /// The places of stateless units.
     places: Arc<Semaphore>,
     ticks: Arc<EpochTicks>,
+    /// Where stateful units report their restarts.
+    feed: stateful::Feed,
+    /// The receiving end of the first feed, until [`Units::restarts`] takes it.
+    unclaimed: Mutex<Option<mpsc::UnboundedReceiver<(String, Restart)>>>,
 }
 
 /// Keeps the epoch ticker thread running. The units hold one and every store holds a clone, so the
@@ -103,10 +163,34 @@ pub struct Units {
 /// never be ended and holds its worker thread for good.
 struct EpochTicks;
 
-/// A compiled component, prepared once so that each request only instantiates it.
+/// A loaded component.
 struct Loaded {
     digest: [u8; 32],
-    pre: ProxyPre<UnitState>,
+    /// Closed when the component is unloaded or replaced, which ends the wait of every request
+    /// still waiting for a turn.
+    gone: Arc<Semaphore>,
+    kind: Kind,
+}
+
+enum Kind {
+    Stateless(Arc<stateless::Unit>),
+    Stateful(Arc<stateful::Unit>),
+}
+
+/// A component compiled and linked, not yet running.
+enum Compiled {
+    Stateless(ProxyPre<UnitState>),
+    Stateful(ServicePre<UnitState>),
+}
+
+/// A request's place in a unit, from [`Units::admit`].
+pub struct Turn {
+    kind: TurnKind,
+}
+
+enum TurnKind {
+    Stateless(stateless::Turn),
+    Stateful(stateful::Turn),
 }
 
 impl Units {
@@ -127,6 +211,14 @@ impl Units {
             .map_err(|error| UnitError::Host(format!("{error:#}")))?;
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
             .map_err(|error| UnitError::Host(format!("{error:#}")))?;
+        wasmtime_wasi::p3::clocks::add_to_linker(&mut linker)
+            .map_err(|error| UnitError::Host(format!("{error:#}")))?;
+        wasmtime_wasi::p3::random::add_to_linker(&mut linker)
+            .map_err(|error| UnitError::Host(format!("{error:#}")))?;
+        wasmtime_wasi::p3::cli::add_to_linker(&mut linker)
+            .map_err(|error| UnitError::Host(format!("{error:#}")))?;
+        wasmtime_wasi_http::p3::add_to_linker(&mut linker)
+            .map_err(|error| UnitError::Host(format!("{error:#}")))?;
 
         // A real thread, not a tokio task: a guest that computes without pause occupies an async
         // worker, and a ticker that needed a free worker would never run. It stops once the
@@ -144,24 +236,33 @@ impl Units {
             })
             .map_err(|error| UnitError::Host(format!("cannot start the epoch ticker: {error}")))?;
 
+        let (sender, receiver) = mpsc::unbounded_channel();
         Ok(Units {
             engine,
             linker,
             components: Mutex::new(HashMap::new()),
             places: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
             ticks,
+            feed: Arc::new(Mutex::new(sender)),
+            unclaimed: Mutex::new(Some(receiver)),
         })
     }
 
     /// Compiles `component` and loads it under `app`, replacing any component loaded under that
-    /// name. Requests in flight finish on the component they started with.
+    /// name; requests waiting for a turn on the old one fail with [`UnitError::Gone`], and
+    /// requests in flight finish on the component they started with. Returns the kind of unit
+    /// the component is.
+    ///
+    /// A stateful unit starts its instance here, and its driver and supervisor tasks with it, so
+    /// a component that cannot start is not loaded.
     ///
     /// # Errors
     ///
-    /// Returns [`UnitError::InvalidComponent`] if the bytes are not a component that exports the
-    /// `wasi:http` incoming handler using only the interfaces a unit gets, and [`UnitError::Host`]
-    /// if the compiling thread fails.
-    pub async fn load(&self, app: &str, component: &[u8]) -> Result<(), UnitError> {
+    /// Returns [`UnitError::InvalidComponent`] if the bytes are not a component that exports
+    /// either `wasi:http/handler@0.3` or `wasi:http/incoming-handler@0.2` using only the
+    /// interfaces a unit gets, or a stateful component cannot start, and [`UnitError::Host`] if
+    /// the compiling thread fails.
+    pub async fn load(&self, app: &str, component: &[u8]) -> Result<UnitKind, UnitError> {
         let digest: [u8; 32] = Sha256::digest(component).into();
         let engine = self.engine.clone();
         let linker = self.linker.clone();
@@ -169,27 +270,60 @@ impl Units {
 
         // Compiling takes seconds of CPU, so it runs on a blocking thread, never on an async
         // worker.
-        let pre = tokio::task::spawn_blocking(move || {
-            let component = Component::from_binary(&engine, &bytes)?;
-            ProxyPre::new(linker.instantiate_pre(&component)?)
-        })
-        .await
-        .map_err(|error| UnitError::Host(format!("the compiling thread failed: {error}")))?
-        .map_err(|error| UnitError::InvalidComponent(format!("{error:#}")))?;
+        let compiled = tokio::task::spawn_blocking(move || compile(&engine, &linker, &bytes))
+            .await
+            .map_err(|error| UnitError::Host(format!("the compiling thread failed: {error}")))??;
 
-        self.components
+        let gone = Arc::new(Semaphore::new(0));
+        let (kind, unit_kind) = match compiled {
+            Compiled::Stateless(pre) => {
+                let unit = stateless::Unit {
+                    engine: self.engine.clone(),
+                    ticks: Arc::clone(&self.ticks),
+                    pre,
+                };
+                (Kind::Stateless(Arc::new(unit)), UnitKind::Stateless)
+            }
+
+            Compiled::Stateful(pre) => {
+                let unit = Arc::new(stateful::Unit::new(
+                    app,
+                    self.engine.clone(),
+                    Arc::clone(&self.ticks),
+                    pre,
+                    Arc::clone(&gone),
+                    Arc::clone(&self.feed),
+                ));
+                let (store, service) = unit.instantiate().await?;
+                let driver = tokio::spawn(stateful::drive(Arc::clone(&unit), store, service));
+                tokio::spawn(stateful::supervise(Arc::clone(&unit), driver));
+                (Kind::Stateful(unit), UnitKind::Stateful)
+            }
+        };
+
+        let replaced = self
+            .components
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(app.to_owned(), Arc::new(Loaded { digest, pre }));
-        Ok(())
+            .insert(app.to_owned(), Arc::new(Loaded { digest, gone, kind }));
+        if let Some(replaced) = replaced {
+            replaced.gone.close();
+        }
+
+        Ok(unit_kind)
     }
 
-    /// Unloads the component loaded under `app`, if any. Requests in flight finish.
+    /// Unloads the component loaded under `app`, if any. Requests waiting for a turn fail with
+    /// [`UnitError::Gone`]; requests in flight finish.
     pub fn unload(&self, app: &str) {
-        self.components
+        let removed = self
+            .components
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(app);
+        if let Some(removed) = removed {
+            removed.gone.close();
+        }
     }
 
     /// Whether a component whose bytes have this SHA-256 digest is loaded under `app`.
@@ -201,27 +335,16 @@ impl Units {
             .is_some_and(|loaded| loaded.digest == *digest)
     }
 
-    /// Hands `request` to a fresh instance of the component loaded under `app`. Returns once the
-    /// guest has produced status and headers; the body follows as the guest writes it.
+    /// Waits for a turn at the unit loaded under `app`. Hand the request to the turn with
+    /// [`Turn::handle`]; its deadline counts from now.
     ///
     /// # Errors
     ///
     /// Returns [`UnitError::NotLoaded`] if nothing is loaded under `app`, [`UnitError::Busy`] if
-    /// no place frees up before the deadline, [`UnitError::DeadlineExceeded`] if the guest
-    /// produces no response in time, [`UnitError::Trapped`] if it crashes first,
-    /// [`UnitError::Failed`] or [`UnitError::Abandoned`] if it answers with an error or not at
-    /// all, [`UnitError::InvalidRequest`] if the request names no host, and [`UnitError::Host`]
-    /// if the store cannot be set up.
-    pub async fn handle<B>(
-        &self,
-        app: &str,
-        request: hyper::Request<B>,
-    ) -> Result<hyper::Response<UnitBody>, UnitError>
-    where
-        B: Body<Data = Bytes> + Send + 'static,
-        B::Error: Into<Box<dyn Error + Send + Sync>>,
-    {
-        let deadline = Instant::now() + UNIT_DEADLINE;
+    /// no turn comes within [`ADMIT_LIMIT`], [`UnitError::Gone`] if the unit is unloaded or
+    /// replaced while the request waits, [`UnitError::InvalidComponent`] if a stateful unit could
+    /// not start again after a restart, and [`UnitError::Host`] if the unit host failed.
+    pub async fn admit(&self, app: &str) -> Result<Turn, UnitError> {
         let loaded = self
             .components
             .lock()
@@ -230,168 +353,158 @@ impl Units {
             .map(Arc::clone)
             .ok_or(UnitError::NotLoaded)?;
 
-        // The semaphore is never closed, so the only way not to get a place is to run out of
-        // time while waiting.
-        let Ok(Ok(place)) =
-            tokio::time::timeout_at(deadline, Arc::clone(&self.places).acquire_owned()).await
-        else {
-            return Err(UnitError::Busy);
-        };
-
-        let mut store = Store::new(
-            &self.engine,
-            UnitState {
-                table: ResourceTable::new(),
-                wasi: WasiCtx::builder().build(),
-                http: WasiHttpCtx::new(),
-                hooks: NoOutbound,
-                limits: UnitLimits::default(),
-                _ticks: Arc::clone(&self.ticks),
-            },
-        );
-        store.limiter(|state| &mut state.limits);
-        // On every epoch tick the guest yields to the async runtime and then carries on. The
-        // deadline is enforced from outside, by ending the task that drives the guest. The yield
-        // is tokio's own: Wasmtime's built-in yield (`epoch_deadline_async_yield_and_update`)
-        // wakes the task at once, and a worker that only ever finds spinning guests to run then
-        // checks its timers so rarely that a 100 ms sleep takes seconds. `tokio::task::yield_now`
-        // lets the worker drive its timers before it resumes the guest.
-        store.set_epoch_deadline(1);
-        store.epoch_deadline_callback(|_| {
-            Ok(UpdateDeadline::YieldCustom(
-                1,
-                Box::pin(tokio::task::yield_now()),
-            ))
-        });
-
-        let request = request.map(|body| body.map_err(request_body_error));
-        let incoming = store
-            .data_mut()
-            .http()
-            .new_incoming_request(Scheme::Http, request)
-            .map_err(|error| UnitError::InvalidRequest(format!("{error:#}")))?;
-        let (respond, response) = oneshot::channel();
-        let outparam = store
-            .data_mut()
-            .http()
-            .new_response_outparam(respond)
-            .map_err(|error| UnitError::Host(format!("{error:#}")))?;
-
-        // The task and the response body share the place, so it frees only once the guest has
-        // stopped and the body is complete or abandoned.
-        let place = Arc::new(place);
-        let task_place = Arc::clone(&place);
-        let mut guest = Guest {
-            task: tokio::spawn(async move {
-                let _place = task_place;
-                let proxy = loaded.pre.instantiate_async(&mut store).await?;
-                proxy
-                    .wasi_http_incoming_handler()
-                    .call_handle(&mut store, incoming, outparam)
-                    .await
-            }),
-            _place: place,
-        };
-
-        let response = match tokio::time::timeout_at(deadline, response).await {
-            Ok(Ok(Ok(response))) => response,
-            Ok(Ok(Err(code))) => return Err(UnitError::Failed(format!("{code:?}"))),
-            // The guest dropped the response without setting it: it trapped or returned early.
-            Ok(Err(_)) => {
-                return Err(
-                    match tokio::time::timeout_at(deadline, &mut guest.task).await {
-                        Ok(ended) => guest_failure(ended),
-                        Err(_) => UnitError::DeadlineExceeded,
-                    },
-                );
-            }
-            Err(_) => return Err(UnitError::DeadlineExceeded),
-        };
-
-        let (parts, body) = response.into_parts();
-        let body = ResponseBody {
-            body,
-            deadline: Box::pin(tokio::time::sleep_until(deadline)),
-            guest: Some(guest),
-            cut: false,
-        };
-        Ok(hyper::Response::from_parts(parts, body.boxed_unsync()))
-    }
-}
-
-/// A request's hold on the guest that serves it. Dropping it ends the task that drives the guest,
-/// so a finished or abandoned request never leaves a guest running.
-struct Guest {
-    task: JoinHandle<wasmtime::Result<()>>,
-    _place: Arc<OwnedSemaphorePermit>,
-}
-
-impl Drop for Guest {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// Why a guest task ended without delivering a complete response.
-fn guest_failure(ended: Result<wasmtime::Result<()>, JoinError>) -> UnitError {
-    match ended {
-        Ok(Ok(())) => UnitError::Abandoned,
-        Ok(Err(trap)) => UnitError::Trapped(format!("{trap:#}")),
-        Err(error) => UnitError::Trapped(error.to_string()),
-    }
-}
-
-/// The guest's response body, cut off with an error at the deadline. It holds the guest until the
-/// body ends.
-struct ResponseBody {
-    body: HyperOutgoingBody,
-    deadline: Pin<Box<Sleep>>,
-    /// `None` once the body has ended, cleanly or with an error.
-    guest: Option<Guest>,
-    /// Set when the guest stopped writing before finishing the body.
-    cut: bool,
-}
-
-impl Body for ResponseBody {
-    type Data = Bytes;
-    type Error = UnitError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, UnitError>>> {
-        let this = self.get_mut();
-        let Some(guest) = this.guest.as_mut() else {
-            return Poll::Ready(None);
-        };
-
-        if this.deadline.as_mut().poll(cx).is_ready() {
-            this.guest = None;
-            return Poll::Ready(Some(Err(UnitError::DeadlineExceeded)));
-        }
-
-        if !this.cut {
-            match Pin::new(&mut this.body).poll_frame(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(frame))) => return Poll::Ready(Some(Ok(frame))),
-                Poll::Ready(None) => {
-                    this.guest = None;
-                    return Poll::Ready(None);
+        let waiting = async {
+            match &loaded.kind {
+                Kind::Stateless(unit) => {
+                    // The semaphore is never closed, so the only way not to get a place is to
+                    // wait for one.
+                    let place = Arc::clone(&self.places)
+                        .acquire_owned()
+                        .await
+                        .map_err(|error| UnitError::Host(error.to_string()))?;
+                    Ok(TurnKind::Stateless(stateless::Turn {
+                        unit: Arc::clone(unit),
+                        place,
+                        started: Instant::now(),
+                    }))
                 }
-                // A trap drops the guest's store, which cuts the body; the task ends at the same
-                // moment. Wait for it to learn why.
-                Poll::Ready(Some(Err(_))) => this.cut = true,
-            }
-        }
 
-        match Pin::new(&mut guest.task).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(ended) => {
-                this.guest = None;
-                Poll::Ready(Some(Err(guest_failure(ended))))
+                Kind::Stateful(unit) => unit.admit().await.map(TurnKind::Stateful),
+            }
+        };
+
+        // `gone` has no permits, so waiting for one ends only when it is closed.
+        tokio::select! {
+            biased;
+            _ = loaded.gone.acquire() => Err(UnitError::Gone),
+            turn = tokio::time::timeout(ADMIT_LIMIT, waiting) => {
+                turn.unwrap_or(Err(UnitError::Busy)).map(|kind| Turn { kind })
             }
         }
     }
+
+    /// The restarts of stateful units, as `(app, restart)`, each reported once and in order,
+    /// without polling. Restarts from before the first call are kept for it. A later call starts a
+    /// new feed: it gets the restarts from then on, and the earlier receiver ends. The machine
+    /// reads this to tell the mainframe why a unit restarted.
+    pub fn restarts(&self) -> mpsc::UnboundedReceiver<(String, Restart)> {
+        if let Some(first) = self
+            .unclaimed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return first;
+        }
+
+        let (sender, receiver) = mpsc::unbounded_channel();
+        *self.feed.lock().unwrap_or_else(PoisonError::into_inner) = sender;
+        receiver
+    }
+}
+
+impl Drop for Units {
+    /// Unloads everything, which ends the supervisors of stateful units once their requests have.
+    fn drop(&mut self) {
+        let components = std::mem::take(
+            &mut *self
+                .components
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for loaded in components.values() {
+            loaded.gone.close();
+        }
+    }
+}
+
+impl Turn {
+    /// Hands `request` to the unit. Returns once the guest has produced status and headers; the
+    /// body follows as the guest writes it. The request has [`UNIT_DEADLINE`] from the turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnitError::DeadlineExceeded`] if the guest produces no response in time,
+    /// [`UnitError::Trapped`] if it crashes first (on a stateful unit, also when another request
+    /// crashes it or it runs out of memory), [`UnitError::Restarted`] if a stateful unit is
+    /// restarted because a request was stuck, [`UnitError::Failed`] or [`UnitError::Abandoned`]
+    /// if it answers with an error or not at all, [`UnitError::InvalidRequest`] if the request
+    /// names no host, and [`UnitError::Host`] if the store cannot be set up.
+    pub async fn handle<B>(
+        self,
+        request: hyper::Request<B>,
+    ) -> Result<hyper::Response<UnitBody>, UnitError>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn Error + Send + Sync>>,
+    {
+        match self.kind {
+            TurnKind::Stateless(turn) => turn.handle(request).await,
+            TurnKind::Stateful(turn) => turn.handle(request).await,
+        }
+    }
+}
+
+/// Compiles `bytes` and links it, and reads from its exports which kind of unit it is.
+fn compile(
+    engine: &Engine,
+    linker: &Linker<UnitState>,
+    bytes: &[u8],
+) -> Result<Compiled, UnitError> {
+    let invalid = |error: wasmtime::Error| UnitError::InvalidComponent(format!("{error:#}"));
+    let component = Component::from_binary(engine, bytes).map_err(invalid)?;
+    let component_type = component.component_type();
+    let exports: Vec<&str> = component_type
+        .exports(engine)
+        .map(|(name, _)| name)
+        .collect();
+    let exports_with = |prefix: &str| exports.iter().any(|name| name.starts_with(prefix));
+    let stateful = exports_with("wasi:http/handler@0.3.");
+    let stateless = exports_with("wasi:http/incoming-handler@0.2.");
+    if !stateful && !stateless {
+        return Err(UnitError::InvalidComponent(
+            "the component exports neither wasi:http/handler@0.3 nor wasi:http/incoming-handler@0.2"
+                .to_owned(),
+        ));
+    }
+
+    let pre = linker.instantiate_pre(&component).map_err(invalid)?;
+    if stateful {
+        Ok(Compiled::Stateful(ServicePre::new(pre).map_err(invalid)?))
+    } else {
+        Ok(Compiled::Stateless(ProxyPre::new(pre).map_err(invalid)?))
+    }
+}
+
+/// A store for one instance with no files, environment, arguments or network, capped at
+/// `memory_cap` bytes of linear memory. On every epoch tick its guest yields to the async runtime
+/// and then carries on.
+fn new_store(engine: &Engine, ticks: &Arc<EpochTicks>, memory_cap: usize) -> Store<UnitState> {
+    let mut store = Store::new(
+        engine,
+        UnitState {
+            table: ResourceTable::new(),
+            wasi: WasiCtx::builder().build(),
+            http: WasiHttpCtx::new(),
+            hooks: NoOutbound,
+            limits: UnitLimits::new(memory_cap),
+            _ticks: Arc::clone(ticks),
+        },
+    );
+    store.limiter(|state| &mut state.limits);
+    // The deadline is enforced from outside, by ending the task that drives the guest. The yield
+    // is tokio's own: Wasmtime's built-in yield (`epoch_deadline_async_yield_and_update`)
+    // wakes the task at once, and a worker that only ever finds spinning guests to run then
+    // checks its timers so rarely that a 100 ms sleep takes seconds. `tokio::task::yield_now`
+    // lets the worker drive its timers before it resumes the guest.
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(|_| {
+        Ok(UpdateDeadline::YieldCustom(
+            1,
+            Box::pin(tokio::task::yield_now()),
+        ))
+    });
+    store
 }
 
 /// Converts an error from the caller's request body into the one `wasi:http` hands the guest.
@@ -404,8 +517,8 @@ fn request_body_error(error: impl Into<Box<dyn Error + Send + Sync>>) -> wasmtim
     }
 }
 
-/// One request's store data: WASI with no files, environment, arguments or network, and
-/// `wasi:http` with outbound requests refused.
+/// One store's data: WASI with no files, environment, arguments or network, and `wasi:http` with
+/// outbound requests refused.
 struct UnitState {
     table: ResourceTable,
     wasi: WasiCtx,
@@ -451,57 +564,5 @@ impl WasiHttpHooks for NoOutbound {
         _done: Completion,
     ) -> Sent {
         Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
-    }
-}
-
-/// Caps one request's instance at [`UNIT_MEMORY`] bytes across all of its linear memories, which
-/// Wasmtime's `StoreLimits` counts one by one, and at a few instances and tables.
-#[derive(Default)]
-struct UnitLimits {
-    /// Bytes of linear memory granted so far. A growth that was granted but then failed stays
-    /// counted, which only makes the limit stricter.
-    memory: usize,
-}
-
-impl ResourceLimiter for UnitLimits {
-    fn memory_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        // A growth past the memory's own maximum fails anyway; do not count it.
-        if maximum.is_some_and(|maximum| desired > maximum) {
-            return Ok(false);
-        }
-
-        let memory = self.memory.saturating_sub(current).saturating_add(desired);
-        if memory > UNIT_MEMORY {
-            return Ok(false);
-        }
-
-        self.memory = memory;
-        Ok(true)
-    }
-
-    fn table_growing(
-        &mut self,
-        _current: usize,
-        desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        Ok(desired <= UNIT_TABLE_ELEMENTS)
-    }
-
-    fn instances(&self) -> usize {
-        UNIT_INSTANCES
-    }
-
-    fn tables(&self) -> usize {
-        UNIT_TABLES
-    }
-
-    fn memories(&self) -> usize {
-        UNIT_MEMORIES
     }
 }

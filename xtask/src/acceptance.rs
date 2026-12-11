@@ -1,6 +1,8 @@
 //! The acceptance scenario, `cargo xtask acceptance`: three machines of two CPU types, attached to
-//! one hub, form one mainframe; an app is deployed and answers through every machine; the machine
-//! running it is killed, and the app answers again from another machine. The rig plays the
+//! one hub, form one mainframe; an app is deployed and answers through every machine; a second app
+//! that keeps a count is deployed and counts through every machine, and starts again from 1 when
+//! deployed again; the machine running the first app is killed, and the first app answers again
+//! from another machine. The rig plays the
 //! operator: it runs the `bi` binary the way a person would and reads each new machine's join
 //! code off that machine's console. No secret is passed to any machine.
 
@@ -61,6 +63,10 @@ const UNIT_PORT: u16 = 8080;
 const APP_NAME: &str = "hello";
 /// What the demo app answers on `/`.
 const APP_GREETING: &str = "hello from big iron\n";
+/// The port the counter app answers on inside every machine.
+const COUNTER_PORT: u16 = 8081;
+/// The name the counter app is deployed as.
+const COUNTER_NAME: &str = "counter";
 /// The response header naming the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
 
@@ -69,10 +75,11 @@ const MACHINES: usize = 3;
 /// The symbols in a join code, without its dashes.
 const JOIN_CODE_SYMBOLS: usize = 20;
 
-/// A machine's name and the host endpoint forwarded to its [`UNIT_PORT`].
+/// A machine's name and the host endpoints forwarded to its [`UNIT_PORT`] and [`COUNTER_PORT`].
 struct AppEndpoint {
     machine: String,
     endpoint: SocketAddr,
+    counter_endpoint: SocketAddr,
 }
 
 /// The rig once the mainframe is formed. `machines[i]`, `endpoints[i]` (forwarded to its
@@ -134,9 +141,10 @@ pub(crate) fn run(root: &Path, keep: bool) -> Result<()> {
 fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) -> Result<()> {
     let mut formed = form_mainframe(root, run_dir, progress)?;
     deploy_app(root, &formed, progress)?;
+    counter_steps(root, &formed, progress)?;
     let killed = fail_over(&mut formed, progress)?;
 
-    // 11. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
+    // 14. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
     //     socket. With `keep`, the pass is reported first and both stay until a signal.
     if keep {
         println!("acceptance: passed");
@@ -144,7 +152,7 @@ fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) ->
     }
 
     // Not printed, so `acceptance: passed` follows the recovery time directly.
-    "11. stop the machines and the hub".clone_into(&mut progress.current);
+    "14. stop the machines and the hub".clone_into(&mut progress.current);
     drop(formed.machines);
     let socket = formed.hub.socket().to_owned();
     drop(formed.hub);
@@ -162,52 +170,27 @@ fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) ->
 /// Step 8: deploys the demo app, waits for its placement, and reaches it through every machine,
 /// each answering with the unit on the machine it is placed on.
 fn deploy_app(root: &Path, formed: &Formed, progress: &mut Progress) -> Result<()> {
-    let bi = &formed.bi;
     progress.step("8. build the demo app");
-    let component = app::build(root)?;
-    let component = component
-        .to_str()
-        .with_context(|| format!("{} is not UTF-8", component.display()))?;
-
-    progress.step(format!("8. bi deploy {APP_NAME}"));
-    let port = UNIT_PORT.to_string();
-    let endpoint_args: Vec<String> = formed.endpoints.iter().map(ToString::to_string).collect();
-    let mut args = vec!["deploy", APP_NAME, component, "--port", &port];
-    for endpoint in &endpoint_args {
-        args.extend(["--endpoint", endpoint]);
-    }
-    bi.run(&args)?;
-
-    progress.step(format!("8. wait for {APP_NAME} to be placed"));
-    let status = bi.poll_status(
-        &formed.endpoints,
-        &format!("placement of {APP_NAME}"),
-        Instant::now(),
-        JOIN_LIMIT,
-        |status| status.placement(APP_NAME).is_some(),
-    )?;
-    let placed_on = status
-        .placement(APP_NAME)
-        .context("the placement vanished from the status")?;
-    println!("acceptance: app {APP_NAME} placed on {placed_on}");
+    let component = build_component(root, app::HELLO)?;
+    let placed_on = deploy(formed, 8, APP_NAME, &component, UNIT_PORT, progress)?;
 
     // Every machine answers for the app, each within its own limit, which includes compiling
     // the unit.
-    let answer_limit = if formed.emulated {
-        ANSWER_LIMIT_EMULATED
-    } else {
-        ANSWER_LIMIT
-    };
     for app_endpoint in &formed.app_endpoints {
         let machine = &app_endpoint.machine;
         progress.step(format!("8. reach {APP_NAME} through {machine}"));
-        wait_for_answer(app_endpoint, placed_on, Instant::now(), answer_limit)?;
+        wait_for_answer(
+            app_endpoint,
+            &placed_on,
+            Instant::now(),
+            formed.answer_limit(),
+        )?;
 
         let query = format!("through={machine}");
         let answer = http::get(app_endpoint.endpoint, &format!("/echo?{query}"))?;
         if answer.status != 200
             || answer.body != query
-            || answer.machine.as_deref() != Some(placed_on)
+            || answer.machine.as_deref() != Some(placed_on.as_str())
         {
             bail!(
                 "{machine} answered /echo?{query} with {answer:?}, not {query:?} from {placed_on}"
@@ -227,16 +210,148 @@ fn deploy_app(root: &Path, formed: &Formed, progress: &mut Progress) -> Result<(
     Ok(())
 }
 
-/// Steps 9 and 10: kills the machine that runs the app, like pulling its power, and waits until
+/// Builds `app` and returns the path of its component.
+fn build_component(root: &Path, app: app::App) -> Result<String> {
+    let component = app::build(root, app)?;
+    component
+        .to_str()
+        .map(str::to_owned)
+        .with_context(|| format!("{} is not UTF-8", component.display()))
+}
+
+/// Runs `bi deploy <name> <component> --port <port>` and waits until the mainframe places the app,
+/// then returns the machine it is placed on. Deploying a name again replaces the app.
+fn deploy(
+    formed: &Formed,
+    step: u8,
+    name: &str,
+    component: &str,
+    port: u16,
+    progress: &mut Progress,
+) -> Result<String> {
+    progress.step(format!("{step}. bi deploy {name}"));
+    let port = port.to_string();
+    let endpoint_args: Vec<String> = formed.endpoints.iter().map(ToString::to_string).collect();
+    let mut args = vec!["deploy", name, component, "--port", &port];
+    for endpoint in &endpoint_args {
+        args.extend(["--endpoint", endpoint]);
+    }
+    formed.bi.run(&args)?;
+
+    progress.step(format!("{step}. wait for {name} to be placed"));
+    let status = formed.bi.poll_status(
+        &formed.endpoints,
+        &format!("placement of {name}"),
+        Instant::now(),
+        JOIN_LIMIT,
+        |status| status.placement(name).is_some(),
+    )?;
+    let placed_on = status
+        .placement(name)
+        .context("the placement vanished from the status")?
+        .to_owned();
+    println!("acceptance: app {name} placed on {placed_on}");
+    Ok(placed_on)
+}
+
+/// Steps 9 to 11: deploys the counter app beside the demo app, calls it once through each machine
+/// and requires the count to rise by one each time, then deploys it again and requires it to start
+/// from 1.
+fn counter_steps(root: &Path, formed: &Formed, progress: &mut Progress) -> Result<()> {
+    progress.step("9. build the counter app");
+    let component = build_component(root, app::COUNTER)?;
+    deploy(formed, 9, COUNTER_NAME, &component, COUNTER_PORT, progress)?;
+
+    let mut counts = Vec::new();
+    let mut machines = Vec::new();
+    for (index, app_endpoint) in formed.app_endpoints.iter().enumerate() {
+        let count = index + 1;
+        progress.step(format!(
+            "10. call {COUNTER_NAME} through {}",
+            app_endpoint.machine
+        ));
+        expect_count(app_endpoint, count, Instant::now(), formed.answer_limit())?;
+        counts.push(count.to_string());
+        machines.push(app_endpoint.machine.as_str());
+    }
+
+    println!(
+        "acceptance: {COUNTER_NAME} answered {} through {}",
+        counts.join(", "),
+        machines.join(", ")
+    );
+
+    deploy(formed, 11, COUNTER_NAME, &component, COUNTER_PORT, progress)?;
+    let first = &formed.app_endpoints[0];
+    progress.step(format!(
+        "11. call {COUNTER_NAME} through {} again",
+        first.machine
+    ));
+    expect_count(first, 1, Instant::now(), formed.answer_limit())?;
+    println!("acceptance: {COUNTER_NAME} starts again from 1 when deployed again");
+    Ok(())
+}
+
+/// Step 13, after the kill: calls the counter through the first survivor. When the counter ran on
+/// the killed machine it starts again from 1, otherwise it goes on from the count it had.
+fn counter_after_kill(
+    formed: &Formed,
+    killed_index: usize,
+    was_on_killed: bool,
+    killed_at: Instant,
+    limit: Duration,
+    progress: &mut Progress,
+) -> Result<()> {
+    let survivor = formed
+        .app_endpoints
+        .iter()
+        .enumerate()
+        .find(|(index, _)| *index != killed_index)
+        .map(|(_, app_endpoint)| app_endpoint)
+        .context("no machine survived")?;
+    progress.step(format!(
+        "13. call {COUNTER_NAME} through {} after the kill",
+        survivor.machine
+    ));
+    if was_on_killed {
+        expect_count(survivor, 1, killed_at, limit)?;
+        println!("acceptance: {COUNTER_NAME} restarted from 1 after its machine was killed");
+    } else {
+        expect_count(survivor, 2, killed_at, limit)?;
+    }
+
+    Ok(())
+}
+
+/// Calls the counter through `app_endpoint`, waiting until it answers 200, and requires it to
+/// answer `counter=<count>`. Fails once `limit` has passed since `started`.
+fn expect_count(
+    app_endpoint: &AppEndpoint,
+    count: usize,
+    started: Instant,
+    limit: Duration,
+) -> Result<()> {
+    let machine = &app_endpoint.machine;
+    let answer = poll_until_ok(machine, app_endpoint.counter_endpoint, started, limit)?;
+    let expected = format!("counter={count}\n");
+    if answer.body != expected {
+        bail!("{machine} answered the counter with {answer:?}, not {expected:?}");
+    }
+
+    Ok(())
+}
+
+/// Steps 12 and 13: kills the machine that runs the app, like pulling its power, and waits until
 /// the mainframe marks it down, places the app on another machine, and the app answers from there
 /// through every surviving machine. Returns the index of the killed machine.
 fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
-    progress.step(format!("9. find the machine that runs {APP_NAME}"));
+    progress.step(format!("12. find the machine that runs {APP_NAME}"));
     let status = formed.bi.status(&formed.endpoints)?;
     let killed = status
         .placement(APP_NAME)
         .with_context(|| format!("{APP_NAME} is not placed: {status:?}"))?
         .to_owned();
+    let counter_was_on_killed = status.placement(COUNTER_NAME) == Some(killed.as_str());
     let killed_index = formed
         .app_endpoints
         .iter()
@@ -245,7 +360,7 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
             format!("{APP_NAME} is placed on {killed}, which the rig did not start")
         })?;
 
-    progress.step(format!("9. kill {killed}"));
+    progress.step(format!("12. kill {killed}"));
     formed.machines[killed_index].kill()?;
     let killed_at = Instant::now();
     println!("acceptance: killed {killed}");
@@ -265,11 +380,11 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
     };
 
     progress.step(format!(
-        "10. wait for {killed} to be down and {APP_NAME} placed elsewhere"
+        "13. wait for {killed} to be down and the apps placed elsewhere"
     ));
     let status = formed.bi.poll_status(
         &survivor_endpoints,
-        &format!("{killed} down with {APP_NAME} placed elsewhere"),
+        &format!("{killed} down with {APP_NAME} and {COUNTER_NAME} placed elsewhere"),
         killed_at,
         recovery_limit,
         |status| {
@@ -277,9 +392,11 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
                 .machines
                 .iter()
                 .any(|line| line.name == killed && line.status == "Down");
-            down && status
-                .placement(APP_NAME)
-                .is_some_and(|placed_on| placed_on != killed)
+            down && [APP_NAME, COUNTER_NAME].iter().all(|app| {
+                status
+                    .placement(app)
+                    .is_some_and(|placed_on| placed_on != killed)
+            })
         },
     )?;
     let placed_on = status
@@ -313,12 +430,21 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
     for index in &survivors {
         let app_endpoint = &formed.app_endpoints[*index];
         progress.step(format!(
-            "10. reach {APP_NAME} through {} again",
+            "13. reach {APP_NAME} through {} again",
             app_endpoint.machine
         ));
         wait_for_answer(app_endpoint, &placed_on, killed_at, recovery_limit)?;
         names.push(app_endpoint.machine.as_str());
     }
+
+    counter_after_kill(
+        formed,
+        killed_index,
+        counter_was_on_killed,
+        killed_at,
+        recovery_limit,
+        progress,
+    )?;
 
     let recovered = killed_at.elapsed();
     println!(
@@ -338,7 +464,7 @@ fn wait_for_answer(
     limit: Duration,
 ) -> Result<()> {
     let machine = &app_endpoint.machine;
-    let answer = poll_until_ok(app_endpoint, started, limit)?;
+    let answer = poll_until_ok(machine, app_endpoint.endpoint, started, limit)?;
     if answer.body != APP_GREETING || answer.machine.as_deref() != Some(placed_on) {
         bail!("{machine} answered / with {answer:?}, not {APP_GREETING:?} from {placed_on}");
     }
@@ -346,18 +472,18 @@ fn wait_for_answer(
     Ok(())
 }
 
-/// Asks the app for `/` through `app_endpoint` every [`ANSWER_POLL_INTERVAL`] until it answers
-/// 200. While a unit compiles or moves the answer is 502 or 503; a refused or cut connection,
+/// Asks the app for `/` at `endpoint`, reached through `machine`, every [`ANSWER_POLL_INTERVAL`]
+/// until it answers 200. While a unit compiles or moves the answer is 502 or 503; a refused or cut connection,
 /// before a machine's listener is open, also only means "not yet". Fails once `limit` has passed
 /// since `started`.
 fn poll_until_ok(
-    app_endpoint: &AppEndpoint,
+    machine: &str,
+    endpoint: SocketAddr,
     started: Instant,
     limit: Duration,
 ) -> Result<http::Answer> {
-    let machine = &app_endpoint.machine;
     loop {
-        let last = http::get(app_endpoint.endpoint, "/");
+        let last = http::get(endpoint, "/");
         match &last {
             Ok(answer) if answer.status == 200 => return last,
             Ok(answer) if answer.status != 502 && answer.status != 503 => {
@@ -430,6 +556,17 @@ fn keep_until_signalled(formed: &Formed, killed: usize) -> Result<()> {
     }
 
     Ok(())
+}
+
+impl Formed {
+    /// How long each machine may take to answer for a newly placed app.
+    fn answer_limit(&self) -> Duration {
+        if self.emulated {
+            ANSWER_LIMIT_EMULATED
+        } else {
+            ANSWER_LIMIT
+        }
+    }
 }
 
 impl Progress {

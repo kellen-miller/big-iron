@@ -81,6 +81,8 @@ pub struct Machine {
     listener: Listener,
     duties: JoinHandle<()>,
     ingress: JoinHandle<()>,
+    /// Logs the restarts of stateful units and tells the mainframe.
+    restarts: JoinHandle<()>,
 }
 
 impl Machine {
@@ -186,10 +188,14 @@ impl Machine {
         }
     }
 
-    /// Stops the ingress, which closes every app's port, and the leader duties, closes the
-    /// listener with every connection, and stops consensus.
+    /// Stops the ingress, which closes every app's port, the leader duties and the report of unit
+    /// restarts, closes the listener with every connection, and stops consensus.
     pub async fn stop(self) {
-        for (task, handle) in [("ingress", self.ingress), ("leader duties", self.duties)] {
+        for (task, handle) in [
+            ("ingress", self.ingress),
+            ("leader duties", self.duties),
+            ("unit restarts", self.restarts),
+        ] {
             handle.abort();
             if let Err(error) = handle.await
                 && !error.is_cancelled()
@@ -242,8 +248,10 @@ impl Prepared {
             }
         };
 
-        // 2. The engine that runs units, with nothing loaded yet.
+        // 2. The engine that runs units, with nothing loaded yet. Restarts of stateful units
+        //    queue in `restarts` until step 7 starts the task that reports them.
         let units = Units::start()?;
+        let restarts = units.restarts();
 
         // 3. Consensus, empty until it is initialized or the leader adds this machine. Its
         //    connections to other machines also carry the app requests forwarded to them.
@@ -298,7 +306,9 @@ impl Prepared {
         let duties = tokio::spawn(leader::run(Arc::clone(&consensus), node));
 
         // 7. The ingress: a listener on every app's port, the units placed here loaded, and
-        //    requests answered here or passed to the machine that has the unit.
+        //    requests answered here or passed to the machine that has the unit. Beside it, the
+        //    task that logs every restart of a stateful unit and tells the mainframe.
+        let restarts = tokio::spawn(ingress::report_restarts(Arc::clone(&ingress), restarts));
         let ingress = tokio::spawn(ingress::run(ingress, listen_ip));
 
         Ok(Machine {
@@ -309,6 +319,7 @@ impl Prepared {
             listener,
             duties,
             ingress,
+            restarts,
         })
     }
 }

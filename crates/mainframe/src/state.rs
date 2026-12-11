@@ -153,8 +153,17 @@ pub enum Command {
         port: u16,
         component: Component,
     },
-    /// Places the unit of `app` on `node`.
+    /// Places the unit of `app` on `node`, under a new incarnation.
     PlaceUnit { app: AppName, node: NodeId },
+    /// Records that the machine running the unit of `app` restarted it. The unit ran under
+    /// `incarnation`, and `at` is when the machine saw it restart. Applied only while the app's
+    /// placement still has that incarnation.
+    NoteUnitRestart {
+        app: AppName,
+        incarnation: u64,
+        reason: RestartReason,
+        at: u64,
+    },
 }
 
 impl fmt::Display for Command {
@@ -166,6 +175,9 @@ impl fmt::Display for Command {
             Command::MarkMachineDown { node } => write!(f, "mark node {node} down"),
             Command::DeployApp { name, port, .. } => write!(f, "deploy app {name} on port {port}"),
             Command::PlaceUnit { app, node } => write!(f, "place app {app} on node {node}"),
+            Command::NoteUnitRestart {
+                app, incarnation, ..
+            } => write!(f, "note a restart of app {app} incarnation {incarnation}"),
         }
     }
 }
@@ -202,6 +214,36 @@ pub struct AppRecord {
     pub component: Component,
 }
 
+/// Where an app's unit is placed, and the incarnation it runs under. A machine runs a unit under
+/// one incarnation and replaces the unit, with its state, when the incarnation changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub node: NodeId,
+    /// Every placement and every deploy of a placed app takes a new one, higher than any before.
+    pub incarnation: u64,
+}
+
+/// Why a machine restarted a unit, as the mainframe records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RestartReason {
+    /// The unit crashed.
+    Trapped,
+    /// The unit was refused memory beyond its limit.
+    OutOfMemory,
+    /// A request ran well past its deadline.
+    Stuck,
+}
+
+/// The last time a machine restarted an app's unit under its current placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct UnitRestart {
+    /// The incarnation the unit ran under.
+    pub incarnation: u64,
+    pub reason: RestartReason,
+    /// Seconds since the Unix epoch.
+    pub at: u64,
+}
+
 /// What `bi mainframe status` shows. It never contains the authority key, a key fingerprint, a
 /// join code or component bytes. It describes what the mainframe intends: whether a unit has
 /// actually loaded on its machine is not part of it. `bi mainframe status --json` prints it.
@@ -225,6 +267,9 @@ pub struct AppStatusLine {
     pub placed_on: Option<String>,
     /// The SHA-256 digest of the component, as hex.
     pub digest: String,
+    /// The last restart of the unit under its current placement. A new placement or a deploy
+    /// clears it.
+    pub last_restart: Option<UnitRestart>,
 }
 
 /// How much of [`APPS_BUDGET`] the components use.
@@ -262,8 +307,13 @@ pub struct State {
     pub(crate) replaced_voters: Option<BTreeSet<NodeId>>,
     pub(crate) learners: BTreeSet<NodeId>,
     pub(crate) apps: BTreeMap<AppName, AppRecord>,
-    /// The machine each placed app's unit is placed on. An app that is not here has no placement.
-    pub(crate) placements: BTreeMap<AppName, NodeId>,
+    /// Where each placed app's unit is placed. An app that is not here has no placement.
+    pub(crate) placements: BTreeMap<AppName, Placement>,
+    /// The last incarnation given to a placement; zero before the first.
+    pub(crate) last_incarnation: u64,
+    /// The last restart of each placed app's unit, only while it is under the placement's
+    /// incarnation.
+    pub(crate) restarts: BTreeMap<AppName, UnitRestart>,
 }
 
 /// Checks what a deploy asks for without the state: the port is one apps may take and the
@@ -315,6 +365,12 @@ impl State {
                 component,
             } => self.deploy(name, *port, component),
             Command::PlaceUnit { app, node } => self.place(app, *node),
+            Command::NoteUnitRestart {
+                app,
+                incarnation,
+                reason,
+                at,
+            } => self.note_unit_restart(app, *incarnation, *reason, *at),
         }
     }
 
@@ -363,16 +419,19 @@ impl State {
 
             Some(record) => {
                 record.status = MachineStatus::Down;
-                self.placements.retain(|_, placed| *placed != node);
+                self.placements.retain(|_, placed| placed.node != node);
+                self.restarts
+                    .retain(|app, _| self.placements.contains_key(app));
                 Outcome::Applied
             }
         }
     }
 
     /// Implements `Deploy(a)` of `specs/Placement.tla`: a new app is recorded with no placement.
-    /// Deploying an app again on the same port replaces its component and keeps its placement;
-    /// changing its port is not supported. The components of all apps, as they would be after
-    /// this deploy, must fit in [`APPS_BUDGET`].
+    /// Deploying an app again on the same port replaces its component and keeps its machine, but
+    /// gives the placement a new incarnation, so the machine starts the unit empty even when the
+    /// component is the same; changing its port is not supported. The components of all apps, as
+    /// they would be after this deploy, must fit in [`APPS_BUDGET`].
     fn deploy(&mut self, name: &AppName, port: u16, component: &Component) -> Outcome {
         let size = component.bytes().len();
         if let Err(reason) = check_app_request(port, size) {
@@ -413,6 +472,12 @@ impl State {
                 component: component.clone(),
             },
         );
+        if let Some(placement) = self.placements.get_mut(name) {
+            self.last_incarnation += 1;
+            placement.incarnation = self.last_incarnation;
+            self.restarts.remove(name);
+        }
+
         Outcome::Applied
     }
 
@@ -432,7 +497,43 @@ impl State {
             return Outcome::rejected("the machine is not up");
         }
 
-        self.placements.insert(app.clone(), node);
+        self.last_incarnation += 1;
+        self.placements.insert(
+            app.clone(),
+            Placement {
+                node,
+                incarnation: self.last_incarnation,
+            },
+        );
+        self.restarts.remove(app);
+        Outcome::Applied
+    }
+
+    /// Keeps `app`'s last restart, if the app is placed under `incarnation`. A restart of any
+    /// other incarnation is about a unit that no longer exists.
+    fn note_unit_restart(
+        &mut self,
+        app: &AppName,
+        incarnation: u64,
+        reason: RestartReason,
+        at: u64,
+    ) -> Outcome {
+        if self
+            .placements
+            .get(app)
+            .is_none_or(|placement| placement.incarnation != incarnation)
+        {
+            return Outcome::rejected("the app has no unit under this incarnation");
+        }
+
+        self.restarts.insert(
+            app.clone(),
+            UnitRestart {
+                incarnation,
+                reason,
+                at,
+            },
+        );
         Outcome::Applied
     }
 
@@ -613,10 +714,10 @@ impl State {
         self.apps.iter()
     }
 
-    /// The machine the app's unit is placed on.
+    /// Where the app's unit is placed and the incarnation it runs under.
     #[must_use]
-    pub fn placement(&self, app: &AppName) -> Option<NodeId> {
-        self.placements.get(app).copied()
+    pub fn placement(&self, app: &AppName) -> Option<&Placement> {
+        self.placements.get(app)
     }
 
     /// The machines sorted by name then node id, the newest voters in ascending order, the apps
@@ -642,9 +743,10 @@ impl State {
                 port: record.port,
                 placed_on: self
                     .placement(name)
-                    .and_then(|node| self.machine(node))
+                    .and_then(|placement| self.machine(placement.node))
                     .map(|machine| machine.info.name.clone()),
                 digest: record.component.digest_hex(),
+                last_restart: self.restarts.get(name).copied(),
             })
             .collect();
         Status {

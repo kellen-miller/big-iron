@@ -389,6 +389,12 @@ pub struct AppStatusLineView<'a> {
     ///
     /// Field 4: `digest`
     pub digest: &'a [u8],
+    /// The last time a machine restarted the app's unit under its current placement, when it did.
+    ///
+    /// Field 5: `last_restart`
+    pub last_restart: ::buffa::MessageFieldView<
+        super::super::__buffa::view::UnitRestartView<'a>,
+    >,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for AppStatusLineView<'a> {
@@ -449,6 +455,27 @@ impl<'a> ::buffa::MessageView<'a> for AppStatusLineView<'a> {
                 )?;
                 view.digest = ::buffa::types::borrow_bytes(&mut cur)?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                match view.last_restart.as_mut() {
+                    Some(existing) => {
+                        ::buffa::MessageView::merge_into_view(existing, sub, __sub_ctx)?
+                    }
+                    None => {
+                        view.last_restart = ::buffa::MessageFieldView::set(
+                            <super::super::__buffa::view::UnitRestartView as ::buffa::MessageView>::decode_view_ctx(
+                                sub,
+                                __sub_ctx,
+                            )?,
+                        );
+                    }
+                }
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -475,6 +502,15 @@ impl<'a> ::buffa::MessageView<'a> for AppStatusLineView<'a> {
             port: self.port,
             placed_on: self.placed_on.map(|s| s.to_string()),
             digest: (self.digest).to_vec(),
+            last_restart: match self.last_restart.as_option() {
+                Some(v) => {
+                    ::buffa::MessageField::<
+                        super::super::UnitRestart,
+                        ::buffa::Inline<super::super::UnitRestart>,
+                    >::some(v.to_owned_from_source(__buffa_src)?)
+                }
+                None => ::buffa::MessageField::none(),
+            },
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -482,7 +518,7 @@ impl<'a> ::buffa::MessageView<'a> for AppStatusLineView<'a> {
 }
 impl<'a> ::buffa::ViewEncode<'a> for AppStatusLineView<'a> {
     #[allow(clippy::needless_borrow, clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -498,13 +534,21 @@ impl<'a> ::buffa::ViewEncode<'a> for AppStatusLineView<'a> {
         if !self.digest.is_empty() {
             size += 1u64 + ::buffa::types::bytes_encoded_len(&self.digest) as u64;
         }
+        if self.last_restart.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.last_restart.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     #[allow(clippy::needless_borrow)]
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -520,6 +564,14 @@ impl<'a> ::buffa::ViewEncode<'a> for AppStatusLineView<'a> {
         }
         if !self.digest.is_empty() {
             ::buffa::types::put_shared_bytes_field(4u32, &self.digest, buf);
+        }
+        if self.last_restart.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                5u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.last_restart.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -637,6 +689,15 @@ impl AppStatusLineOwnedView {
     #[must_use]
     pub fn digest(&self) -> &'_ [u8] {
         self.0.reborrow().digest
+    }
+    /// The last time a machine restarted the app's unit under its current placement, when it did.
+    ///
+    /// Field 5: `last_restart`
+    #[must_use]
+    pub fn last_restart(
+        &self,
+    ) -> &::buffa::MessageFieldView<super::super::__buffa::view::UnitRestartView<'_>> {
+        &self.0.reborrow().last_restart
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<AppStatusLineView<'static>>>

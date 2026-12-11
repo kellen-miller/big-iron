@@ -1,0 +1,18 @@
+[package]
+name = "stateful"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The released wstd supports only WASI 0.2; this revision, the one `apps/counter` uses, also builds
+# for `wasm32-wasip3`.
+wstd = { git = "https://github.com/bytecodealliance/wstd", rev = "933e18736a87b0b12e9d6afaaaf39cb47eb0283b" }
+# The WASI 0.3 bindings wstd itself uses, for a handle the guest holds on to.
+wasip3 = "0.11"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# A guest built for WebAssembly on its own, not part of the repository's workspace.
+[workspace]

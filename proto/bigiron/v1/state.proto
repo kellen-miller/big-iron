@@ -77,6 +77,7 @@ message Command {
     MarkMachineDownCommand mark_machine_down = 4;
     DeployAppCommand deploy_app = 5;
     PlaceUnitCommand place_unit = 6;
+    NoteUnitRestartCommand note_unit_restart = 7;
   }
 }
 
@@ -121,6 +122,36 @@ message DeployAppCommand {
 message PlaceUnitCommand {
   string app = 1;
   uint64 node = 2;
+}
+
+// Records that a machine restarted the unit of the app, which ran under the incarnation. Applied
+// only while the app's placement still has that incarnation.
+message NoteUnitRestartCommand {
+  string app = 1;
+  uint64 incarnation = 2;
+  RestartReason reason = 3;
+  // Seconds since the Unix epoch, read by the machine that restarted the unit.
+  uint64 at = 4;
+}
+
+// Why a machine restarted a unit.
+enum RestartReason {
+  RESTART_REASON_UNSPECIFIED = 0;
+  // The unit crashed.
+  RESTART_REASON_TRAPPED = 1;
+  // The unit was refused memory beyond its limit.
+  RESTART_REASON_OUT_OF_MEMORY = 2;
+  // A request ran well past its deadline.
+  RESTART_REASON_STUCK = 3;
+}
+
+// The last time a machine restarted an app's unit.
+message UnitRestart {
+  // The incarnation of the placement the unit ran under.
+  uint64 incarnation = 1;
+  RestartReason reason = 2;
+  // Seconds since the Unix epoch.
+  uint64 at = 3;
 }
 
 // What applying a command did.
@@ -176,10 +207,19 @@ message AppEntry {
   AppRecord record = 2;
 }
 
-// The machine one app's unit is placed on: one entry of the state's placements.
+// The machine one app's unit is placed on, and the incarnation it runs under: one entry of the
+// state's placements.
 message PlacementEntry {
   string app = 1;
   uint64 node = 2;
+  // Every placement, and every deploy of a placed app, takes a new one.
+  uint64 incarnation = 3;
+}
+
+// The last restart of one app's unit: one entry of the state's restarts.
+message RestartEntry {
+  string app = 1;
+  UnitRestart restart = 2;
 }
 
 // The replicated state, and the content of a snapshot. Every repeated field is in strictly
@@ -196,4 +236,7 @@ message State {
   repeated uint64 learners = 7;
   repeated AppEntry apps = 8;
   repeated PlacementEntry placements = 9;
+  // The last incarnation given to a placement; the next is one more.
+  uint64 last_incarnation = 10;
+  repeated RestartEntry restarts = 11;
 }

@@ -159,10 +159,19 @@ fn a_machine_marked_down_is_never_chosen_and_its_units_are_placed_again() {
         apply(&mut state, &command);
     }
 
-    assert_eq!(state.placement(&name("alpha")), Some(3));
+    let first = state.placement(&name("alpha")).copied().expect("placed");
+    assert_eq!(first.node, 3);
     apply(&mut state, &Command::MarkMachineDown { node: 3 });
 
     assert_eq!(decided(&state), pairs(&[("alpha", FOUNDER)]));
+
+    for command in decide(&state) {
+        apply(&mut state, &command);
+    }
+
+    let second = state.placement(&name("alpha")).copied().expect("placed");
+    assert_eq!(second.node, FOUNDER);
+    assert!(second.incarnation > first.incarnation);
 }
 
 #[test]

@@ -43,24 +43,19 @@ pub(crate) fn scratch(test: &str) -> TestResult<PathBuf> {
 pub(crate) fn hello_component() -> TestResult<PathBuf> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     Ok(BUILT
-        .get_or_init(|| build_component("apps/hello", "hello"))
+        .get_or_init(|| build_component("apps/hello", "hello", "wasm32-wasip2"))
         .clone()?)
 }
 
 /// Builds the WebAssembly component of the package in `package`, a directory relative to the
-/// repository, and returns the path of its `<name>.wasm`. The child gets none of the flags or
-/// target directory Cargo set for these tests, so it builds in the package's own directory.
-pub(crate) fn build_component(package: &str, name: &str) -> Result<PathBuf, String> {
+/// repository, for the Rust target `target` (the WASI version it speaks), and returns the path of
+/// its `<name>.wasm`. The child gets none of the flags or target directory Cargo set for these
+/// tests, so it builds in the package's own directory.
+pub(crate) fn build_component(package: &str, name: &str, target: &str) -> Result<PathBuf, String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-            "--manifest-path",
-        ])
+        .args(["build", "--release", "--locked", "--target", target])
+        .arg("--manifest-path")
         .arg(format!("{package}/Cargo.toml"))
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
@@ -76,9 +71,7 @@ pub(crate) fn build_component(package: &str, name: &str) -> Result<PathBuf, Stri
         ));
     }
 
-    Ok(root.join(format!(
-        "{package}/target/wasm32-wasip2/release/{name}.wasm"
-    )))
+    Ok(root.join(format!("{package}/target/{target}/release/{name}.wasm")))
 }
 
 /// A port no app uses yet: the system picks a free one, and it is closed again at once.

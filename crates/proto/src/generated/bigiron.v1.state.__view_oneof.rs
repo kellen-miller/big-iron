@@ -53,6 +53,11 @@ pub mod command {
                 super::super::super::super::__buffa::view::PlaceUnitCommandView<'a>,
             >,
         ),
+        NoteUnitRestart(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::NoteUnitRestartCommandView<'a>,
+            >,
+        ),
     }
 }
 pub mod outcome {
