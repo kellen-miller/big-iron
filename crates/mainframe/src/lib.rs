@@ -21,6 +21,6 @@ pub use raft::{LogStore, RaftMessage, StateMachine, TypeConfig};
 pub use state::{
     APPS_BUDGET, AppRecord, AppStatusLine, COMPONENT_LIMIT, Claim, Command, InvalidInfo,
     MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus, MachineStatusLine, NodeId,
-    OperatorGrant, Outcome, State, Status, StorageStatus,
+    OperatorGrant, Outcome, Placement, RestartReason, State, Status, StorageStatus, UnitRestart,
 };
 pub use wire::{WireError, WireFault};

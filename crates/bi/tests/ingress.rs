@@ -9,16 +9,20 @@
 
 mod answered_by;
 mod app_reply;
+mod app_requests;
 mod formation;
 
 use std::collections::BTreeSet;
-use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use app_reply::Reply;
+#[cfg(target_os = "linux")]
+use app_requests::send;
+use app_requests::{ANSWERS_WITHIN, POLL, REQUEST_LIMIT, get, wait_for, wait_ok};
 use bi::Operator;
 use big_iron_identity::{Identity, SERVER_NAME, join_tls};
 use big_iron_mainframe::Component;
@@ -27,9 +31,12 @@ use formation::{
     TestResult, build_component, form, form_on, free_port, hello_component, wait_status,
 };
 use http_body_util::Empty;
-use hyper::body::{Body, Bytes, Incoming};
+#[cfg(target_os = "linux")]
+use hyper::body::Body;
+use hyper::body::Bytes;
+#[cfg(target_os = "linux")]
 use hyper::header::HOST;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::Deserialize;
 use tokio::net::TcpStream;
@@ -38,13 +45,8 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
-/// How long an app may take to answer 200 after it is deployed or redeployed.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 /// How long a deployed app may take to be placed.
 const PLACED_WITHIN: Duration = Duration::from_secs(30);
-/// The longest one request may take, from connecting to the end of the body.
-const REQUEST_LIMIT: Duration = Duration::from_secs(40);
-const POLL: Duration = Duration::from_millis(200);
 const HELLO: &str = "hello from big iron\n";
 const MISBEHAVE: &str = "misbehave\n";
 /// The names `form_on` gives its machines, in the order of its addresses.
@@ -57,7 +59,13 @@ const EMPTY_COMPONENT: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00
 fn misbehave_component() -> TestResult<PathBuf> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     Ok(BUILT
-        .get_or_init(|| build_component("crates/units/tests/guests/misbehave", "misbehave"))
+        .get_or_init(|| {
+            build_component(
+                "crates/units/tests/guests/misbehave",
+                "misbehave",
+                "wasm32-wasip2",
+            )
+        })
         .clone()?)
 }
 
@@ -82,58 +90,6 @@ fn entrances(ips: [Ipv4Addr; 3], port: u16) -> Vec<SocketAddr> {
         .into_iter()
         .map(|ip| SocketAddr::from((ip, port)))
         .collect()
-}
-
-/// Sends `request` on a fresh HTTP/1.1 connection to `address` and returns the response once its
-/// status and headers have arrived.
-async fn send<B>(address: SocketAddr, request: Request<B>) -> TestResult<Response<Incoming>>
-where
-    B: Body + Send + 'static,
-    B::Data: Send,
-    B::Error: Into<Box<dyn Error + Send + Sync>>,
-{
-    let tcp = TcpStream::connect(address).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-    // Drives the connection until the answer is read and the sender is dropped.
-    tokio::spawn(connection);
-    Ok(tokio::time::timeout(REQUEST_LIMIT, sender.send_request(request)).await??)
-}
-
-/// `GET path` on the app port at `address`.
-async fn get(address: SocketAddr, path: &str) -> TestResult<Reply> {
-    let request = Request::get(path)
-        .header(HOST, "app.test")
-        .body(Empty::<Bytes>::new())?;
-    Reply::read(send(address, request).await?, REQUEST_LIMIT).await
-}
-
-/// Asks `GET path` at `address` until the answer passes `check`, for at most a minute. Failed
-/// requests count as answers that do not pass.
-async fn wait_for(
-    address: SocketAddr,
-    path: &str,
-    what: &str,
-    check: impl Fn(&Reply) -> bool,
-) -> TestResult<Reply> {
-    let deadline = Instant::now() + ANSWERS_WITHIN;
-    loop {
-        let last = match get(address, path).await {
-            Ok(reply) if check(&reply) => return Ok(reply),
-            Ok(reply) => format!("{reply:?}"),
-            Err(error) => error.to_string(),
-        };
-        if Instant::now() >= deadline {
-            return Err(format!("{address}{path} did not answer {what}; last: {last}").into());
-        }
-
-        tokio::time::sleep(POLL).await;
-    }
-}
-
-/// Asks `GET path` at `address` until the app answers 200: a unit that is still starting is not
-/// a failure.
-async fn wait_ok(address: SocketAddr, path: &str) -> TestResult<Reply> {
-    wait_for(address, path, "200", |reply| reply.status == StatusCode::OK).await
 }
 
 /// The machine the status places `app` on.

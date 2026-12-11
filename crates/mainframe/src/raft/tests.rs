@@ -192,7 +192,7 @@ async fn a_deployed_app_is_placed_through_raft_and_cleared_when_its_machine_goes
     }
 
     let placed = published.borrow_and_update().clone();
-    assert_eq!(placed.placement(&app), Some(NODE));
+    assert_eq!(placed.placement(&app).map(|placed| placed.node), Some(NODE));
     assert!(placement::decide(&placed).is_empty());
 
     let marked = raft

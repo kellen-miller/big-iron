@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bi::Operator;
 use big_iron_identity::{JoinAddress, JoinCode, is_operator_name};
-use big_iron_mainframe::MachineStatus;
 use big_iron_mainframe::api::MainframeStatus;
+use big_iron_mainframe::{MachineStatus, RestartReason, UnitRestart};
 use clap::{Parser, Subcommand};
 
 /// Manage a big-iron mainframe from this computer.
@@ -294,12 +294,21 @@ fn status_table(status: &MainframeStatus) -> String {
         ]
     }));
 
-    let mut apps = vec![["APP".to_owned(), "PORT".to_owned(), "PLACED ON".to_owned()]];
+    let mut apps = vec![[
+        "APP".to_owned(),
+        "PORT".to_owned(),
+        "PLACED ON".to_owned(),
+        "LAST RESTART".to_owned(),
+    ]];
     apps.extend(status.status.apps.iter().map(|line| {
         [
             line.name.to_string(),
             line.port.to_string(),
             line.placed_on.clone().unwrap_or_else(|| "-".to_owned()),
+            line.last_restart
+                .as_ref()
+                .map(restart_text)
+                .unwrap_or_default(),
         ]
     }));
 
@@ -312,6 +321,23 @@ fn status_table(status: &MainframeStatus) -> String {
         "MAINFRAME",
         mebibytes(storage.used),
         mebibytes(storage.budget),
+    )
+}
+
+/// When a unit restarted, as a time of day in UTC, and why in plain words, such as
+/// `restarted 14:02:11 UTC: the unit crashed`.
+fn restart_text(restart: &UnitRestart) -> String {
+    let why = match restart.reason {
+        RestartReason::Trapped => "the unit crashed",
+        RestartReason::OutOfMemory => "the unit ran out of memory",
+        RestartReason::Stuck => "a request ran well past its deadline",
+    };
+    let time = restart.at % (24 * 60 * 60);
+    format!(
+        "restarted {:02}:{:02}:{:02} UTC: {why}",
+        time / 3600,
+        time % 3600 / 60,
+        time % 60
     )
 }
 

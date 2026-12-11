@@ -26,10 +26,13 @@ use proto::__buffa::oneof::{claim, command, outcome};
 use crate::app::{AppName, Component};
 use crate::state::{
     AppRecord, Claim, Command, MachineInfo, MachineRecord, MachineStatus, NodeId, OperatorGrant,
-    Outcome, State,
+    Outcome, Placement, State, UnitRestart,
 };
 
 mod api;
+mod restart;
+
+use restart::restart_reason;
 
 /// A message that does not convert to the type it stands for, or the rare value that has no
 /// message: which field, and why.
@@ -423,6 +426,19 @@ impl From<Command> for proto::Command {
                 node,
                 ..Default::default()
             }),
+
+            Command::NoteUnitRestart {
+                app,
+                incarnation,
+                reason,
+                at,
+            } => command::Kind::from(proto::NoteUnitRestartCommand {
+                app: app.into(),
+                incarnation,
+                reason: proto::RestartReason::from(reason).into(),
+                at,
+                ..Default::default()
+            }),
         };
         proto::Command {
             kind: Some(kind),
@@ -467,6 +483,13 @@ impl TryFrom<proto::Command> for Command {
             command::Kind::PlaceUnit(place) => Command::PlaceUnit {
                 app: app_name("PlaceUnitCommand.app", place.app)?,
                 node: place.node,
+            },
+
+            command::Kind::NoteUnitRestart(note) => Command::NoteUnitRestart {
+                app: app_name("NoteUnitRestartCommand.app", note.app)?,
+                incarnation: note.incarnation,
+                reason: restart_reason("NoteUnitRestartCommand.reason", note.reason)?,
+                at: note.at,
             },
         };
         Ok(command)
@@ -556,9 +579,20 @@ impl From<State> for proto::State {
             placements: state
                 .placements
                 .into_iter()
-                .map(|(app, node)| proto::PlacementEntry {
+                .map(|(app, placement)| proto::PlacementEntry {
                     app: app.into(),
-                    node,
+                    node: placement.node,
+                    incarnation: placement.incarnation,
+                    ..Default::default()
+                })
+                .collect(),
+            last_incarnation: state.last_incarnation,
+            restarts: state
+                .restarts
+                .into_iter()
+                .map(|(app, restart)| proto::RestartEntry {
+                    app: app.into(),
+                    restart: proto::UnitRestart::from(restart).into(),
                     ..Default::default()
                 })
                 .collect(),
@@ -621,7 +655,26 @@ impl TryFrom<proto::State> for State {
         let placements = message
             .placements
             .into_iter()
-            .map(|entry| Ok((app_name("PlacementEntry.app", entry.app)?, entry.node)))
+            .map(|entry| {
+                Ok((
+                    app_name("PlacementEntry.app", entry.app)?,
+                    Placement {
+                        node: entry.node,
+                        incarnation: entry.incarnation,
+                    },
+                ))
+            })
+            .collect::<Result<_, WireError>>()?;
+        let restarts = message
+            .restarts
+            .into_iter()
+            .map(|entry| {
+                let restart = present("RestartEntry.restart", entry.restart.into_option())?;
+                Ok((
+                    app_name("RestartEntry.app", entry.app)?,
+                    UnitRestart::try_from(restart)?,
+                ))
+            })
             .collect::<Result<_, WireError>>()?;
         let replaced_voters = message
             .replaced_voters
@@ -639,6 +692,8 @@ impl TryFrom<proto::State> for State {
             learners: node_set("State.learners", message.learners)?,
             apps: ascending("State.apps", apps)?,
             placements: ascending("State.placements", placements)?,
+            last_incarnation: message.last_incarnation,
+            restarts: ascending("State.restarts", restarts)?,
         })
     }
 }

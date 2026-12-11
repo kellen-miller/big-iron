@@ -21,7 +21,7 @@ use crate::api::{
 use crate::app::{AppName, Component};
 use crate::state::{
     AppRecord, AppStatusLine, Claim, Command, MachineInfo, MachineRecord, MachineStatus, NodeId,
-    OperatorGrant, Outcome, State,
+    OperatorGrant, Outcome, RestartReason, State,
 };
 
 const FOUNDER: NodeId = 1;
@@ -168,7 +168,7 @@ enum Step {
 }
 
 fn draw_step(draws: &mut Draws, keys: &[KeyDigest]) -> Step {
-    let command = match draws.below(6) {
+    let command = match draws.below(7) {
         0 => Command::Commission {
             code: draws.pick(keys).code(),
             issued_at: NOW + draws.below(100),
@@ -201,6 +201,17 @@ fn draw_step(draws: &mut Draws, keys: &[KeyDigest]) -> Step {
         4 => Command::PlaceUnit {
             app: app(draws.pick(&APPS)),
             node: draws.pick(&NODES),
+        },
+
+        5 => Command::NoteUnitRestart {
+            app: app(draws.pick(&APPS)),
+            incarnation: 1 + draws.below(3),
+            reason: draws.pick(&[
+                RestartReason::Trapped,
+                RestartReason::OutOfMemory,
+                RestartReason::Stuck,
+            ]),
+            at: NOW + draws.below(1000),
         },
 
         _ => {
@@ -255,6 +266,7 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
     let mut applied = 0;
     let mut rejected = 0;
     let mut saw_placement = false;
+    let mut saw_restart = false;
     let mut saw_half_done_change = false;
     let mut saw_down = false;
     let mut saw_admitted_machine = false;
@@ -273,6 +285,7 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
             }
 
             saw_placement |= !state.placements.is_empty();
+            saw_restart |= !state.restarts.is_empty();
             saw_half_done_change |= state.replaced_voters.is_some();
             saw_down |= state
                 .machines()
@@ -285,7 +298,9 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
         applied > 50 && rejected > 50,
         "{applied} applied, {rejected} rejected"
     );
-    assert!(saw_placement && saw_half_done_change && saw_down && saw_admitted_machine);
+    assert!(
+        saw_placement && saw_restart && saw_half_done_change && saw_down && saw_admitted_machine
+    );
 }
 
 #[test]
@@ -696,6 +711,7 @@ fn identity_fields_and_digests_are_refused_by_field() {
         port: 8080,
         placed_on: None,
         digest: "ZZ".repeat(32),
+        last_restart: None,
     };
     assert_eq!(
         refused(proto::AppStatusLine::try_from(line), "AppStatusLine.digest"),
