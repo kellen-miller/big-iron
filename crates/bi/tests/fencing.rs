@@ -7,12 +7,12 @@
 //! through a chosen machine. macOS has only `127.0.0.1`, where one machine wins each app port and
 //! another binds it within a second of that machine stopping.
 
+mod command_line;
+mod deployed_apps;
 mod formation;
 
-use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,16 +22,17 @@ use big_iron::transport::{Access, BoundListener, Listener, Route, json_response,
 use big_iron_identity::{Authority, JoinAddress, PendingIdentity, Role};
 use big_iron_mainframe::api::{JoinRequest, Joined, MainframeStatus};
 use big_iron_mainframe::{Claim, MachineStatus, NodeId, State};
-use formation::{
-    Formation, OPERATOR, TestResult, form, form_on, free_port, hello_component, join, scratch,
-    wait_status,
+use command_line::bi;
+use deployed_apps::{
+    REQUEST_LIMIT, answering_machine, deploy_hello, get_response, placement, status_of, voters,
 };
-use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
-use hyper::header::{HOST, RETRY_AFTER};
-use hyper::{Request, StatusCode};
-use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
+use formation::{
+    Formation, OPERATOR, TestResult, form, form_on, free_port, join, scratch, wait_status,
+};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::header::RETRY_AFTER;
+use hyper::{Response, StatusCode};
 use tokio::time::Instant;
 
 /// What a machine out of contact with the mainframe answers every app request with.
@@ -48,11 +49,7 @@ const MARKED_DOWN_WITHIN: Duration = Duration::from_secs(30);
 const SETTLED_WITHIN: Duration = Duration::from_secs(60);
 /// How long the app port is watched across an election.
 const ELECTION_WATCH: Duration = Duration::from_secs(20);
-/// The longest one request may take, from connecting to the end of the body.
-const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(200);
-/// The header that names the machine whose unit answered.
-const MACHINE_HEADER: &str = "x-big-iron-machine";
 
 /// The addresses of the machines: three on Linux, and the one loopback address elsewhere.
 fn loopbacks() -> [Ipv4Addr; 3] {
@@ -96,32 +93,25 @@ impl Reply {
 
 /// `GET /` on the app port at `address`, on a fresh HTTP/1.1 connection.
 async fn get(address: SocketAddr) -> TestResult<Reply> {
-    let tcp = TcpStream::connect(address).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-    // Drives the connection until the answer is read and the sender is dropped.
-    tokio::spawn(connection);
-    let request = Request::get("/")
-        .header(HOST, "app.test")
-        .body(Empty::<Bytes>::new())?;
-    let response = tokio::time::timeout(REQUEST_LIMIT, sender.send_request(request)).await??;
-    let status = response.status();
-    let machine = match response.headers().get(MACHINE_HEADER) {
-        Some(value) => Some(value.to_str()?.to_owned()),
-        None => None,
-    };
+    let response = get_response(address).await?;
     let retry_after = response
         .headers()
         .get(RETRY_AFTER)
         .is_some_and(|value| value == "1");
+    Ok(Reply {
+        status: response.status(),
+        machine: answering_machine(&response)?,
+        retry_after,
+        body: body_text(response).await?,
+    })
+}
+
+/// The whole body of `response` as text, read within [`REQUEST_LIMIT`].
+async fn body_text(response: Response<Incoming>) -> TestResult<String> {
     let body = tokio::time::timeout(REQUEST_LIMIT, response.into_body().collect())
         .await??
         .to_bytes();
-    Ok(Reply {
-        status,
-        machine,
-        retry_after,
-        body: String::from_utf8(body.to_vec())?,
-    })
+    Ok(String::from_utf8(body.to_vec())?)
 }
 
 /// Asks `GET /` at `address` until the answer passes `check`, for at most `limit`. Failed
@@ -147,38 +137,6 @@ async fn wait_reply(
     }
 }
 
-/// The machine the status places `app` on.
-fn placement(status: &MainframeStatus, app: &str) -> Option<String> {
-    status
-        .status
-        .apps
-        .iter()
-        .find(|line| line.name.as_str() == app)
-        .and_then(|line| line.placed_on.clone())
-}
-
-/// The status of the machine `name`.
-fn status_of(status: &MainframeStatus, name: &str) -> Option<MachineStatus> {
-    status
-        .status
-        .machines
-        .iter()
-        .find(|line| line.name == name)
-        .map(|line| line.status)
-}
-
-/// The voters, as a set.
-fn voters(status: &MainframeStatus) -> BTreeSet<NodeId> {
-    status.status.voters.iter().copied().collect()
-}
-
-/// Runs the built `bi` with `--config <config>` and `arguments`, off the async workers.
-async fn bi(config: &Path, arguments: Vec<String>) -> TestResult<Output> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bi"));
-    command.arg("--config").arg(config).args(arguments);
-    Ok(tokio::task::spawn_blocking(move || command.output()).await??)
-}
-
 /// Three machines on [`loopbacks`] with the demo app deployed as each of `apps`, every app placed.
 struct Deployed {
     /// The operator file.
@@ -195,20 +153,9 @@ struct Deployed {
 /// Returns once every app is placed.
 async fn deployed(test: &str, apps: &[&str]) -> TestResult<Deployed> {
     let formation = form_on(test, loopbacks()).await?;
-    let hello = std::fs::read(hello_component()?)?;
-    let mut ports = Vec::new();
-    for app in apps {
-        let port = free_port()?;
-        formation.operator.deploy(app, port, hello.clone()).await?;
-        ports.push(port);
-    }
-
+    let ports = deploy_hello(&formation.operator, SETTLED_WITHIN, apps).await?;
     let endpoints = formation.machines.iter().map(Machine::address).collect();
     let operator = Operator::load(&formation.path)?.with_endpoints(endpoints);
-    wait_status(&operator, SETTLED_WITHIN, "every app placed", |status| {
-        apps.iter().all(|app| placement(status, app).is_some())
-    })
-    .await?;
     Ok(Deployed {
         path: formation.path,
         operator,
