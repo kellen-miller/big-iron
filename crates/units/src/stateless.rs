@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, Sleep};
 use wasmtime::Engine;
@@ -28,12 +28,16 @@ pub(crate) struct Unit {
     pub(crate) engine: Engine,
     pub(crate) ticks: Arc<EpochTicks>,
     pub(crate) pre: ProxyPre<UnitState>,
+    /// [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) turns, which capturing the unit takes all of
+    /// to freeze it.
+    pub(crate) turns: Arc<Semaphore>,
 }
 
-/// One request's place among the [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) places, taken when
-/// its turn came.
+/// One request's turn at its unit and place among the
+/// [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) places, taken when its turn came.
 pub(crate) struct Turn {
     pub(crate) unit: Arc<Unit>,
+    pub(crate) turn: OwnedSemaphorePermit,
     pub(crate) place: OwnedSemaphorePermit,
     /// When the turn came; the deadline counts from here.
     pub(crate) started: Instant,
@@ -67,14 +71,19 @@ impl Turn {
             .new_response_outparam(respond)
             .map_err(|error| UnitError::Host(format!("{error:#}")))?;
 
-        // The task and the response body share the place, so it frees only once the guest has
-        // stopped and the body is complete or abandoned.
-        let place = Arc::new(self.place);
+        // The task and the response body share the turn and the place, so they free only once the
+        // guest has stopped and the body is complete or abandoned.
+        let place = Arc::new(Held {
+            _turn: self.turn,
+            _place: self.place,
+        });
         let task_place = Arc::clone(&place);
         let mut guest = Guest {
             task: tokio::spawn(async move {
                 let _place = task_place;
                 let proxy = unit.pre.instantiate_async(&mut store).await?;
+                // Every memory exists now, so the limiter keeps its records as few as they are.
+                store.data_mut().limits.started();
                 proxy
                     .wasi_http_incoming_handler()
                     .call_handle(&mut store, incoming, outparam)
@@ -113,7 +122,13 @@ impl Turn {
 /// so a finished or abandoned request never leaves a guest running.
 struct Guest {
     task: JoinHandle<wasmtime::Result<()>>,
-    _place: Arc<OwnedSemaphorePermit>,
+    _place: Arc<Held>,
+}
+
+/// What a request holds while its guest runs: its turn at the unit and its place.
+struct Held {
+    _turn: OwnedSemaphorePermit,
+    _place: OwnedSemaphorePermit,
 }
 
 impl Drop for Guest {

@@ -30,7 +30,8 @@ static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
 /// - `/compute?ms=N` computes for N ms without a pause, then counts.
 /// - `/late?ms=N` counts after N ms, whether or not its caller is still there.
 /// - `/big?mib=N` answers at once with a body of N MiB, written in chunks as its reader takes them.
-/// - `/grow?mib=N` holds N more MiB.
+/// - `/grow?mib=N` or `/grow?kib=N` holds N more MiB or KiB.
+/// - `/pages` answers with the size of the guest's linear memory in 64 KiB pages.
 /// - `/pin` holds a `wasi:http` `Fields` handle in a static; `/usepin` uses it later.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
@@ -43,6 +44,7 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
 
     let content = match uri.path() {
         "/peek" => format!("counter={}\n", COUNT.load(Ordering::SeqCst)),
+        "/pages" => format!("pages={}\n", core::arch::wasm32::memory_size::<0>()),
         "/spin" => spin_forever(),
         "/compute" => {
             compute(number(uri, "ms"));
@@ -82,7 +84,9 @@ fn holding(uri: &Uri) -> Result<String, Error> {
     let answer = match uri.path() {
         "/grow" => {
             let mut held = lock(&HELD);
-            held.push(vec![1; usize::try_from(number(uri, "mib"))? * MIB]);
+            let bytes = usize::try_from(number(uri, "mib"))? * MIB
+                + usize::try_from(number(uri, "kib"))? * 1024;
+            held.push(vec![1; bytes]);
             format!("held={}\n", held.iter().map(Vec::len).sum::<usize>() / MIB)
         }
 
