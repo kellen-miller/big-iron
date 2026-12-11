@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use big_iron_mainframe::{AppName, NodeId, State};
-use big_iron_units::{UnitError, Units};
+use big_iron_units::{UnitError, UnitKind, Units};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
@@ -42,8 +42,9 @@ const DISCONNECTED: &str = "machine is disconnected from the mainframe\n";
 /// Names the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
 /// How long a forwarded request may wait for its response to begin: longer than a unit's own
-/// 30-second deadline, so the unit's machine answers first.
-const FORWARD_LIMIT: Duration = Duration::from_secs(35);
+/// limits for it together, a wait of up to 25 seconds for a turn and a run of up to 30 seconds
+/// from the turn, so the unit's machine answers first.
+const FORWARD_LIMIT: Duration = Duration::from_secs(60);
 /// Connections an app's port queues before they are accepted.
 const BACKLOG: u32 = 1024;
 /// How long an app's listener pauses after a failed accept, such as when it is out of file
@@ -91,7 +92,7 @@ struct Local {
     refused: BTreeSet<AppName>,
     loads: BTreeMap<AppName, Load>,
     /// Aborts every load when dropped. Each ends with the app, the digest it loaded and how.
-    loading: JoinSet<(AppName, [u8; 32], Result<(), UnitError>)>,
+    loading: JoinSet<(AppName, [u8; 32], Result<UnitKind, UnitError>)>,
     /// Apps that may have a unit loaded here.
     held: BTreeSet<AppName>,
 }
@@ -240,7 +241,11 @@ impl Ingress {
         }
 
         strip_hop_by_hop(request.headers_mut());
-        match self.units.handle(app.as_str(), request).await {
+        let answered = match self.units.admit(app.as_str()).await {
+            Ok(turn) => turn.handle(request).await,
+            Err(error) => Err(error),
+        };
+        match answered {
             // A body the unit fails to finish ends with an error, so the client sees an
             // incomplete response rather than a short complete one.
             Ok(response) => {
@@ -408,7 +413,7 @@ impl Local {
         ingress: &Ingress,
         app: AppName,
         digest: [u8; 32],
-        result: Result<(), UnitError>,
+        result: Result<UnitKind, UnitError>,
     ) {
         let wanted = self
             .loads
@@ -420,7 +425,7 @@ impl Local {
 
         self.held.insert(app.clone());
         match result {
-            Ok(()) => tracing::info!(%app, "unit loaded"),
+            Ok(kind) => tracing::info!(%app, ?kind, "unit loaded"),
             Err(error) if wanted => {
                 let reason = error.to_string().replace('\n', " ");
                 tracing::warn!(%app, %reason, "unit failed to load; it is not tried again");
@@ -446,6 +451,15 @@ fn unit_failure(app: &AppName, error: &UnitError) -> Response<ResponseBody> {
             StatusCode::BAD_REQUEST,
             "the request cannot be handed to the unit\n",
         ),
+
+        // The unit left this machine, or was restarted, and the request may be sent again.
+        UnitError::Gone | UnitError::Restarted => unavailable("unit is not available\n"),
+        // A unit that stopped and could not start again, as one that failed to load.
+        UnitError::InvalidComponent(reason) => unavailable(&format!(
+            "unit failed to start: {}\n",
+            reason.replace('\n', " ")
+        )),
+
         _ => plain(StatusCode::INTERNAL_SERVER_ERROR, "unit failed to answer\n"),
     }
 }
