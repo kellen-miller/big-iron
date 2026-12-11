@@ -10,7 +10,7 @@ use std::time::Duration;
 use big_iron_units::{UNIT_CONCURRENCY, UnitError, Units};
 use tokio::time::Instant;
 
-use guests::{GUESTS, get, text};
+use guests::{component, get, send, text};
 
 const HELLO: &str = "hello";
 const MISBEHAVE: &str = "misbehave";
@@ -18,14 +18,17 @@ const MISBEHAVE: &str = "misbehave";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spinning_guests_leave_the_runtime_responsive() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(HELLO, &GUESTS.hello).await.unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units.load(HELLO, &component("hello")).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
     let started = Instant::now();
     let spinning: Vec<_> = (0..UNIT_CONCURRENCY)
         .map(|_| {
             let units = Arc::clone(&units);
-            tokio::spawn(async move { units.handle(MISBEHAVE, get("/spin")).await.map(|_| ()) })
+            tokio::spawn(async move { send(&units, MISBEHAVE, get("/spin")).await.map(|_| ()) })
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -39,12 +42,14 @@ async fn spinning_guests_leave_the_runtime_responsive() {
     .unwrap();
     assert!(slept < Duration::from_secs(1), "slept for {slept:?}");
 
-    // Every place is taken, so this request waits until the spinning guests run out of time.
-    tokio::time::sleep_until(started + Duration::from_secs(5)).await;
+    // Every place is taken, so this request waits until the spinning guests run out of time. It
+    // asks late enough that their deadline, 30 seconds from their turns, comes before the end of
+    // its own wait for a turn.
+    tokio::time::sleep_until(started + Duration::from_secs(10)).await;
     let answer = tokio::spawn({
         let units = Arc::clone(&units);
         async move {
-            let response = units.handle(HELLO, get("/")).await?;
+            let response = send(&units, HELLO, get("/")).await?;
             Ok::<_, UnitError>(text(response.into_body()).await)
         }
     })
@@ -65,10 +70,13 @@ async fn spinning_guests_leave_the_runtime_responsive() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_behind_spinning_guests_is_busy() {
     let units = Units::start().unwrap();
-    units.load(HELLO, &GUESTS.hello).await.unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units.load(HELLO, &component("hello")).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
-    let spin = || async { units.handle(MISBEHAVE, get("/spin")).await.map(|_| ()) };
+    let spin = || async { send(&units, MISBEHAVE, get("/spin")).await.map(|_| ()) };
     let started = Instant::now();
     // `biased` starts the requests in order: four spins take the places, four more wait for one,
     // and the demo app's request waits behind them.
@@ -83,7 +91,7 @@ async fn a_request_behind_spinning_guests_is_busy() {
         spin(),
         spin(),
         async {
-            let answer = units.handle(HELLO, get("/")).await.map(|_| ());
+            let answer = send(&units, HELLO, get("/")).await.map(|_| ());
             (answer, started.elapsed())
         },
     );

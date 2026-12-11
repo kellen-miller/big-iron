@@ -11,8 +11,9 @@ use big_iron_identity::{
 use big_iron_mainframe::{
     Command, InvalidInfo, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome,
 };
-use big_iron_units::{UnitError, Units};
+use big_iron_units::{Restart, UnitError, Units};
 use hyper::header::HeaderValue;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::config::{ConfigError, MachineConfig};
@@ -81,6 +82,8 @@ pub struct Machine {
     listener: Listener,
     duties: JoinHandle<()>,
     ingress: JoinHandle<()>,
+    /// Logs the restarts of stateful units.
+    restarts: JoinHandle<()>,
 }
 
 impl Machine {
@@ -186,10 +189,14 @@ impl Machine {
         }
     }
 
-    /// Stops the ingress, which closes every app's port, and the leader duties, closes the
-    /// listener with every connection, and stops consensus.
+    /// Stops the ingress, which closes every app's port, the leader duties and the log of unit
+    /// restarts, closes the listener with every connection, and stops consensus.
     pub async fn stop(self) {
-        for (task, handle) in [("ingress", self.ingress), ("leader duties", self.duties)] {
+        for (task, handle) in [
+            ("ingress", self.ingress),
+            ("leader duties", self.duties),
+            ("unit restarts", self.restarts),
+        ] {
             handle.abort();
             if let Err(error) = handle.await
                 && !error.is_cancelled()
@@ -242,8 +249,10 @@ impl Prepared {
             }
         };
 
-        // 2. The engine that runs units, with nothing loaded yet.
+        // 2. The engine that runs units, with nothing loaded yet, and the task that logs every
+        //    restart of a stateful unit. A later task sends them to the mainframe from here.
         let units = Units::start()?;
+        let restarts = tokio::spawn(log_restarts(units.restarts()));
 
         // 3. Consensus, empty until it is initialized or the leader adds this machine. Its
         //    connections to other machines also carry the app requests forwarded to them.
@@ -309,7 +318,20 @@ impl Prepared {
             listener,
             duties,
             ingress,
+            restarts,
         })
+    }
+}
+
+/// Logs every restart of a stateful unit until the units are gone.
+async fn log_restarts(mut restarts: UnboundedReceiver<(String, Restart)>) {
+    while let Some((app, restart)) = restarts.recv().await {
+        tracing::warn!(
+            %app,
+            reason = ?restart.reason,
+            detail = %restart.detail,
+            "a unit started a fresh instance"
+        );
     }
 }
 

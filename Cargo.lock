@@ -299,6 +299,7 @@ name = "big-iron-units"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures",
  "http-body",
  "http-body-util",
  "hyper",
@@ -3198,6 +3199,7 @@ dependencies = [
  "pin-project-lite",
  "rustix",
  "tokio",
+ "tokio-util",
  "tracing",
  "wasmtime",
  "wasmtime-wasi",

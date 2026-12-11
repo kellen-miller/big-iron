@@ -5,7 +5,7 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{UnitError, Units};
+use big_iron_units::{UnitError, UnitKind, Units};
 use bytes::Bytes;
 use http_body_util::channel::Channel;
 use http_body_util::{BodyExt, Empty};
@@ -13,7 +13,7 @@ use hyper::StatusCode;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use guests::{GUESTS, get, text};
+use guests::{component, get, send, text};
 
 const HELLO: &str = "hello";
 const MISBEHAVE: &str = "misbehave";
@@ -21,30 +21,31 @@ const MISBEHAVE: &str = "misbehave";
 #[tokio::test]
 async fn the_demo_app_answers() {
     let units = Units::start().unwrap();
-    units.load(HELLO, &GUESTS.hello).await.unwrap();
+    let kind = units.load(HELLO, &component("hello")).await.unwrap();
+    assert_eq!(kind, UnitKind::Stateless);
 
-    let response = units.handle(HELLO, get("/")).await.unwrap();
+    let response = send(&units, HELLO, get("/")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(text(response.into_body()).await, "hello from big iron\n");
 
-    let response = units.handle(HELLO, get("/echo?abc")).await.unwrap();
+    let response = send(&units, HELLO, get("/echo?abc")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(text(response.into_body()).await, "abc");
 
-    let response = units.handle(HELLO, get("/missing")).await.unwrap();
+    let response = send(&units, HELLO, get("/missing")).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn twenty_requests_in_parallel_all_succeed() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(HELLO, &GUESTS.hello).await.unwrap();
+    units.load(HELLO, &component("hello")).await.unwrap();
 
     let requests: Vec<_> = (0..20)
         .map(|_| {
             let units = Arc::clone(&units);
             tokio::spawn(async move {
-                let response = units.handle(HELLO, get("/")).await?;
+                let response = send(&units, HELLO, get("/")).await?;
                 Ok::<_, UnitError>(text(response.into_body()).await)
             })
         })
@@ -58,7 +59,7 @@ async fn twenty_requests_in_parallel_all_succeed() {
 async fn unknown_apps_and_invalid_components_are_refused() {
     let units = Units::start().unwrap();
 
-    let answer = units.handle("nobody", get("/")).await.map(|_| ());
+    let answer = send(&units, "nobody", get("/")).await.map(|_| ());
     assert_eq!(answer, Err(UnitError::NotLoaded));
 
     let loaded = units.load("broken", b"not a component").await;
@@ -66,47 +67,57 @@ async fn unknown_apps_and_invalid_components_are_refused() {
         matches!(loaded, Err(UnitError::InvalidComponent(_))),
         "{loaded:?}"
     );
+
+    // A valid component that exports no handler is neither kind of unit.
+    let empty = units.load("empty", b"\0asm\x0d\0\x01\0").await;
+    assert!(
+        matches!(empty, Err(UnitError::InvalidComponent(_))),
+        "{empty:?}"
+    );
 }
 
 #[tokio::test]
 async fn loaded_compares_digests() {
     let units = Units::start().unwrap();
-    units.load(HELLO, &GUESTS.hello).await.unwrap();
-    let hello: [u8; 32] = Sha256::digest(&GUESTS.hello).into();
-    let misbehave: [u8; 32] = Sha256::digest(&GUESTS.misbehave).into();
+    units.load(HELLO, &component("hello")).await.unwrap();
+    let hello: [u8; 32] = Sha256::digest(component("hello")).into();
+    let misbehave: [u8; 32] = Sha256::digest(component("misbehave")).into();
 
     assert!(units.loaded(HELLO, &hello));
     assert!(!units.loaded(HELLO, &misbehave));
     assert!(!units.loaded(MISBEHAVE, &hello));
 
     // Loading other bytes under the same name replaces the component.
-    units.load(HELLO, &GUESTS.misbehave).await.unwrap();
+    units.load(HELLO, &component("misbehave")).await.unwrap();
     assert!(units.loaded(HELLO, &misbehave));
     assert!(!units.loaded(HELLO, &hello));
-    let response = units.handle(HELLO, get("/")).await.unwrap();
+    let response = send(&units, HELLO, get("/")).await.unwrap();
     assert_eq!(text(response.into_body()).await, "misbehave\n");
 
     units.unload(HELLO);
     assert!(!units.loaded(HELLO, &misbehave));
-    let answer = units.handle(HELLO, get("/")).await.map(|_| ());
+    let answer = send(&units, HELLO, get("/")).await.map(|_| ());
     assert_eq!(answer, Err(UnitError::NotLoaded));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spinning_guest_misses_its_deadline_and_others_still_answer() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(HELLO, &GUESTS.hello).await.unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units.load(HELLO, &component("hello")).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
     let started = Instant::now();
     let spinning = tokio::spawn({
         let units = Arc::clone(&units);
-        async move { units.handle(MISBEHAVE, get("/spin")).await.map(|_| ()) }
+        async move { send(&units, MISBEHAVE, get("/spin")).await.map(|_| ()) }
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let asked = Instant::now();
-    let response = units.handle(HELLO, get("/")).await.unwrap();
+    let response = send(&units, HELLO, get("/")).await.unwrap();
     assert_eq!(text(response.into_body()).await, "hello from big iron\n");
     let answered = asked.elapsed();
     assert!(
@@ -126,21 +137,27 @@ async fn a_spinning_guest_misses_its_deadline_and_others_still_answer() {
 #[tokio::test]
 async fn a_guest_that_grows_too_far_traps_and_the_next_request_succeeds() {
     let units = Units::start().unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
-    let grown = units.handle(MISBEHAVE, get("/grow")).await.map(|_| ());
+    let grown = send(&units, MISBEHAVE, get("/grow")).await.map(|_| ());
     assert!(matches!(grown, Err(UnitError::Trapped(_))), "{grown:?}");
 
-    let response = units.handle(MISBEHAVE, get("/")).await.unwrap();
+    let response = send(&units, MISBEHAVE, get("/")).await.unwrap();
     assert_eq!(text(response.into_body()).await, "misbehave\n");
 }
 
 #[tokio::test]
 async fn a_body_cut_off_by_a_crash_ends_with_an_error() {
     let units = Units::start().unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
-    let response = units.handle(MISBEHAVE, get("/cut")).await.unwrap();
+    let response = send(&units, MISBEHAVE, get("/cut")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
     let mut body = response.into_body();
@@ -159,7 +176,10 @@ async fn a_body_cut_off_by_a_crash_ends_with_an_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_reads_a_body_sent_in_chunks() {
     let units = Units::start().unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
     let (mut sender, body) = Channel::<Bytes>::new(4);
     let sending = tokio::spawn(async move {
@@ -174,7 +194,7 @@ async fn a_guest_reads_a_body_sent_in_chunks() {
         .body(body)
         .unwrap();
 
-    let response = units.handle(MISBEHAVE, request).await.unwrap();
+    let response = send(&units, MISBEHAVE, request).await.unwrap();
     assert_eq!(text(response.into_body()).await, "3145728");
     sending.await.unwrap();
 }
@@ -182,13 +202,16 @@ async fn a_guest_reads_a_body_sent_in_chunks() {
 #[tokio::test]
 async fn a_guest_sees_the_request_headers() {
     let units = Units::start().unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
     let request = hyper::Request::get("http://unit.test/headers")
         .header("x-carried", "yes")
         .body(Empty::<Bytes>::new())
         .unwrap();
-    let response = units.handle(MISBEHAVE, request).await.unwrap();
+    let response = send(&units, MISBEHAVE, request).await.unwrap();
     let names = text(response.into_body()).await;
     assert!(names.lines().any(|name| name == "x-carried"), "{names}");
 }
@@ -196,10 +219,13 @@ async fn a_guest_sees_the_request_headers() {
 #[tokio::test]
 async fn a_unit_cannot_call_out() {
     let units = Units::start().unwrap();
-    units.load(MISBEHAVE, &GUESTS.misbehave).await.unwrap();
+    units
+        .load(MISBEHAVE, &component("misbehave"))
+        .await
+        .unwrap();
 
     let answer = tokio::time::timeout(Duration::from_secs(5), async {
-        let response = units.handle(MISBEHAVE, get("/fetch")).await.unwrap();
+        let response = send(&units, MISBEHAVE, get("/fetch")).await.unwrap();
         text(response.into_body()).await
     })
     .await
