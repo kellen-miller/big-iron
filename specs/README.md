@@ -18,7 +18,7 @@ runs the same script on every pull request.
 To check one model by hand, run TLC from this directory:
 
 ```sh
-java -cp ~/.cache/big-iron/tla-tools/v1.8.0/tla2tools.jar tlc2.TLC \
+java -cp ~/.cache/big-iron/tla-tools/v1.7.4/tla2tools.jar tlc2.TLC \
   -config MCPlacement.safety.cfg MCPlacement.tla
 ```
 
@@ -89,7 +89,7 @@ the initial one.
 
 Each error was introduced on its own in a scratch copy under
 `target/spec-mutations/` and checked with
-`java -cp ~/.cache/big-iron/tla-tools/v1.8.0/tla2tools.jar tlc2.TLC`.
+`java -cp ~/.cache/big-iron/tla-tools/v1.7.4/tla2tools.jar tlc2.TLC`.
 
 | Mutation | Model | Caught by | Counterexample |
 | --- | --- | --- | --- |
@@ -135,5 +135,6 @@ specs/
 ## Updating the tools
 
 `check` pins the TLA+ tools release and its SHA-256. To upgrade, change
-`TLA_TOOLS_VERSION` and `TLA_TOOLS_SHA256` together. Renovate does not track
-this pin.
+`TLA_TOOLS_VERSION` and `TLA_TOOLS_SHA256` together. Pin a stable release
+only: the jar of a pre-release is rebuilt in place, so its checksum stops
+matching. Renovate does not track this pin.
