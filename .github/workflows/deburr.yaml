@@ -22,31 +22,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # The gate: a pull request may not add a function over the complexity limit, make one that
+      # is over it worse, or add copied code. With no comparison there is no evidence, so that
+      # fails too.
+      #
+      # The pin is a commit of Deburr that is not released yet: it adds the gate and stops
+      # counting the Rust `?` operator as a branch. Move the pin to the release that has both.
       - name: Audit against the base commit
-        id: audit
-        uses: kellen-miller/deburr@6a68781e1eab21771d20024496b72689fb20be1f # v1.2.0
-      # Deburr reports and never fails by itself. This step is the gate: a pull request may not
-      # add a function over the complexity limit, make one that is over it worse, or add copied
-      # code. With no comparison there is no evidence, so that fails too.
-      - name: Fail when the pull request made something worse
-        env:
-          COMPARISON: ${{ steps.audit.outputs.directory }}/comparison.md
-        run: |
-          set -euo pipefail
-
-          if [[ ! -f "$COMPARISON" ]]; then
-            echo "::error title=deburr::There is no comparison with the base commit."
-            exit 1
-          fi
-
-          # Deburr writes this line first when the comparison reached a conclusion.
-          worse=$(sed -n 's/^<!-- deburr-worse:\([0-9][0-9]*\) -->$/\1/p' "$COMPARISON" | head -n 1)
-          if [[ -z "$worse" ]]; then
-            echo "::error title=deburr::The comparison with the base commit reached no conclusion."
-            exit 1
-          fi
-
-          if [[ "$worse" -ne 0 ]]; then
-            echo "::error title=deburr::$worse items got worse. The job summary lists them."
-            exit 1
-          fi
+        uses: kellen-miller/deburr@790de558ba82648e7b04c9d6bc53f1b562e43d69 # feat/fail-on-worse
+        with:
+          fail-on-worse: true
