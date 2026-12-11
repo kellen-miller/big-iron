@@ -531,7 +531,7 @@ fn names_and_cpu_types_outside_the_rules_are_rejected() {
 }
 
 #[test]
-fn marking_down_needs_a_known_machine_that_is_not_already_down() {
+fn marking_down_needs_a_known_machine_and_marking_a_down_machine_changes_nothing() {
     let (mut state, _, _) = founded();
 
     assert!(is_rejected(
@@ -545,9 +545,13 @@ fn marking_down_needs_a_known_machine_that_is_not_already_down() {
         state.machine(FOUNDER).map(|record| record.status),
         Some(MachineStatus::Down)
     );
-    assert!(is_rejected(
-        &state.apply(&Command::MarkMachineDown { node: FOUNDER })
-    ));
+
+    let before = encode_state(&state);
+    assert_eq!(
+        state.apply(&Command::MarkMachineDown { node: FOUNDER }),
+        Outcome::Applied
+    );
+    assert!(encode_state(&state) == before);
 }
 
 #[test]

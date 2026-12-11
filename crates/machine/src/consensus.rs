@@ -65,10 +65,20 @@ const SNAPSHOT_EVERY: u64 = 4;
 /// Entries kept behind a snapshot; everything older is purged.
 const KEPT_BEHIND_SNAPSHOT: u64 = 4;
 /// The largest `AppendEntries` or `InstallSnapshot` message: one can carry a whole snapshot, or
-/// several commands with an app each.
+/// a batch of at most [`ENTRIES_PER_MESSAGE`] commands with an app each.
 const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
 /// The largest `Propose` message: one command, which carries at most one app's component.
 const PROPOSE_LIMIT: usize = COMPONENT_LIMIT + 1024 * 1024;
+/// The most entries in one `AppendEntries`. openraft counts entries, not bytes, and its default of
+/// 300 would let a batch of large apps outgrow [`MESSAGE_LIMIT`]; the other machine would then
+/// refuse it every time and the same batch would be retried forever.
+const ENTRIES_PER_MESSAGE: u64 = 8;
+
+const _: () = assert!(
+    ENTRIES_PER_MESSAGE * PROPOSE_LIMIT as u64 <= MESSAGE_LIMIT as u64,
+    "a full batch of entries must fit in one message"
+);
+
 /// How long [`Consensus::propose_through_leader`] keeps looking for a leader that accepts.
 const RELAY_PATIENCE: Duration = Duration::from_secs(10);
 /// The pause between two attempts to reach a leader.
@@ -175,6 +185,7 @@ impl Consensus {
             install_snapshot_timeout: millis(SNAPSHOT_TIMEOUT),
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(SNAPSHOT_EVERY),
             max_in_snapshot_log_to_keep: KEPT_BEHIND_SNAPSHOT,
+            max_payload_entries: ENTRIES_PER_MESSAGE,
             ..Config::default()
         }
         .validate()
@@ -835,7 +846,9 @@ fn call_options(limit: Duration, answer_limit: usize) -> CallOptions {
 
 /// Awaits `call` for at most `limit`. A failure to reach the machine named, which the connector
 /// reports as a [`TransportError`], tells openraft to back off; any other failure, a time limit
-/// or a refusal from the other machine among them, is a transient network error.
+/// or a refusal from the other machine among them, is a transient network error. A refusal
+/// because the message is too large or does not convert is a bug that retrying cannot fix, so it
+/// is logged where it can be seen.
 async fn answered<T>(
     limit: Duration,
     call: impl Future<Output = Result<T, ConnectError>>,
@@ -850,7 +863,21 @@ async fn answered<T>(
             Err(RPCError::Unreachable(Unreachable::new(&error)))
         }
 
-        Ok(Err(error)) => Err(RPCError::Network(NetworkError::new(&error))),
+        Ok(Err(error)) => {
+            if matches!(
+                error.code,
+                ErrorCode::ResourceExhausted | ErrorCode::InvalidArgument
+            ) {
+                tracing::warn!(
+                    code = ?error.code,
+                    message = error.message.as_deref().unwrap_or_default(),
+                    "the other machine refused a consensus message"
+                );
+            }
+
+            Err(RPCError::Network(NetworkError::new(&error)))
+        }
+
         Err(elapsed) => Err(RPCError::Network(NetworkError::new(&elapsed))),
     }
 }

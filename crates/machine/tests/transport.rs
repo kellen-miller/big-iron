@@ -139,11 +139,14 @@ async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
     let address = bound.address();
     let listener = bound.serve(
         &server,
-        vec![
-            echo_route("/open", Access::Anyone),
-            echo_route("/machine", Access::MachineOnly),
-            echo_route("/operator", Access::OperatorOnly),
-        ],
+        RouteTable {
+            routes: vec![
+                echo_route("/open", Access::Anyone),
+                echo_route("/machine", Access::MachineOnly),
+                echo_route("/operator", Access::OperatorOnly),
+            ],
+            services: Services::new(),
+        },
     )?;
 
     let anonymous = join_tls(&authority.certificate().fingerprint())?;
@@ -203,6 +206,80 @@ async fn the_gate_admits_each_caller_only_to_its_routes() -> TestResult {
     let refused = call(stranger.client_tls()?, address, "/open", body).await;
     assert!(refused.is_err(), "a stranger connected: {refused:?}");
 
+    listener.stop().await;
+    Ok(())
+}
+
+/// The most connections from callers without a certificate that the listener serves at once.
+const ANONYMOUS_CONNECTIONS: usize = 64;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn anonymous_connections_are_capped_and_machines_are_not_counted() -> TestResult {
+    let authority = Authority::create()?;
+    let server = issue_identity(&authority, &Role::Machine { node: 1 })?;
+    let machine = issue_identity(&authority, &Role::Machine { node: 7 })?;
+
+    let bound = BoundListener::bind("127.0.0.1:0".parse()?).await?;
+    let address = bound.address();
+    let listener = bound.serve(
+        &server,
+        RouteTable {
+            routes: vec![
+                echo_route("/open", Access::Anyone),
+                echo_route("/machine", Access::MachineOnly),
+            ],
+            services: Services::new(),
+        },
+    )?;
+    let anonymous = join_tls(&authority.certificate().fingerprint())?;
+
+    // Each connection is proven live by an answer and then held open.
+    let mut held = Vec::new();
+    for _ in 0..ANONYMOUS_CONNECTIONS {
+        let mut sender = connect::<Full<Bytes>>(Arc::clone(&anonymous), address).await?;
+        let request = Request::post(format!("https://{SERVER_NAME}/open"))
+            .body(Full::new(Bytes::from_static(b"hello")))?;
+        let response = tokio::time::timeout(LIMIT, sender.send_request(request)).await??;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await?;
+        held.push(sender);
+    }
+
+    let refused = call(Arc::clone(&anonymous), address, "/open", b"hello".to_vec()).await;
+    assert!(
+        refused.is_err(),
+        "an anonymous caller was served past the cap: {refused:?}"
+    );
+
+    let (status, _) = call(
+        machine.client_tls()?,
+        address,
+        "/machine",
+        b"hello".to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // A connection that closes gives its place to the next caller; the server learns of the
+    // close a moment later.
+    drop(held.pop());
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        match call(Arc::clone(&anonymous), address, "/open", b"hello".to_vec()).await {
+            Ok((status, _)) => {
+                assert_eq!(status, StatusCode::OK);
+                break;
+            }
+
+            Err(error) if Instant::now() >= deadline => {
+                return Err(format!("no place freed up: {error}").into());
+            }
+
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+
+    drop(held);
     listener.stop().await;
     Ok(())
 }

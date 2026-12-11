@@ -3,7 +3,7 @@
 //! leader through [`Consensus::propose_through_leader`], because the operator may not be able to
 //! reach the leader's own address. A command's outcome, applied or rejected, is the answer.
 //!
-//! A request converts with `big_iron_mainframe::wire` and is then checked here as it always was:
+//! A request converts with the `From` impls of `big_iron_mainframe` and is then checked here:
 //! one that does not convert or breaks a rule is refused with `InvalidArgument`, a decommission of
 //! a machine no one has is `NotFound`, and a machine that reaches no leader answers
 //! `Unavailable`. Requests carry components and answers carry join codes, so no message is ever
@@ -174,7 +174,9 @@ impl OperatorService for Operations {
 
     /// Retires the machine with a name for good by marking it down. From there it is what happens
     /// to any machine marked down: its units move, it stops itself, and its vote goes to a spare
-    /// if there is one. A name that only machines already down have is a rejected outcome.
+    /// if there is one. A name that only machines already down have is an applied outcome: the
+    /// machine named may have stopped itself and cut its own answer off, so the operator asks
+    /// the next endpoint, which must not report the retirement that happened as a failure.
     async fn decommission<'a>(
         &'a self,
         _ctx: RequestContext,
@@ -206,9 +208,7 @@ impl OperatorService for Operations {
                 .propose_through_leader(Command::MarkMachineDown { node })
                 .await
                 .map_err(|error| ConnectError::unavailable(error.to_string()))?,
-            [] => Outcome::Rejected {
-                reason: format!("the machine {name} is already down"),
-            },
+            [] => Outcome::Applied,
             _ => Outcome::Rejected {
                 reason: format!("more than one machine that is not down is named {name}"),
             },

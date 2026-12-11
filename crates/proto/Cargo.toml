@@ -5,6 +5,11 @@ version.workspace = true
 publish.workspace = true
 license-file.workspace = true
 
+# Tells the shared CI checks that this package holds only generated code, so its lint policy and
+# file-length limit, which are for hand-written code, do not apply to it.
+[package.metadata.ci]
+generated = true
+
 [dependencies]
 buffa.workspace = true
 connectrpc.workspace = true

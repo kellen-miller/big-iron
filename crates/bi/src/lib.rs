@@ -433,8 +433,8 @@ impl Operator {
     ///
     /// # Errors
     ///
-    /// Fails when no machine answers, or the mainframe refuses: no machine has that name, or it
-    /// is already down.
+    /// Fails when no machine answers, or the mainframe refuses: no machine has that name. A
+    /// machine that is already down is a success, so a decommission can be repeated.
     pub async fn decommission(&self, name: &str) -> Result<(), OperatorError> {
         let request = proto::DecommissionRequest::from(DecommissionRequest {
             name: name.to_owned(),

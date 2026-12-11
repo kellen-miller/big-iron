@@ -380,14 +380,14 @@ mod tests {
 
         let unit = ingress.route();
         assert_eq!(
-            (unit.prefix(), unit.access()),
+            (unit.prefix.as_str(), unit.access),
             ("/unit/", Access::MachineOnly)
         );
 
         let services = services(&consensus);
-        assert_eq!(services.methods().len(), 10);
-        for method in services.methods() {
-            let path = method.path();
+        assert_eq!(services.methods.len(), 10);
+        for method in &services.methods {
+            let path = method.path;
             let expected = if path == "/bigiron.v1.JoinService/Join" {
                 Access::Anyone
             } else if path.starts_with("/bigiron.v1.OperatorService/") {
@@ -396,15 +396,15 @@ mod tests {
                 assert!(path.starts_with("/bigiron.v1.ConsensusService/"), "{path}");
                 Access::MachineOnly
             };
-            assert_eq!(method.access(), expected, "{path}");
+            assert_eq!(method.access, expected, "{path}");
         }
 
         let limit = |path: &str| {
             services
-                .methods()
+                .methods
                 .iter()
-                .find(|method| method.path() == path)
-                .map(|method| method.limit())
+                .find(|method| method.path == path)
+                .map(|method| method.limit)
         };
         assert_eq!(limit("/bigiron.v1.JoinService/Join"), Some(64 * 1024));
         assert_eq!(

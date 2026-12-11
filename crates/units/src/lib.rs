@@ -40,6 +40,10 @@ pub const UNIT_MEMORY: usize = 32 * 1024 * 1024;
 pub const UNIT_DEADLINE: Duration = Duration::from_secs(30);
 /// Core instances one request's component may create.
 const UNIT_INSTANCES: usize = 16;
+/// Linear memories one request's instance may create. Equal to the instance cap: empty memories
+/// cost nothing against [`UNIT_MEMORY`], but each reserves address space, so Wasmtime's default
+/// of 10,000 would let a guest use up the machine's address space.
+const UNIT_MEMORIES: usize = UNIT_INSTANCES;
 /// Tables one request's instance may create.
 const UNIT_TABLES: usize = 16;
 /// Elements one table may grow to; each costs the host a pointer.
@@ -495,5 +499,9 @@ impl ResourceLimiter for UnitLimits {
 
     fn tables(&self) -> usize {
         UNIT_TABLES
+    }
+
+    fn memories(&self) -> usize {
+        UNIT_MEMORIES
     }
 }

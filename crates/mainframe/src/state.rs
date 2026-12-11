@@ -144,7 +144,8 @@ pub enum Command {
         info: MachineInfo,
         now: u64,
     },
-    /// Marks a machine down for good, and clears every placement on it.
+    /// Marks a machine down for good, and clears every placement on it. Marking one that is
+    /// already down is applied and changes nothing.
     MarkMachineDown { node: NodeId },
     /// Deploys a new app, or replaces the component of a deployed one.
     DeployApp {
@@ -324,13 +325,13 @@ impl State {
     }
 
     /// Implements `MarkDown(m)` of `specs/Placement.tla`, the effect `Detect` and `Suspect`
-    /// share: marks the machine down and clears every placement on it.
+    /// share: marks the machine down and clears every placement on it. Marking a machine that is
+    /// already down changes nothing and is applied, because the failure detector and an operator
+    /// can race to retire the same machine and both must see it done.
     fn mark_down(&mut self, node: NodeId) -> Outcome {
         match self.machines.get_mut(&node) {
             None => Outcome::rejected("no such machine"),
-            Some(record) if record.status == MachineStatus::Down => {
-                Outcome::rejected("the machine is already down")
-            }
+            Some(record) if record.status == MachineStatus::Down => Outcome::Applied,
 
             Some(record) => {
                 record.status = MachineStatus::Down;

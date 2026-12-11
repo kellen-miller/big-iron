@@ -20,7 +20,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use big_iron_identity::Authority;
 use big_iron_proto::generated::bigiron::v1 as proto;
-use buffa::{EnumValue, Message as _};
+use buffa::EnumValue;
 use proto::__buffa::oneof::{claim, command, outcome};
 
 use crate::app::{AppName, Component};
@@ -75,8 +75,10 @@ pub enum WireFault {
 
 /// The state as encoded protobuf. Equal states encode to equal bytes, so comparing the bytes
 /// compares the states, which have no `PartialEq` because they hold the authority's private key.
-#[must_use]
-pub fn encode_state(state: &State) -> Vec<u8> {
+#[cfg(test)]
+pub(crate) fn encode_state(state: &State) -> Vec<u8> {
+    use buffa::Message as _;
+
     proto::State::from(state.clone()).encode_to_vec()
 }
 

@@ -54,8 +54,9 @@ other path is a raw route, such as `/unit/`, and gets 404 unless a route lists i
 
 - Message limit: 64 KiB unless a method needs more. `Deploy` 17 MiB (a 16 MiB component and
   room to spare); `Propose` 17 MiB (one command); `AppendEntries` and `InstallSnapshot`
-  256 MiB (a whole snapshot, or several commands with an app each). A message over its limit
-  is refused with `ResourceExhausted`.
+  256 MiB (a whole snapshot, or a batch of at most 8 commands with an app each; a build-time
+  assertion keeps 8 `Propose` messages within the limit). A message over its limit is refused
+  with `ResourceExhausted`, which the sender logs as a warning and retries as a network error.
 - Server time limit: 30 s when a caller sends none, at most 120 s when it does. Both cover
   receiving the request, so a caller that stalls is cut off.
 - Consensus calls: openraft's short limit for heartbeats and votes, 60 s when a call carries

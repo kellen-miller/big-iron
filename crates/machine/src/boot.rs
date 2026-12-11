@@ -3,7 +3,7 @@
 //! network, collect exited children and power off.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -202,7 +202,7 @@ async fn configure_network(interfaces: &[InterfaceConfig]) -> Result<(), BootErr
         let index = wait_for_link(&handle, interface.hardware_address).await?;
         handle
             .address()
-            .add(index, interface.address, interface.prefix_length)
+            .add(index, interface.address.into(), interface.prefix_length)
             .execute()
             .await
             .map_err(|source| BootError::Netlink {
@@ -219,16 +219,10 @@ async fn configure_network(interfaces: &[InterfaceConfig]) -> Result<(), BootErr
                 source,
             })?;
         if let Some(gateway) = interface.gateway {
-            let route = match gateway {
-                IpAddr::V4(gateway) => RouteMessageBuilder::<Ipv4Addr>::new()
-                    .gateway(gateway)
-                    .output_interface(index)
-                    .build(),
-                IpAddr::V6(gateway) => RouteMessageBuilder::<Ipv6Addr>::new()
-                    .gateway(gateway)
-                    .output_interface(index)
-                    .build(),
-            };
+            let route = RouteMessageBuilder::<Ipv4Addr>::new()
+                .gateway(gateway)
+                .output_interface(index)
+                .build();
             handle
                 .route()
                 .add(route)

@@ -101,6 +101,20 @@ port is in use and keep running.
 `bi` keeps its operator file in `~/.config/big-iron/operator.toml`; pass
 `--config <path>` or set `BI_CONFIG` to use another.
 
+## Known limits
+
+- Machines' clocks must agree to within a day. A certificate is valid from one
+  day before the issuing machine's clock, and each machine checks certificates
+  against its own clock. A machine whose clock is far off, such as one with no
+  battery-backed clock that starts in 1970, cannot join, or issues certificates
+  others refuse. Plan 1 does not set the clock.
+- All state is in memory, so a mainframe does not survive all its machines
+  stopping.
+- A machine that has fallen behind the mainframe but still hears its heartbeats
+  keeps serving apps from its older state until it catches up.
+- A unit's code runs on the same threads as the machine's own work, so a busy
+  app can slow the machine.
+
 ## Where to read more
 
 - [docs/roadmap.md](docs/roadmap.md): what is planned, in order, and the

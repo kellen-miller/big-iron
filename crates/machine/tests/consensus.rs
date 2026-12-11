@@ -9,11 +9,11 @@ use std::time::Duration;
 use big_iron::consensus::{Consensus, ConsensusError};
 use big_iron::transport::{BoundListener, Listener, Peer, Peers, RouteTable, TransportError};
 use big_iron_identity::{Authority, Identity, JoinCode, PendingIdentity, Role};
-use big_iron_mainframe::wire::encode_state;
 use big_iron_mainframe::{
     Command, MachineInfo, NodeId, OperatorGrant, Outcome, RaftMessage, State, TypeConfig,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
+use buffa::Message as _;
 use connectrpc::{ConnectError, ErrorCode};
 use openraft::raft::{VoteRequest, VoteResponse};
 use openraft::type_config::alias::VoteOf;
@@ -424,7 +424,9 @@ async fn a_late_learner_catches_up_from_a_snapshot() -> TestResult {
 
     let leader_state = members[0].consensus.state();
     eventually("node 4 to reach the leader's state", || {
-        encode_state(&members[3].consensus.state().borrow()) == encode_state(&leader_state.borrow())
+        let follower = proto::State::from(State::clone(&members[3].consensus.state().borrow()));
+        let leader = proto::State::from(State::clone(&leader_state.borrow()));
+        follower.encode_to_vec() == leader.encode_to_vec()
     })
     .await?;
     let state = members[3].consensus.state();

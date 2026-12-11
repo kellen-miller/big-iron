@@ -34,6 +34,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -43,10 +44,14 @@ use tower::Service as _;
 /// How long a client has to finish the TLS handshake after it connects, and how long this machine
 /// waits for another to finish it.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
-/// How often a client checks an idle connection to another machine, and how long it waits for
-/// the answer before it treats the connection as broken.
+/// How often either end of a connection checks it while idle, and how long it waits for the
+/// answer before it treats the connection as broken, so a connection whose peer died is closed
+/// and does not hold a file handle for ever.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many connections from callers without a certificate are served at once. Such a caller can
+/// only ask to join, and must not be able to use up the file handles machines and operators need.
+const ANONYMOUS_CONNECTIONS: usize = 64;
 /// How long the listener pauses after a failed accept, such as when it is out of file handles.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// Every path under this prefix is a gRPC method, and only a listed one is reachable.
@@ -115,9 +120,9 @@ type Handler = Box<dyn Fn(Caller, Request<RequestBody>) -> HandlerFuture + Send 
 
 /// One raw entry of the route table.
 pub struct Route {
-    prefix: String,
-    access: Access,
-    limit: usize,
+    pub(crate) prefix: String,
+    pub(crate) access: Access,
+    pub(crate) limit: usize,
     handler: Handler,
 }
 
@@ -138,21 +143,6 @@ impl Route {
         }
     }
 
-    #[must_use]
-    pub fn prefix(&self) -> &str {
-        &self.prefix
-    }
-
-    #[must_use]
-    pub fn access(&self) -> Access {
-        self.access
-    }
-
-    #[must_use]
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
-
     fn matches(&self, path: &str) -> bool {
         path == self.prefix || (self.prefix.ends_with('/') && path.starts_with(&self.prefix))
     }
@@ -165,9 +155,9 @@ pub type Routes = Vec<Route>;
 /// `/bigiron.v1.ConsensusService/Vote`, who may call it, and the largest message it accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrpcMethod {
-    path: &'static str,
-    access: Access,
-    limit: usize,
+    pub(crate) path: &'static str,
+    pub(crate) access: Access,
+    pub(crate) limit: usize,
 }
 
 impl GrpcMethod {
@@ -179,28 +169,13 @@ impl GrpcMethod {
             limit,
         }
     }
-
-    #[must_use]
-    pub fn path(&self) -> &'static str {
-        self.path
-    }
-
-    #[must_use]
-    pub fn access(&self) -> Access {
-        self.access
-    }
-
-    #[must_use]
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
 }
 
 /// The gRPC services a listener serves, and the methods of theirs the gate lists. A method a
 /// service has but the list does not name is refused with 404 like any unknown path.
 pub struct Services {
     router: Router,
-    methods: Vec<GrpcMethod>,
+    pub(crate) methods: Vec<GrpcMethod>,
 }
 
 impl Services {
@@ -226,12 +201,6 @@ impl Services {
             methods: listed,
         }
     }
-
-    /// The methods the gate lets through.
-    #[must_use]
-    pub fn methods(&self) -> &[GrpcMethod] {
-        &self.methods
-    }
 }
 
 impl Default for Services {
@@ -244,16 +213,6 @@ impl Default for Services {
 pub struct RouteTable {
     pub routes: Routes,
     pub services: Services,
-}
-
-/// A table of raw routes only.
-impl From<Routes> for RouteTable {
-    fn from(routes: Routes) -> RouteTable {
-        RouteTable {
-            routes,
-            services: Services::new(),
-        }
-    }
 }
 
 /// Why a transport operation failed.
@@ -333,13 +292,9 @@ impl BoundListener {
     ///
     /// Fails if the server TLS settings cannot be built from `identity`, or a listed method is
     /// not under `/bigiron.v1.` or no service has it.
-    pub fn serve(
-        self,
-        identity: &Identity,
-        table: impl Into<RouteTable>,
-    ) -> Result<Listener, TransportError> {
+    pub fn serve(self, identity: &Identity, table: RouteTable) -> Result<Listener, TransportError> {
         let acceptor = TlsAcceptor::from(identity.server_tls()?);
-        let RouteTable { routes, services } = table.into();
+        let RouteTable { routes, services } = table;
         let Services {
             mut router,
             methods,
@@ -375,6 +330,7 @@ impl BoundListener {
             grpc,
         });
 
+        let anonymous = Arc::new(Semaphore::new(ANONYMOUS_CONNECTIONS));
         let listener = self.listener;
         let accepting = tokio::spawn(async move {
             // Dropping the set when this task is aborted aborts every connection with it.
@@ -387,6 +343,7 @@ impl BoundListener {
                                 tcp,
                                 acceptor.clone(),
                                 Arc::clone(&gate),
+                                Arc::clone(&anonymous),
                             ));
                         }
 
@@ -430,8 +387,15 @@ impl Listener {
 }
 
 /// Completes the TLS handshake on one connection, reads who the client is from its certificate,
-/// and serves HTTP/2 requests on it through the gate.
-async fn serve_connection(tcp: TcpStream, acceptor: TlsAcceptor, gate_table: Arc<Gate>) {
+/// and serves HTTP/2 requests on it through the gate. A caller without a certificate holds one of
+/// the `anonymous` permits for as long as its connection lives; with none free it is closed at
+/// once. Machines and operators are not counted.
+async fn serve_connection(
+    tcp: TcpStream,
+    acceptor: TlsAcceptor,
+    gate_table: Arc<Gate>,
+    anonymous: Arc<Semaphore>,
+) {
     let tls = match tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(tcp)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(error)) => {
@@ -449,12 +413,24 @@ async fn serve_connection(tcp: TcpStream, acceptor: TlsAcceptor, gate_table: Arc
         Some(Role::Operator { name }) => Caller::Operator { name },
         None => Caller::Anonymous,
     };
+    let _permit = if caller == Caller::Anonymous {
+        let Ok(permit) = anonymous.try_acquire_owned() else {
+            tracing::debug!("too many anonymous connections; closing one");
+            return;
+        };
+        Some(permit)
+    } else {
+        None
+    };
     let service = service_fn(move |request| {
         let gate_table = Arc::clone(&gate_table);
         let caller = caller.clone();
         async move { Ok::<_, Infallible>(gate(&gate_table, caller, request).await) }
     });
     if let Err(error) = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
         .serve_connection(TokioIo::new(tls), service)
         .await
     {

@@ -18,9 +18,9 @@ const DEFAULT_NAME: &str = "machine";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceConfig {
     pub hardware_address: [u8; 6],
-    pub address: IpAddr,
+    pub address: Ipv4Addr,
     pub prefix_length: u8,
-    pub gateway: Option<IpAddr>,
+    pub gateway: Option<Ipv4Addr>,
 }
 
 /// Everything a machine needs to know before it starts.
@@ -134,7 +134,7 @@ impl MachineConfig {
                 "bi.advertise" => {
                     let address = parse_ipv4(word, value.ok_or_else(missing_value)?)?;
                     if advertise
-                        .replace(SocketAddr::new(address, MACHINE_PORT))
+                        .replace(SocketAddr::from((address, MACHINE_PORT)))
                         .is_some()
                     {
                         return Err(repeated());
@@ -250,7 +250,7 @@ impl MachineConfig {
         }
 
         match self.interfaces.first() {
-            Some(interface) => SocketAddr::new(interface.address, MACHINE_PORT),
+            Some(interface) => SocketAddr::from((interface.address, MACHINE_PORT)),
             None => self.listen,
         }
     }
@@ -314,9 +314,9 @@ fn parse_interface(word: &str, value: &str) -> Result<InterfaceConfig, ConfigErr
 }
 
 /// Parses an IP address, rejecting IPv6 with its own error.
-fn parse_ipv4(word: &str, text: &str) -> Result<IpAddr, ConfigError> {
+fn parse_ipv4(word: &str, text: &str) -> Result<Ipv4Addr, ConfigError> {
     match text.parse::<IpAddr>() {
-        Ok(address @ IpAddr::V4(_)) => Ok(address),
+        Ok(IpAddr::V4(address)) => Ok(address),
         Ok(IpAddr::V6(_)) => Err(ConfigError::Ipv6Unsupported {
             word: word.to_owned(),
         }),
@@ -387,9 +387,9 @@ mod tests {
                 }),
                 interfaces: vec![InterfaceConfig {
                     hardware_address: [0x52, 0x54, 0x00, 0x00, 0x01, 0x01],
-                    address: ipv4(10, 0, 2, 15),
+                    address: Ipv4Addr::new(10, 0, 2, 15),
                     prefix_length: 24,
-                    gateway: Some(ipv4(10, 0, 2, 2)),
+                    gateway: Some(Ipv4Addr::new(10, 0, 2, 2)),
                 }],
             }
         );
@@ -415,7 +415,7 @@ mod tests {
             config.interfaces[1].hardware_address,
             [0x52, 0x54, 0x00, 0x00, 0x02, 0x0a]
         );
-        assert_eq!(config.interfaces[1].address, ipv4(192, 168, 7, 3));
+        assert_eq!(config.interfaces[1].address, Ipv4Addr::new(192, 168, 7, 3));
         assert_eq!(config.interfaces[1].prefix_length, 16);
         assert_eq!(config.interfaces[1].gateway, None);
         assert_eq!(
