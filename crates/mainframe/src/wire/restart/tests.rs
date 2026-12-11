@@ -54,6 +54,7 @@ fn placements_the_counter_and_restarts_survive_a_snapshot() {
         Placement {
             node: 3,
             incarnation: 9,
+            carried: Some(5),
         },
     );
     state.last_incarnation = 12;
@@ -90,6 +91,9 @@ fn a_status_line_carries_its_last_restart() {
             placed_on: Some("alpha".to_owned()),
             digest: component.digest_hex(),
             last_restart,
+            incarnation: Some(4),
+            moving: None,
+            last_move: None,
         };
         let status = Status {
             machines: Vec::new(),

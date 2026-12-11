@@ -40,6 +40,30 @@ message AppStatusLine {
   bytes digest = 4;
   // The last time a machine restarted the app's unit under its current placement, when it did.
   UnitRestart last_restart = 5;
+  // The incarnation of the app's placement, when it is placed.
+  uint64 incarnation = 6 [features.field_presence = EXPLICIT];
+  // The move in progress, when there is one.
+  MoveStatus moving = 7;
+  // The last move that ended, when there is one.
+  LastMoveStatus last_move = 8;
+}
+
+// A move in progress in the status.
+message MoveStatus {
+  uint64 id = 1;
+  // The name of the machine the unit is moving to.
+  string to = 2;
+}
+
+// The last move of an app in the status.
+message LastMoveStatus {
+  uint64 id = 1;
+  // The names of the machines the unit moved from and to.
+  string from = 2;
+  string to = 3;
+  // Seconds since the Unix epoch.
+  uint64 at = 4;
+  MoveEnd end = 5;
 }
 
 // How much of the storage budget for apps the components use, in bytes.

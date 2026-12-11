@@ -78,6 +78,9 @@ message Command {
     DeployAppCommand deploy_app = 5;
     PlaceUnitCommand place_unit = 6;
     NoteUnitRestartCommand note_unit_restart = 7;
+    BeginMoveCommand begin_move = 8;
+    CompleteMoveCommand complete_move = 9;
+    AbortMoveCommand abort_move = 10;
   }
 }
 
@@ -154,6 +157,70 @@ message UnitRestart {
   uint64 at = 3;
 }
 
+// Starts moving the unit of the app to the node, as move number id, which must be the next one.
+message BeginMoveCommand {
+  string app = 1;
+  uint64 id = 2;
+  uint64 to = 3;
+  // Seconds since the Unix epoch, read by the machine that proposes the move.
+  uint64 now = 4;
+}
+
+// Ends move number id of the app: the unit now runs on the move's target.
+message CompleteMoveCommand {
+  string app = 1;
+  uint64 id = 2;
+  // How long the unit answered no request while it moved, in milliseconds.
+  uint32 frozen_millis = 3;
+  // Seconds since the Unix epoch, read by the machine that proposes the command.
+  uint64 now = 4;
+}
+
+// Ends move number id of the app and leaves the unit where it was.
+message AbortMoveCommand {
+  string app = 1;
+  uint64 id = 2;
+  MoveFailure reason = 3;
+  // Seconds since the Unix epoch, read by the machine that proposes the command.
+  uint64 now = 4;
+}
+
+// Why a move did not happen.
+enum MoveFailure {
+  MOVE_FAILURE_UNSPECIFIED = 0;
+  // The unit was serving requests that could not wait.
+  MOVE_FAILURE_BUSY = 1;
+  // The unit held handles that cannot be carried over.
+  MOVE_FAILURE_HOLDS_HANDLES = 2;
+  // The target had no room for the unit.
+  MOVE_FAILURE_FULL = 3;
+  // The unit cannot be moved at all.
+  MOVE_FAILURE_NOT_MOVABLE = 4;
+  // The target machine failed.
+  MOVE_FAILURE_TARGET_FAILED = 5;
+  // The move took too long.
+  MOVE_FAILURE_TIMED_OUT = 6;
+  // The unit's placement changed under the move.
+  MOVE_FAILURE_SUPERSEDED = 7;
+}
+
+// How a move ended.
+message MoveEnd {
+  oneof kind {
+    MoveCompleted completed = 1;
+    MoveAborted aborted = 2;
+  }
+}
+
+message MoveCompleted {
+  // How long the unit answered no request while it moved, in milliseconds.
+  uint32 frozen_millis = 1;
+}
+
+message MoveAborted {
+  MoveFailure failure = 1;
+}
+
 // What applying a command did.
 message Outcome {
   oneof kind {
@@ -214,12 +281,35 @@ message PlacementEntry {
   uint64 node = 2;
   // Every placement, and every deploy of a placed app, takes a new one.
   uint64 incarnation = 3;
+  // The id of the move that put the unit here, absent for a fresh placement.
+  uint64 carried = 4 [features.field_presence = EXPLICIT];
 }
 
 // The last restart of one app's unit: one entry of the state's restarts.
 message RestartEntry {
   string app = 1;
   UnitRestart restart = 2;
+}
+
+// The move in progress of one app: one entry of the state's moves.
+message MoveEntry {
+  string app = 1;
+  uint64 id = 2;
+  // The node the unit is moving to.
+  uint64 to = 3;
+  // Seconds since the Unix epoch.
+  uint64 started_at = 4;
+}
+
+// The last move of one app, for people to read: one entry of the state's last moves.
+message LastMoveEntry {
+  string app = 1;
+  uint64 id = 2;
+  uint64 from = 3;
+  uint64 to = 4;
+  // Seconds since the Unix epoch.
+  uint64 at = 5;
+  MoveEnd end = 6;
 }
 
 // The replicated state, and the content of a snapshot. Every repeated field is in strictly
@@ -239,4 +329,8 @@ message State {
   // The last incarnation given to a placement; the next is one more.
   uint64 last_incarnation = 10;
   repeated RestartEntry restarts = 11;
+  repeated MoveEntry moves = 12;
+  repeated LastMoveEntry last_moves = 13;
+  // The id of the last move begun; the next is one more.
+  uint64 last_move_id = 14;
 }

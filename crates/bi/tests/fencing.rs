@@ -12,6 +12,7 @@ mod app_reply;
 mod command_line;
 mod deployed_apps;
 mod formation;
+mod stand_in;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -21,25 +22,16 @@ use std::time::Duration;
 use app_reply::Reply;
 use bi::{Operator, OperatorError};
 use big_iron::machine::{Machine, MachineError};
-use big_iron::transport::{
-    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Listener, RouteTable, Services,
-};
-use big_iron_identity::{Authority, JoinAddress, PendingIdentity, Role};
-use big_iron_mainframe::api::{JoinRequest, JoinResponse, Joined, MainframeStatus};
-use big_iron_mainframe::{Claim, MachineStatus, NodeId, State};
-use big_iron_proto::connect::bigiron::v1::{
-    JOIN_SERVICE_JOIN_SPEC, JoinService, OPERATOR_SERVICE_GET_STATUS_SPEC, OperatorService,
-};
-use big_iron_proto::generated::bigiron::v1 as proto;
+use big_iron_identity::{Authority, JoinAddress};
+use big_iron_mainframe::{MachineStatus, State};
 use command_line::bi;
-use connectrpc::{
-    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
-};
+use connectrpc::ErrorCode;
 use deployed_apps::{REQUEST_LIMIT, deploy_hello, get_response, placement, status_of, voters};
 use formation::{
     Formation, OPERATOR, TestResult, form, form_on, free_port, join, scratch, wait_status,
 };
 use hyper::StatusCode;
+use stand_in::stand_in;
 use tokio::time::Instant;
 
 /// What a machine out of contact with the mainframe answers every app request with.
@@ -56,8 +48,6 @@ const MARKED_DOWN_WITHIN: Duration = Duration::from_secs(30);
 const SETTLED_WITHIN: Duration = Duration::from_secs(60);
 /// How long the app port is watched across an election.
 const ELECTION_WATCH: Duration = Duration::from_secs(20);
-/// What a stand-in answers a method it does not list, which the gate never lets through.
-const NOT_LISTED: &str = "the stand-in serves only GetStatus";
 const POLL: Duration = Duration::from_millis(200);
 
 /// The addresses of the machines: three on Linux, and the one loopback address elsewhere.
@@ -394,136 +384,19 @@ async fn a_decommissioned_non_voting_member_learns_it_and_stops() -> TestResult 
     Ok(())
 }
 
-/// The stand-in's `JoinService`: it gives every operator key its certificate.
-struct StandInJoin {
-    authority: Arc<Authority>,
-}
-
-impl JoinService for StandInJoin {
-    async fn join<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        request: ServiceRequest<'_, proto::JoinRequest>,
-    ) -> ServiceResult<impl Encodable<proto::JoinResponse> + Send + use<'a>> {
-        let JoinRequest { key, claim } = JoinRequest::try_from(request.to_owned_message())
-            .map_err(|error| ConnectError::invalid_argument(error.to_string()))?;
-        let Claim::Operator { name } = claim else {
-            return Err(ConnectError::invalid_argument("only operators"));
-        };
-        let certificate = self
-            .authority
-            .issue(&key, &Role::Operator { name })
-            .map_err(|error| ConnectError::internal(error.to_string()))?;
-        let joined = Joined {
-            certificate,
-            authority: self.authority.certificate().clone(),
-        };
-        Response::ok(proto::JoinResponse::from(JoinResponse::Joined(joined)))
-    }
-}
-
-/// The stand-in's `OperatorService`: `GetStatus` answers with `answer`. It is the only method
-/// listed, so the gate never lets the others through.
-struct StandInStatus {
-    answer: proto::GetStatusResponse,
-}
-
-impl OperatorService for StandInStatus {
-    async fn get_status<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::GetStatusRequest>,
-    ) -> ServiceResult<impl Encodable<proto::GetStatusResponse> + Send + use<'a>> {
-        Response::ok(self.answer.clone())
-    }
-
-    async fn commission<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::CommissionRequest>,
-    ) -> ServiceResult<impl Encodable<proto::CommissionResponse> + Send + use<'a>> {
-        Err::<Response<proto::CommissionResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
-    }
-
-    async fn deploy<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::DeployRequest>,
-    ) -> ServiceResult<impl Encodable<proto::DeployResponse> + Send + use<'a>> {
-        Err::<Response<proto::DeployResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
-    }
-
-    async fn decommission<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::DecommissionRequest>,
-    ) -> ServiceResult<impl Encodable<proto::DecommissionResponse> + Send + use<'a>> {
-        Err::<Response<proto::DecommissionResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
-    }
-}
-
-/// A stand-in for a machine of the mainframe of `authority`, on loopback: it gives an operator
-/// key its certificate on `JoinService/Join` and answers `OperatorService/GetStatus` with an
-/// empty status that names `leader` and says `connected`. It runs no consensus, so a test can
-/// choose what it says.
-async fn stand_in(
-    authority: &Arc<Authority>,
-    node: NodeId,
-    leader: &str,
-    connected: bool,
-) -> TestResult<Listener> {
-    let key = PendingIdentity::generate()?;
-    let certificate = authority.issue(&key.public_key(), &Role::Machine { node })?;
-    let identity = key.complete(
-        certificate,
-        authority.certificate().clone(),
-        &authority.certificate().fingerprint(),
-    )?;
-
-    let join = Arc::new(StandInJoin {
-        authority: Arc::clone(authority),
-    });
-    let answer = MainframeStatus {
-        status: State::default().status(),
-        leader: Some(leader.to_owned()),
-        authority: authority.certificate().fingerprint(),
-        connected,
-    };
-    let status = Arc::new(StandInStatus {
-        answer: proto::GetStatusResponse::try_from(answer)?,
-    });
-    let services = Services::new()
-        .add(
-            join,
-            &[GrpcMethod::new(
-                JOIN_SERVICE_JOIN_SPEC.procedure,
-                Access::Anyone,
-                DEFAULT_MESSAGE_LIMIT,
-            )],
-        )
-        .add(
-            status,
-            &[GrpcMethod::new(
-                OPERATOR_SERVICE_GET_STATUS_SPEC.procedure,
-                Access::OperatorOnly,
-                DEFAULT_MESSAGE_LIMIT,
-            )],
-        );
-
-    let bound = BoundListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
-    let table = RouteTable {
-        routes: Vec::new(),
-        services,
-    };
-    Ok(bound.serve(&identity, table)?)
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn status_comes_from_a_connected_machine_whichever_order_the_endpoints_are_in() -> TestResult
 {
     let authority = Arc::new(Authority::create()?);
-    let connected = stand_in(&authority, 1, "connected", true).await?;
-    let disconnected = stand_in(&authority, 2, "disconnected", false).await?;
+    let connected = stand_in(&authority, 1, "connected", true, State::default().status()).await?;
+    let disconnected = stand_in(
+        &authority,
+        2,
+        "disconnected",
+        false,
+        State::default().status(),
+    )
+    .await?;
     let (good, stale) = (connected.address(), disconnected.address());
 
     let path = scratch("fencing-status")?.join("operator.toml");

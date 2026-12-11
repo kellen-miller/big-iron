@@ -9,11 +9,11 @@ use crate::state::{
     RestartReason, State, UnitRestart,
 };
 
-fn name(text: &str) -> AppName {
+pub(super) fn name(text: &str) -> AppName {
     text.parse().expect("app name")
 }
 
-fn deploy(app: &str, port: u16, bytes: &[u8]) -> Command {
+pub(super) fn deploy(app: &str, port: u16, bytes: &[u8]) -> Command {
     Command::DeployApp {
         name: name(app),
         port,
@@ -21,7 +21,7 @@ fn deploy(app: &str, port: u16, bytes: &[u8]) -> Command {
     }
 }
 
-fn place(app: &str, node: NodeId) -> Command {
+pub(super) fn place(app: &str, node: NodeId) -> Command {
     Command::PlaceUnit {
         app: name(app),
         node,
@@ -32,7 +32,7 @@ fn node_of(state: &State, app: &str) -> Option<NodeId> {
     state.placement(&name(app)).map(|placement| placement.node)
 }
 
-fn incarnation_of(state: &State, app: &str) -> u64 {
+pub(super) fn incarnation_of(state: &State, app: &str) -> u64 {
     state
         .placement(&name(app))
         .map(|placement| placement.incarnation)
@@ -50,7 +50,7 @@ fn note_restart(app: &str, incarnation: u64, reason: RestartReason, at: u64) -> 
 
 /// A founded mainframe whose founder votes, with machine 20 up and not voting, 21 still joining
 /// and 22 marked down.
-fn mainframe() -> State {
+pub(super) fn mainframe() -> State {
     let (mut state, _, _) = founded();
     for (node, machine) in [(20, "learner"), (21, "joiner"), (22, "gone")] {
         join(&mut state, node, machine);

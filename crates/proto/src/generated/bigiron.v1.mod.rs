@@ -136,6 +136,30 @@ pub use self::__buffa::view::UnitRestartView;
 #[doc(inline)]
 pub use self::__buffa::view::UnitRestartOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::BeginMoveCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::BeginMoveCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::CompleteMoveCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::CompleteMoveCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AbortMoveCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::AbortMoveCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEndView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEndOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveCompletedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveCompletedOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveAbortedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveAbortedOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::OutcomeView;
 #[doc(inline)]
 pub use self::__buffa::view::OutcomeOwnedView;
@@ -179,6 +203,14 @@ pub use self::__buffa::view::PlacementEntryOwnedView;
 pub use self::__buffa::view::RestartEntryView;
 #[doc(inline)]
 pub use self::__buffa::view::RestartEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveEntryOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::StateView;
 #[doc(inline)]
@@ -299,6 +331,14 @@ pub use self::__buffa::view::MachineStatusLineOwnedView;
 pub use self::__buffa::view::AppStatusLineView;
 #[doc(inline)]
 pub use self::__buffa::view::AppStatusLineOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveStatusView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveStatusOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveStatusView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveStatusOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::StorageStatusView;
 #[doc(inline)]

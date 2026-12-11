@@ -708,3 +708,4 @@ fn status_has_no_key_material() {
 }
 
 mod apps;
+mod moves;

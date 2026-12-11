@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bi::Operator;
 use big_iron_identity::{JoinAddress, JoinCode, is_operator_name};
 use big_iron_mainframe::api::MainframeStatus;
-use big_iron_mainframe::{MachineStatus, RestartReason, UnitRestart};
+use big_iron_mainframe::{
+    AppStatusLine, MachineStatus, MoveEnd, MoveFailure, RestartReason, UnitRestart,
+};
 use clap::{Parser, Subcommand};
 
 /// Manage a big-iron mainframe from this computer.
@@ -298,6 +300,7 @@ fn status_table(status: &MainframeStatus) -> String {
         "APP".to_owned(),
         "PORT".to_owned(),
         "PLACED ON".to_owned(),
+        "MOVE".to_owned(),
         "LAST RESTART".to_owned(),
     ]];
     apps.extend(status.status.apps.iter().map(|line| {
@@ -305,6 +308,7 @@ fn status_table(status: &MainframeStatus) -> String {
             line.name.to_string(),
             line.port.to_string(),
             line.placed_on.clone().unwrap_or_else(|| "-".to_owned()),
+            move_text(line),
             line.last_restart
                 .as_ref()
                 .map(restart_text)
@@ -322,6 +326,41 @@ fn status_table(status: &MainframeStatus) -> String {
         mebibytes(storage.used),
         mebibytes(storage.budget),
     )
+}
+
+/// What an app's line says of its moves: the move in progress, such as `moving to third`, else the
+/// last move, such as `moved to third (frozen 1.4 s)` or `move to third given up: busy`, else
+/// nothing.
+fn move_text(line: &AppStatusLine) -> String {
+    if let Some(moving) = &line.moving {
+        return format!("moving to {}", moving.to);
+    }
+
+    let Some(last) = &line.last_move else {
+        return String::new();
+    };
+    match last.end {
+        MoveEnd::Completed { frozen_millis } => {
+            format!(
+                "moved to {} (frozen {:.1} s)",
+                last.to,
+                f64::from(frozen_millis) / 1000.0
+            )
+        }
+
+        MoveEnd::Aborted(failure) => {
+            let why = match failure {
+                MoveFailure::Busy => "busy",
+                MoveFailure::HoldsHandles => "holds handles",
+                MoveFailure::Full => "full",
+                MoveFailure::NotMovable => "not movable",
+                MoveFailure::TargetFailed => "target failed",
+                MoveFailure::TimedOut => "timed out",
+                MoveFailure::Superseded => "superseded",
+            };
+            format!("move to {} given up: {why}", last.to)
+        }
+    }
 }
 
 /// When a unit restarted, as a time of day in UTC, and why in plain words, such as

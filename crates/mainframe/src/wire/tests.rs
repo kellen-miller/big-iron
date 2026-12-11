@@ -712,6 +712,9 @@ fn identity_fields_and_digests_are_refused_by_field() {
         placed_on: None,
         digest: "ZZ".repeat(32),
         last_restart: None,
+        incarnation: None,
+        moving: None,
+        last_move: None,
     };
     assert_eq!(
         refused(proto::AppStatusLine::try_from(line), "AppStatusLine.digest"),

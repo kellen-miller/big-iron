@@ -30,8 +30,10 @@ use crate::state::{
 };
 
 mod api;
+mod moves;
 mod restart;
 
+use moves::{last_move_entries, move_entries, move_failure, read_last_moves, read_moves};
 use restart::restart_reason;
 
 /// A message that does not convert to the type it stands for, or the rare value that has no
@@ -439,6 +441,42 @@ impl From<Command> for proto::Command {
                 at,
                 ..Default::default()
             }),
+
+            Command::BeginMove { id, app, to, now } => {
+                command::Kind::from(proto::BeginMoveCommand {
+                    app: app.into(),
+                    id,
+                    to,
+                    now,
+                    ..Default::default()
+                })
+            }
+
+            Command::CompleteMove {
+                app,
+                id,
+                frozen_millis,
+                now,
+            } => command::Kind::from(proto::CompleteMoveCommand {
+                app: app.into(),
+                id,
+                frozen_millis,
+                now,
+                ..Default::default()
+            }),
+
+            Command::AbortMove {
+                app,
+                id,
+                reason,
+                now,
+            } => command::Kind::from(proto::AbortMoveCommand {
+                app: app.into(),
+                id,
+                reason: proto::MoveFailure::from(reason).into(),
+                now,
+                ..Default::default()
+            }),
         };
         proto::Command {
             kind: Some(kind),
@@ -490,6 +528,27 @@ impl TryFrom<proto::Command> for Command {
                 incarnation: note.incarnation,
                 reason: restart_reason("NoteUnitRestartCommand.reason", note.reason)?,
                 at: note.at,
+            },
+
+            command::Kind::BeginMove(begin) => Command::BeginMove {
+                id: begin.id,
+                app: app_name("BeginMoveCommand.app", begin.app)?,
+                to: begin.to,
+                now: begin.now,
+            },
+
+            command::Kind::CompleteMove(complete) => Command::CompleteMove {
+                app: app_name("CompleteMoveCommand.app", complete.app)?,
+                id: complete.id,
+                frozen_millis: complete.frozen_millis,
+                now: complete.now,
+            },
+
+            command::Kind::AbortMove(abort) => Command::AbortMove {
+                app: app_name("AbortMoveCommand.app", abort.app)?,
+                id: abort.id,
+                reason: move_failure("AbortMoveCommand.reason", abort.reason)?,
+                now: abort.now,
             },
         };
         Ok(command)
@@ -583,6 +642,7 @@ impl From<State> for proto::State {
                     app: app.into(),
                     node: placement.node,
                     incarnation: placement.incarnation,
+                    carried: placement.carried,
                     ..Default::default()
                 })
                 .collect(),
@@ -596,6 +656,9 @@ impl From<State> for proto::State {
                     ..Default::default()
                 })
                 .collect(),
+            moves: move_entries(state.moves),
+            last_moves: last_move_entries(state.last_moves),
+            last_move_id: state.last_move_id,
             ..Default::default()
         }
     }
@@ -661,6 +724,7 @@ impl TryFrom<proto::State> for State {
                     Placement {
                         node: entry.node,
                         incarnation: entry.incarnation,
+                        carried: entry.carried,
                     },
                 ))
             })
@@ -694,6 +758,9 @@ impl TryFrom<proto::State> for State {
             placements: ascending("State.placements", placements)?,
             last_incarnation: message.last_incarnation,
             restarts: ascending("State.restarts", restarts)?,
+            moves: ascending("State.moves", read_moves(message.moves)?)?,
+            last_moves: ascending("State.last_moves", read_last_moves(message.last_moves)?)?,
+            last_move_id: message.last_move_id,
         })
     }
 }

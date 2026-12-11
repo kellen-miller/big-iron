@@ -1,0 +1,245 @@
+//! The replicated rule for moving the unit of an app from one machine to another: how a move
+//! begins, how it ends and what the state keeps of it. Nothing here carries a move out; a machine
+//! proposes the commands, and the state decides whether each applies.
+
+use serde::Serialize;
+
+use super::{MachineStatus, NodeId, Outcome, Placement, State};
+use crate::app::AppName;
+
+/// One move at a time in the whole mainframe.
+pub const MOVES_AT_ONCE: usize = 1;
+
+/// How the reason of a `BeginMove` begins when its id is not [`State::next_move_id`]: the machine
+/// that proposed it read an older state, and should read the state again and try again.
+pub const STALE_MOVE_ID: &str = "the move id is not the next one";
+
+/// A move in progress: the unit of an app is on its way to `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Move {
+    /// Higher than the id of every move begun before.
+    pub id: u64,
+    pub to: NodeId,
+    /// Seconds since the Unix epoch, read by the machine that proposed the move.
+    pub started_at: u64,
+}
+
+/// Why a move did not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum MoveFailure {
+    /// The unit was serving requests that could not wait.
+    Busy,
+    /// The unit held handles that cannot be carried over.
+    HoldsHandles,
+    /// The target had no room for the unit.
+    Full,
+    /// The unit cannot be moved at all.
+    NotMovable,
+    /// The target machine was marked down.
+    TargetFailed,
+    /// The move took too long.
+    TimedOut,
+    /// The unit's placement changed under the move: its machine was marked down, or the app was
+    /// deployed again.
+    Superseded,
+}
+
+/// How a move ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum MoveEnd {
+    /// The unit runs on the target. It answered no request for `frozen_millis` while it moved.
+    Completed {
+        frozen_millis: u32,
+    },
+    Aborted(MoveFailure),
+}
+
+/// The last move of an app, kept for people to read. No rule depends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastMove {
+    pub id: u64,
+    pub from: NodeId,
+    pub to: NodeId,
+    /// Seconds since the Unix epoch, read by the machine that proposed the end of the move, or
+    /// the start of the move when the state ended it by itself.
+    pub at: u64,
+    pub end: MoveEnd,
+}
+
+/// The move in progress of an app in [`crate::Status`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MoveStatus {
+    pub id: u64,
+    /// The name of the machine the unit is moving to.
+    pub to: String,
+}
+
+/// The last move of an app in [`crate::Status`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LastMoveStatus {
+    pub id: u64,
+    /// The names of the machines the unit moved from and to.
+    pub from: String,
+    pub to: String,
+    pub at: u64,
+    pub end: MoveEnd,
+}
+
+impl State {
+    /// Starts the move `id` of `app` to `to`. The id must be the next one, so a machine that read
+    /// an older state is told to read again; the app must be placed on another machine, `to` must
+    /// be `Up`, and no move may be in progress for the app or, within [`MOVES_AT_ONCE`], anywhere.
+    pub(super) fn begin_move(&mut self, id: u64, app: &AppName, to: NodeId, now: u64) -> Outcome {
+        if id != self.next_move_id() {
+            return Outcome::rejected(STALE_MOVE_ID);
+        }
+
+        if !self.apps.contains_key(app) {
+            return Outcome::rejected("no such app");
+        }
+
+        let Some(placement) = self.placements.get(app) else {
+            return Outcome::rejected("the app is not placed");
+        };
+        if placement.node == to {
+            return Outcome::rejected("the app is already placed on this machine");
+        }
+
+        if self.machines.get(&to).map(|record| record.status) != Some(MachineStatus::Up) {
+            return Outcome::rejected("the machine is not up");
+        }
+
+        if self.moves.contains_key(app) {
+            return Outcome::rejected("the app already has a move in progress");
+        }
+
+        if self.moves_in_progress() >= MOVES_AT_ONCE {
+            return Outcome::rejected("another move is in progress");
+        }
+
+        self.last_move_id = id;
+        self.moves.insert(
+            app.clone(),
+            Move {
+                id,
+                to,
+                started_at: now,
+            },
+        );
+        Outcome::Applied
+    }
+
+    /// Ends the move `id` of `app`, which must be in progress. A move that completed puts the
+    /// unit on its target under a new incarnation that carries the move's id; one that aborted
+    /// leaves the placement as it was.
+    pub(super) fn end_move(&mut self, app: &AppName, id: u64, end: MoveEnd, now: u64) -> Outcome {
+        let (Some(moving), Some(placement)) = (
+            self.moves.get(app).filter(|moving| moving.id == id),
+            self.placements.get_mut(app),
+        ) else {
+            return Outcome::rejected("the app has no move in progress with this id");
+        };
+
+        let last = LastMove {
+            id,
+            from: placement.node,
+            to: moving.to,
+            at: now,
+            end,
+        };
+        if matches!(end, MoveEnd::Completed { .. }) {
+            self.last_incarnation += 1;
+            *placement = Placement {
+                node: moving.to,
+                incarnation: self.last_incarnation,
+                carried: Some(id),
+            };
+            self.restarts.remove(app);
+        }
+
+        self.moves.remove(app);
+        self.last_moves.insert(app.clone(), last);
+        Outcome::Applied
+    }
+
+    /// Ends every move that the machine `node` going down breaks: one whose target it is
+    /// (`TargetFailed`) and one whose unit is placed on it (`Superseded`). The state is not given a
+    /// time, so each move ends at its start. Called before the placements on `node` are cleared.
+    pub(super) fn end_moves_broken_by(&mut self, node: NodeId) {
+        let broken: Vec<(AppName, Placement, Move, MoveFailure)> = self
+            .placements
+            .iter()
+            .filter_map(|(app, placement)| {
+                let moving = self.moves.get(app)?;
+                let failure = if moving.to == node {
+                    MoveFailure::TargetFailed
+                } else if placement.node == node {
+                    MoveFailure::Superseded
+                } else {
+                    return None;
+                };
+                Some((app.clone(), *placement, *moving, failure))
+            })
+            .collect();
+
+        for (app, placement, moving, failure) in broken {
+            self.moves.remove(&app);
+            self.last_moves.insert(
+                app,
+                LastMove {
+                    id: moving.id,
+                    from: placement.node,
+                    to: moving.to,
+                    at: moving.started_at,
+                    end: MoveEnd::Aborted(failure),
+                },
+            );
+        }
+    }
+
+    /// The id the next `BeginMove` must carry: one more than the last begun, so the first is 1.
+    #[must_use]
+    pub fn next_move_id(&self) -> u64 {
+        self.last_move_id + 1
+    }
+
+    /// The move in progress of `app`.
+    #[must_use]
+    pub fn moving(&self, app: &AppName) -> Option<&Move> {
+        self.moves.get(app)
+    }
+
+    /// The last move of `app` that ended, for people to read: no rule depends on it. A deploy of
+    /// the app clears it.
+    #[must_use]
+    pub fn last_move(&self, app: &AppName) -> Option<&LastMove> {
+        self.last_moves.get(app)
+    }
+
+    /// How many moves are in progress, in the whole mainframe.
+    #[must_use]
+    pub fn moves_in_progress(&self) -> usize {
+        self.moves.len()
+    }
+
+    /// The move in progress and the last move of `app` as [`crate::Status`] shows them, with the
+    /// names of the machines.
+    pub(super) fn move_lines(&self, app: &AppName) -> (Option<MoveStatus>, Option<LastMoveStatus>) {
+        let name = |node: NodeId| {
+            self.machine(node)
+                .map_or_else(|| format!("{node:016x}"), |record| record.info.name.clone())
+        };
+        let moving = self.moving(app).map(|moving| MoveStatus {
+            id: moving.id,
+            to: name(moving.to),
+        });
+        let last = self.last_move(app).map(|last| LastMoveStatus {
+            id: last.id,
+            from: name(last.from),
+            to: name(last.to),
+            at: last.at,
+            end: last.end,
+        });
+        (moving, last)
+    }
+}
