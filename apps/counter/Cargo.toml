@@ -1,0 +1,16 @@
+[package]
+name = "counter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# An app is its own workspace root, so a checkout nested inside another checkout of this repository
+# (a git worktree under the main one) does not make Cargo look upward for a workspace.
+[workspace]
+
+[dependencies]
+# The released wstd supports only WASI 0.2; this revision also builds for `wasm32-wasip3`.
+wstd = { git = "https://github.com/bytecodealliance/wstd", rev = "933e18736a87b0b12e9d6afaaaf39cb47eb0283b" }
+
+[lints.rust]
+unsafe_code = "forbid"

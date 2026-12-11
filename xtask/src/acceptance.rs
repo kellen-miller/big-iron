@@ -164,7 +164,7 @@ fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) ->
 fn deploy_app(root: &Path, formed: &Formed, progress: &mut Progress) -> Result<()> {
     let bi = &formed.bi;
     progress.step("8. build the demo app");
-    let component = app::build(root)?;
+    let component = app::build(root, app::HELLO)?;
     let component = component
         .to_str()
         .with_context(|| format!("{} is not UTF-8", component.display()))?;
