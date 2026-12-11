@@ -1,0 +1,142 @@
+# Big Iron
+
+Big Iron is an operating system you install on every device you own. The
+devices join into one mainframe, and you run apps on it without knowing or
+caring which device does the work. Big Iron places each app, and when a
+device fails it restarts the app on another one.
+
+## What plan 1 proves
+
+Three virtual machines of two CPU types (ARM and Intel) boot the Big Iron
+image and join into one mainframe. The `bi` tool deploys a WebAssembly web
+app, which answers through every machine. The machine running the app is then
+killed without warning; the mainframe marks it down, starts the app on
+another machine, and the app answers again through both survivors. Machines
+and the operator talk to each other over post-quantum TLS only.
+
+## Prerequisites
+
+- Rust through `rustup`; `rust-toolchain.toml` picks the version and targets.
+- QEMU (`brew install qemu` on macOS, `qemu-system-arm` and
+  `qemu-system-x86` on Debian or Ubuntu).
+
+Everything else, such as zig, `cargo-zigbuild` and the pinned Linux kernel,
+is fetched into `target/` on first use.
+
+## The acceptance test
+
+    cargo xtask acceptance
+
+The first run builds both images and takes several minutes. It ends like
+this (which machine gets the app, and the time, vary):
+
+    acceptance: 3 machines booted (aarch64, aarch64, x86_64)
+    acceptance: mainframe formed, 3 voters
+    acceptance: app hello placed on machine-2
+    acceptance: hello answered through machine-1, machine-2, machine-3
+    acceptance: killed machine-2
+    acceptance: app hello placed on machine-3
+    acceptance: hello answered through machine-1, machine-3
+    acceptance: recovered in 21 s
+    acceptance: passed
+
+Each run has its own directory, `target/acceptance/<time>/`. Machine
+consoles and every `bi` command with its output are in `logs/`; the
+operator file, which holds the operator's private key, is in `private/`.
+
+`cargo xtask acceptance --keep` keeps the two survivors running after a pass.
+It prints their forwarded addresses, the operator file and a `bi` status
+command to paste, then waits for Ctrl-C and stops everything.
+
+`cargo xtask check` runs every check CI runs.
+
+## How the programs talk
+
+Each machine listens on one port: mutual-TLS HTTP/2. Machines and `bi` talk
+over it in gRPC, with protobuf messages for consensus, joining and the
+operator's commands, defined in `proto/bigiron/v1/`. An app's own HTTP passes
+through unchanged. [docs/wire.md](docs/wire.md) has the rules and how to add
+a method.
+
+After changing a `.proto` file, regenerate the code in
+`crates/proto/src/generated/` and check it in:
+
+    cargo xtask generate
+
+`cargo xtask check` fails when the generated code is stale.
+
+## A mainframe by hand on one computer
+
+No virtual machines: each machine is the `big-iron` program on its own port.
+Run each command in its own terminal, from the repository root.
+
+    cargo run -p bi -- init --name me
+
+This prints `bi.operator=me:<key>`. Start the first machine with that value:
+
+    cargo run -p big-iron -- --name a --listen 127.0.0.1:7443 --found --operator 'me:<key>'
+
+It prints `big-iron: founded a new mainframe join=<join address>`. Collect
+the operator's certificate:
+
+    cargo run -p bi -- connect '<join address>'
+
+Start a second machine. It prints `waiting to be commissioned ... code=<code>`
+and waits until the operator lets it in:
+
+    cargo run -p big-iron -- --name b --listen 127.0.0.1:7444 --join '<join address>'
+    cargo run -p bi -- machine commission '<code>'
+
+A third machine joins the same way, on port 7445. Then deploy the demo app:
+
+    cargo run -p bi -- mainframe status
+    cargo xtask app
+    cargo run -p bi -- deploy hello target/apps/hello.wasm --port 8080
+    curl -i http://127.0.0.1:8080/
+
+The `x-big-iron-machine` header names the machine that ran the app. On one
+computer only one machine can listen on port 8080; the others log that the
+port is in use and keep running.
+
+`bi` keeps its operator file in `~/.config/big-iron/operator.toml`; pass
+`--config <path>` or set `BI_CONFIG` to use another.
+
+## Known limits
+
+- Machines' clocks must agree to within a day. A certificate is valid from one
+  day before the issuing machine's clock, and each machine checks certificates
+  against its own clock. A machine whose clock is far off, such as one with no
+  battery-backed clock that starts in 1970, cannot join, or issues certificates
+  others refuse. Plan 1 does not set the clock.
+- All state is in memory, so a mainframe does not survive all its machines
+  stopping.
+- A machine that has fallen behind the mainframe but still hears its heartbeats
+  keeps serving apps from its older state until it catches up.
+- A unit's code runs on the same threads as the machine's own work, so a busy
+  app can slow the machine.
+
+## Where to read more
+
+- [docs/roadmap.md](docs/roadmap.md): what is planned, in order, and the
+  rules every plan follows (for one, post-quantum cryptography only).
+- [docs/wire.md](docs/wire.md): how machines and `bi` talk, and how to add
+  a method.
+- [GLOSSARY.md](GLOSSARY.md): the words this project uses.
+- [specs/](specs/): TLA+ specifications, checked in CI.
+
+The other documents in `docs/` describe an earlier idea for this project, a
+distributed hyperkernel. They are kept as background and do not describe what
+is being built.
+
+## Licence
+
+Big Iron is source-available under the Fair Core License, version 1.0, with an
+Apache 2.0 future licence (three-year variant). The authoritative text is
+[LICENSE](LICENSE). In short:
+
+- You may use, copy, modify and redistribute Big Iron for any purpose except
+  offering it to others as a commercial product or service that competes with
+  it.
+- Each version also becomes available under the Apache License 2.0
+  ([LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)) three years after that
+  version is published.

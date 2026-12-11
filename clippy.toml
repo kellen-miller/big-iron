@@ -1,0 +1,21 @@
+# Mirrors the shared CI policy of kellen-miller/ci v2.1.3; keep it in step with that file.
+# These configure checks selected in lints.toml; they do not enable checks.
+
+# Starting limits for cognitive complexity and function length.
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 250
+
+# Initial Rust-specific limits. Nesting includes function/impl/module blocks.
+excessive-nesting-threshold = 5
+too-many-arguments-threshold = 7
+max-fn-params-bools = 2
+
+# Central test exceptions.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Populate only when a project has a known replacement and reason.
+# This checks API usage, not dependency graphs or module boundaries.
+disallowed-methods = []
+disallowed-types = []
+disallowed-macros = []

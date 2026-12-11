@@ -1,6 +1,121 @@
-[package]
-name = "big-iron"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+members = [
+    "crates/proto",
+    "crates/identity",
+    "crates/mainframe",
+    "crates/units",
+    "crates/machine",
+    "crates/bi",
+    "xtask",
+]
+exclude = ["apps/hello"]
+resolver = "3"
 
-[dependencies]
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+license-file = "LICENSE"
+
+[workspace.dependencies]
+anyhow = "1"
+aws-lc-rs = "1"
+base64 = "0.22"
+# Exact pins: the generated code in crates/proto is tied to these runtime versions, so an upgrade
+# is a deliberate regeneration. connectrpc's `tls`, `client-tls` and `server-tls` features would
+# build rustls with `tls12` and fail the dependency gate; TLS comes from crates/identity instead.
+buffa = "=0.9.2"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+connectrpc = { version = "=0.10.0", default-features = false, features = ["server", "client"] }
+flate2 = "1.1"
+futures = "0.3"
+getrandom = "0.4"
+http-body = "1"
+http-body-util = "0.1"
+# HTTP/2 between machines and to operators; HTTP/1.1 on the plain app ports.
+hyper = { version = "1.13", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+nix = { version = "0.32", default-features = false, features = ["kmod"] }
+# Exact pin: openraft changes its API between minor releases before 1.0.
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
+# Post-quantum cryptography only: never enable rustls's `tls12` or any `ring` feature. The
+# `cargo xtask check` dependency gate fails if either would be built.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rtnetlink = "=0.24.0"
+rustix = { version = "1", features = ["fs", "mount", "process", "system"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false }
+toml = "1"
+# The `tower::Service` trait connectrpc's service and client connector are built on.
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Exact pins: Wasmtime publishes a new major release every month. Compiling in the machine needs
+# the default `cranelift` feature of `wasmtime`. `wasmtime-wasi-http` leaves out its default
+# `default-send-request` feature, which would build `rustls` with `ring` and `tls12`; the units
+# crate refuses outbound requests itself.
+wasmtime = "=51.0.1"
+wasmtime-wasi = "=51.0.1"
+wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2"] }
+x509-parser = "0.18"
+
+# Mirrors research/experiments/ci-policy/lints.toml so plain `cargo clippy`
+# reports exactly what CI reports.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+non_ascii_idents = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Readable control flow. Thresholds are starting points, not design targets.
+cognitive_complexity = "warn"
+too_many_lines = "warn"
+excessive_nesting = "warn"
+fn_params_excessive_bools = "warn"
+
+# Handle failures; keep panics out of ordinary runtime paths.
+unwrap_used = "warn"
+expect_used = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+
+# Keep unfinished code and unexplained unsafe operations visible.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+
+# Ban selected APIs through clippy.toml when a project has an actual policy.
+disallowed_methods = "warn"
+disallowed_types = "warn"
+disallowed_macros = "warn"
+
+# Ownership: fix borrow design instead of cloning around it. clone_on_ref_ptr
+# forces Arc::clone(&x), so a remaining .clone() always marks a deep copy.
+redundant_clone = "warn"
+implicit_clone = "warn"
+cloned_instead_of_copied = "warn"
+needless_pass_by_value = "warn"
+clone_on_ref_ptr = "warn"
+rc_mutex = "warn"
+
+# Small, explicit Rust-specific improvements.
+wildcard_imports = "warn"
+unused_async = "warn"
+
+[profile.release]
+strip = true

@@ -1,6 +1,7 @@
 {
   "path": [
-    "src"
+    "crates",
+    "xtask"
   ],
   "format": [
     "rust"
@@ -14,9 +15,10 @@
   "ignore": [
     "**/target/**",
     "**/.agent/**",
-    "**/.worktrees/**"
+    "**/.worktrees/**",
+    "**/crates/proto/src/generated/**"
   ],
   "gitignore": true,
   "mode": "mild",
-  "failOnEmpty": false
+  "failOnEmpty": true
 }

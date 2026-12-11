@@ -126,6 +126,10 @@ target/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
+### Claude Code
+# Local agent state and worktrees
+.claude/
+
 ### TLA+
 # TLC writes these next to a specification when a check fails or is interrupted
 specs/states/

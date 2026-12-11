@@ -1,0 +1,20 @@
+[package]
+name = "big-iron-proto"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+# Tells the shared CI checks that this package holds only generated code, so its lint policy and
+# file-length limit, which are for hand-written code, do not apply to it.
+[package.metadata.ci]
+generated = true
+
+[dependencies]
+buffa.workspace = true
+connectrpc.workspace = true
+
+# Generated code only, so not the workspace's lints. The generated `impl` and `async` blocks nest
+# deeper than clippy.toml's `excessive-nesting-threshold`; nothing else is relaxed.
+[lints.clippy]
+excessive_nesting = "allow"

@@ -1,0 +1,103 @@
+// What an operator asks of any machine: the mainframe's status, commissioning a join code,
+// deploying an app and decommissioning a machine.
+edition = "2023";
+
+package bigiron.v1;
+
+import "bigiron/v1/identity.proto";
+import "bigiron/v1/state.proto";
+
+option features.field_presence = IMPLICIT;
+
+// Called only by operators. A command is proposed through the leader; its outcome, applied or
+// rejected, is the answer.
+service OperatorService {
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  rpc Commission(CommissionRequest) returns (CommissionResponse);
+  rpc Deploy(DeployRequest) returns (DeployResponse);
+  rpc Decommission(DecommissionRequest) returns (DecommissionResponse);
+}
+
+// One machine in the status.
+message MachineStatusLine {
+  uint64 node = 1;
+  string name = 2;
+  SocketAddress address = 3;
+  string arch = 4;
+  MachineStatus status = 5;
+  // Whether the node is in the newest voter set.
+  bool voter = 6;
+}
+
+// One app in the status.
+message AppStatusLine {
+  string name = 1;
+  // Fits in 16 bits.
+  uint32 port = 2;
+  // The name of the machine the app's unit is placed on, when it is placed.
+  string placed_on = 3 [features.field_presence = EXPLICIT];
+  // The SHA-256 of the component: exactly 32 bytes.
+  bytes digest = 4;
+}
+
+// How much of the storage budget for apps the components use, in bytes.
+message StorageStatus {
+  uint64 used = 1;
+  uint64 budget = 2;
+}
+
+// The replicated status. It never holds the authority key, a key fingerprint, a join code or
+// component bytes.
+message Status {
+  // Sorted by name, then node id.
+  repeated MachineStatusLine machines = 1;
+  // The newest voter set, in ascending order.
+  repeated uint64 voters = 2;
+  // Sorted by name.
+  repeated AppStatusLine apps = 3;
+  StorageStatus storage = 4;
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  Status status = 1;
+  // The leader's machine name, when known.
+  string leader = 2 [features.field_presence = EXPLICIT];
+  AuthorityFingerprint authority = 3;
+  // Whether the machine that answered was recently in contact with the mainframe.
+  bool connected = 4;
+}
+
+message CommissionRequest {
+  // The code as the operator typed it.
+  string code = 1;
+}
+
+message CommissionResponse {
+  Outcome outcome = 1;
+  // The code commissioned, and when the commission expires in seconds since the Unix epoch.
+  JoinCode code = 2;
+  uint64 expires_at = 3;
+}
+
+message DeployRequest {
+  string name = 1;
+  // Fits in 16 bits.
+  uint32 port = 2;
+  // The WebAssembly component.
+  bytes component = 3;
+}
+
+message DeployResponse {
+  Outcome outcome = 1;
+}
+
+message DecommissionRequest {
+  // The name of the machine to retire.
+  string name = 1;
+}
+
+message DecommissionResponse {
+  Outcome outcome = 1;
+}

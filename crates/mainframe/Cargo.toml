@@ -1,0 +1,25 @@
+[package]
+name = "big-iron-mainframe"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[dependencies]
+big-iron-identity = { path = "../identity" }
+big-iron-proto = { path = "../proto" }
+buffa.workspace = true
+futures.workspace = true
+openraft.workspace = true
+# Only for the status `bi` prints; nothing on the wire is serialized with serde.
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+base64.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+[lints]
+workspace = true

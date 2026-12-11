@@ -1,0 +1,264 @@
+//! The rules for apps and placements.
+
+use std::collections::BTreeSet;
+
+use super::{FOUNDER, assert_rejected_without_change, founded, is_rejected, join, set};
+use crate::app::{AppName, Component};
+use crate::state::{
+    APPS_BUDGET, COMPONENT_LIMIT, Command, MachineStatus, NodeId, OVER_BUDGET, Outcome, State,
+};
+
+fn name(text: &str) -> AppName {
+    text.parse().expect("app name")
+}
+
+fn deploy(app: &str, port: u16, bytes: &[u8]) -> Command {
+    Command::DeployApp {
+        name: name(app),
+        port,
+        component: Component::new(bytes.to_vec()),
+    }
+}
+
+fn place(app: &str, node: NodeId) -> Command {
+    Command::PlaceUnit {
+        app: name(app),
+        node,
+    }
+}
+
+/// A founded mainframe whose founder votes, with machine 20 up and not voting, 21 still joining
+/// and 22 marked down.
+fn mainframe() -> State {
+    let (mut state, _, _) = founded();
+    for (node, machine) in [(20, "learner"), (21, "joiner"), (22, "gone")] {
+        join(&mut state, node, machine);
+    }
+
+    state.set_membership(vec![set(&[FOUNDER])], set(&[20, 22]));
+    assert_eq!(
+        state.apply(&Command::MarkMachineDown { node: 22 }),
+        Outcome::Applied
+    );
+    state
+}
+
+#[test]
+fn deploying_a_new_app_records_it_with_no_placement() {
+    let mut state = mainframe();
+
+    assert_eq!(
+        state.apply(&deploy("hello", 8080, b"wasm")),
+        Outcome::Applied
+    );
+    let record = state.app(&name("hello")).expect("app");
+    assert_eq!(record.port, 8080);
+    assert_eq!(record.component.bytes(), b"wasm");
+    assert_eq!(state.placement(&name("hello")), None);
+    let names: Vec<&str> = state.apps().map(|(app, _)| app.as_str()).collect();
+    assert_eq!(names, ["hello"]);
+}
+
+#[test]
+fn deploying_before_found_is_rejected() {
+    let mut state = State::default();
+    state.set_membership(vec![set(&[FOUNDER])], BTreeSet::new());
+
+    assert_rejected_without_change(&mut state, &deploy("hello", 8080, b"wasm"));
+}
+
+#[test]
+fn reserved_ports_are_rejected() {
+    let mut state = mainframe();
+    for port in [0, 80, 443, 1023, 7443] {
+        assert_rejected_without_change(&mut state, &deploy("hello", port, b"wasm"));
+    }
+
+    assert_eq!(
+        state.apply(&deploy("hello", 1024, b"wasm")),
+        Outcome::Applied
+    );
+}
+
+#[test]
+fn a_port_another_app_uses_is_rejected() {
+    let mut state = mainframe();
+    assert_eq!(
+        state.apply(&deploy("first", 8080, b"one")),
+        Outcome::Applied
+    );
+
+    assert_rejected_without_change(&mut state, &deploy("second", 8080, b"two"));
+    assert!(state.app(&name("second")).is_none());
+}
+
+#[test]
+fn an_empty_or_oversized_component_is_rejected() {
+    let mut state = mainframe();
+
+    assert_rejected_without_change(&mut state, &deploy("hello", 8080, b""));
+    let oversized = deploy("hello", 8080, &vec![1; COMPONENT_LIMIT + 1]);
+    assert!(is_rejected(&state.apply(&oversized)));
+    assert!(state.app(&name("hello")).is_none());
+
+    let largest = deploy("hello", 8080, &vec![1; COMPONENT_LIMIT]);
+    assert_eq!(state.apply(&largest), Outcome::Applied);
+}
+
+#[test]
+fn deploying_again_on_the_same_port_replaces_the_component_and_keeps_the_placement() {
+    let mut state = mainframe();
+    assert_eq!(
+        state.apply(&deploy("hello", 8080, b"old")),
+        Outcome::Applied
+    );
+    assert_eq!(state.apply(&place("hello", 20)), Outcome::Applied);
+
+    assert_eq!(
+        state.apply(&deploy("hello", 8080, b"new")),
+        Outcome::Applied
+    );
+    assert_eq!(
+        state
+            .app(&name("hello"))
+            .map(|record| record.component.bytes()),
+        Some(b"new".as_slice())
+    );
+    assert_eq!(state.placement(&name("hello")), Some(20));
+}
+
+#[test]
+fn deploying_again_on_another_port_is_rejected() {
+    let mut state = mainframe();
+    assert_eq!(
+        state.apply(&deploy("hello", 8080, b"old")),
+        Outcome::Applied
+    );
+
+    assert_rejected_without_change(&mut state, &deploy("hello", 8081, b"new"));
+}
+
+#[test]
+fn the_components_of_all_apps_must_fit_the_budget() {
+    let mut state = mainframe();
+    let full = vec![1; COMPONENT_LIMIT];
+    assert_eq!(state.apply(&deploy("first", 8080, &full)), Outcome::Applied);
+    assert_eq!(
+        state.apply(&deploy("second", 8081, &full)),
+        Outcome::Applied
+    );
+
+    let Outcome::Rejected { reason } = state.apply(&deploy("third", 8082, b"x")) else {
+        panic!("a deploy over the budget was applied");
+    };
+    assert!(reason.starts_with(OVER_BUDGET), "{reason}");
+    assert!(reason.contains(&APPS_BUDGET.to_string()), "{reason}");
+    assert!(state.app(&name("third")).is_none());
+
+    // Other rejections are told apart by their reason.
+    let Outcome::Rejected { reason } = state.apply(&deploy("third", 7443, b"x")) else {
+        panic!("a reserved port was applied");
+    };
+    assert!(!reason.starts_with(OVER_BUDGET), "{reason}");
+
+    // Replacing a component with one of the same size counts the old one as gone.
+    let refreshed = vec![2; COMPONENT_LIMIT];
+    assert_eq!(
+        state.apply(&deploy("second", 8081, &refreshed)),
+        Outcome::Applied
+    );
+
+    let storage = state.status().storage;
+    assert_eq!(
+        storage.used,
+        u64::try_from(2 * COMPONENT_LIMIT).expect("used")
+    );
+    assert_eq!(storage.budget, u64::try_from(APPS_BUDGET).expect("budget"));
+}
+
+#[test]
+fn placing_needs_an_unplaced_app_and_an_up_machine() {
+    let mut state = mainframe();
+    assert_eq!(
+        state.apply(&deploy("hello", 8080, b"wasm")),
+        Outcome::Applied
+    );
+
+    assert_rejected_without_change(&mut state, &place("missing", FOUNDER));
+    // Joining, down and unknown machines are not eligible.
+    for node in [21, 22, 99] {
+        assert_rejected_without_change(&mut state, &place("hello", node));
+    }
+
+    // A machine that does not vote is.
+    assert_eq!(state.apply(&place("hello", 20)), Outcome::Applied);
+    assert_eq!(state.placement(&name("hello")), Some(20));
+
+    assert_rejected_without_change(&mut state, &place("hello", FOUNDER));
+}
+
+#[test]
+fn marking_a_machine_down_clears_every_placement_on_it_and_only_those() {
+    let mut state = mainframe();
+    for (app, port, node) in [("a", 8080, 20), ("b", 8081, FOUNDER), ("c", 8082, 20)] {
+        assert_eq!(state.apply(&deploy(app, port, b"wasm")), Outcome::Applied);
+        assert_eq!(state.apply(&place(app, node)), Outcome::Applied);
+    }
+
+    assert_eq!(
+        state.apply(&Command::MarkMachineDown { node: 20 }),
+        Outcome::Applied
+    );
+    assert_eq!(
+        state.machine(20).map(|record| record.status),
+        Some(MachineStatus::Down)
+    );
+    assert_eq!(state.placement(&name("a")), None);
+    assert_eq!(state.placement(&name("b")), Some(FOUNDER));
+    assert_eq!(state.placement(&name("c")), None);
+    assert!(state.app(&name("a")).is_some());
+}
+
+#[test]
+fn status_lists_apps_with_their_machine_and_digest_but_not_their_bytes() {
+    let mut state = mainframe();
+    let bytes = b"\x00asm a recognisable component body".to_vec();
+    let component = Component::new(bytes.clone());
+    assert_eq!(state.apply(&deploy("zeta", 9000, b"z")), Outcome::Applied);
+    assert_eq!(
+        state.apply(&deploy("alpha", 8080, &bytes)),
+        Outcome::Applied
+    );
+    assert_eq!(state.apply(&place("alpha", 20)), Outcome::Applied);
+
+    let status = state.status();
+    let lines: Vec<(&str, u16, Option<&str>)> = status
+        .apps
+        .iter()
+        .map(|line| (line.name.as_str(), line.port, line.placed_on.as_deref()))
+        .collect();
+    assert_eq!(
+        lines,
+        [("alpha", 8080, Some("learner")), ("zeta", 9000, None)]
+    );
+    assert_eq!(status.apps[0].digest, component.digest_hex());
+    assert_eq!(
+        status.storage.used,
+        u64::try_from(bytes.len() + 1).expect("used")
+    );
+
+    // The status names the component only by its digest.
+    let shown = format!("{status:?}");
+    let listed = format!("{bytes:?}");
+    assert!(!shown.contains(listed.trim_matches(['[', ']'])), "{shown}");
+    assert!(!shown.contains("a recognisable component body"), "{shown}");
+}
+
+#[test]
+fn app_commands_name_the_app_in_logs() {
+    assert_eq!(
+        deploy("hello", 8080, b"wasm").to_string(),
+        "deploy app hello on port 8080"
+    );
+    assert_eq!(place("hello", 20).to_string(), "place app hello on node 20");
+}

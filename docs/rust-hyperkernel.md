@@ -1,3 +1,5 @@
+> **Historical.** This document describes an earlier idea for Big Iron, a distributed hyperkernel. It is kept as background and does not describe what is being built. See the [roadmap](roadmap.md).
+
 # Big Iron: Rust-Based Architectural Patterns for a Distributed Hyperkernel
 
 ## Overview of a Distributed Hyperkernel (Big Iron)

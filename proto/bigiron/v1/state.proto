@@ -1,0 +1,199 @@
+// The replicated data of crates/mainframe/src/state.rs: machine info, claims, commands, outcomes
+// and the state. Maps are repeated messages in key order, so equal states encode to equal bytes.
+edition = "2023";
+
+package bigiron.v1;
+
+import "bigiron/v1/identity.proto";
+
+option features.field_presence = IMPLICIT;
+
+// An IP address and port, without loss: a SocketAddr.
+message SocketAddress {
+  // 4 bytes for IPv4, 16 for IPv6.
+  bytes ip = 1;
+  // Fits in 16 bits.
+  uint32 port = 2;
+  // IPv6 only.
+  uint32 flow_info = 3;
+  // IPv6 only.
+  uint32 scope_id = 4;
+}
+
+// A set of node ids in ascending order, for a set that may be absent, or one of several sets.
+message NodeSet {
+  repeated uint64 nodes = 1;
+}
+
+// What a machine tells the mainframe about itself.
+message MachineInfo {
+  string name = 1;
+  // Where the machine serves the mainframe.
+  SocketAddress address = 2;
+  // The CPU type, such as aarch64 or x86_64.
+  string arch = 3;
+}
+
+// Where a machine stands in the mainframe.
+enum MachineStatus {
+  MACHINE_STATUS_UNSPECIFIED = 0;
+  // Registered, not yet a member of the consensus group.
+  MACHINE_STATUS_JOINING = 1;
+  // A member of the consensus group, voting or not.
+  MACHINE_STATUS_UP = 2;
+  // Marked down for good.
+  MACHINE_STATUS_DOWN = 3;
+}
+
+// What a key asks to be admitted as, and what it was admitted as.
+message Claim {
+  oneof kind {
+    MachineClaim machine = 1;
+    OperatorClaim operator = 2;
+  }
+}
+
+message MachineClaim {
+  uint64 node = 1;
+  MachineInfo info = 2;
+}
+
+message OperatorClaim {
+  string name = 1;
+}
+
+// The first operator, named when the mainframe is founded.
+message OperatorGrant {
+  string name = 1;
+  KeyDigest key = 2;
+}
+
+// A change to the replicated state. Times are seconds since the Unix epoch.
+message Command {
+  oneof kind {
+    FoundCommand found = 1;
+    CommissionCommand commission = 2;
+    AdmitMachineCommand admit_machine = 3;
+    MarkMachineDownCommand mark_machine_down = 4;
+    DeployAppCommand deploy_app = 5;
+    PlaceUnitCommand place_unit = 6;
+  }
+}
+
+// Creates the mainframe.
+message FoundCommand {
+  Authority authority = 1;
+  uint64 founder = 2;
+  MachineInfo info = 3;
+  OperatorGrant operator = 4;
+}
+
+// Lets one machine whose key has the code join, once, until expires_at.
+message CommissionCommand {
+  JoinCode code = 1;
+  uint64 issued_at = 2;
+  uint64 expires_at = 3;
+}
+
+// Admits the machine holding the key as the node.
+message AdmitMachineCommand {
+  KeyDigest key = 1;
+  uint64 node = 2;
+  MachineInfo info = 3;
+  uint64 now = 4;
+}
+
+// Marks a machine down for good.
+message MarkMachineDownCommand {
+  uint64 node = 1;
+}
+
+// Deploys a new app, or replaces the component of a deployed one.
+message DeployAppCommand {
+  string name = 1;
+  // Fits in 16 bits.
+  uint32 port = 2;
+  // The WebAssembly component.
+  bytes component = 3;
+}
+
+// Places the unit of the app on the node.
+message PlaceUnitCommand {
+  string app = 1;
+  uint64 node = 2;
+}
+
+// What applying a command did.
+message Outcome {
+  oneof kind {
+    Applied applied = 1;
+    Rejected rejected = 2;
+  }
+}
+
+message Applied {}
+
+// Nothing changed.
+message Rejected {
+  string reason = 1;
+}
+
+// A registered machine.
+message MachineRecord {
+  MachineInfo info = 1;
+  MachineStatus status = 2;
+}
+
+// A deployed app.
+message AppRecord {
+  // Fits in 16 bits.
+  uint32 port = 1;
+  // The WebAssembly component.
+  bytes component = 2;
+}
+
+// The expiry of one commissioned code: one entry of the state's commissions.
+message CommissionEntry {
+  JoinCode code = 1;
+  uint64 expires_at = 2;
+}
+
+// What one admitted key was admitted as: one entry of the state's admissions.
+message AdmissionEntry {
+  KeyDigest key = 1;
+  Claim claim = 2;
+}
+
+// A registered machine and its node id: one entry of the state's machines.
+message MachineEntry {
+  uint64 node = 1;
+  MachineRecord record = 2;
+}
+
+// A deployed app and its name: one entry of the state's apps.
+message AppEntry {
+  string name = 1;
+  AppRecord record = 2;
+}
+
+// The machine one app's unit is placed on: one entry of the state's placements.
+message PlacementEntry {
+  string app = 1;
+  uint64 node = 2;
+}
+
+// The replicated state, and the content of a snapshot. Every repeated field is in strictly
+// ascending key order, and a message that is not is refused.
+message State {
+  // Absent until the mainframe is founded.
+  Authority authority = 1;
+  repeated CommissionEntry commissions = 2;
+  repeated AdmissionEntry admissions = 3;
+  repeated MachineEntry machines = 4;
+  repeated uint64 voters = 5;
+  // Present while a change of voters is half done: the set being replaced.
+  NodeSet replaced_voters = 6;
+  repeated uint64 learners = 7;
+  repeated AppEntry apps = 8;
+  repeated PlacementEntry placements = 9;
+}

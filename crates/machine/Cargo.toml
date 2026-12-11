@@ -1,0 +1,39 @@
+[package]
+name = "big-iron"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "big-iron"
+path = "src/main.rs"
+
+[dependencies]
+big-iron-identity = { path = "../identity" }
+big-iron-mainframe = { path = "../mainframe" }
+big-iron-proto = { path = "../proto" }
+big-iron-units = { path = "../units" }
+buffa.workspace = true
+clap.workspace = true
+connectrpc.workspace = true
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+openraft.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
+tokio-rustls.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures.workspace = true
+nix.workspace = true
+rtnetlink.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true
