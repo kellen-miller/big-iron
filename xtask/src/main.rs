@@ -15,6 +15,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::app::APPS;
 use crate::image::Arch;
 
 #[derive(Parser)]
@@ -30,7 +31,7 @@ enum Task {
     /// dependency gate (`dependencies`), as CI does.
     Check,
     /// Fail when classical-only cryptography (ring, openssl-sys, native-tls, rustls with tls12) is
-    /// in any build of the workspace. The last step of `check`.
+    /// in any build of the workspace or of an app. The last step of `check`.
     Dependencies,
     /// Generate the protobuf code in crates/proto/src/generated from the schema in proto/.
     Generate {
@@ -53,7 +54,7 @@ enum Task {
         #[arg(long)]
         keep: bool,
     },
-    /// Build the demo app in apps/hello as a WebAssembly component into target/apps/hello.wasm.
+    /// Build every demo app in apps/ as a WebAssembly component into target/apps/<name>.wasm.
     App,
 }
 
@@ -76,7 +77,10 @@ fn main() -> Result<()> {
         Task::Image { arch } => images(root, arch),
         Task::Acceptance { keep } => acceptance::run(root, keep),
         Task::App => {
-            app::build(root)?;
+            for app in APPS {
+                app::build(root, app)?;
+            }
+
             Ok(())
         }
     }
@@ -122,29 +126,26 @@ fn check(root: &Path) -> Result<()> {
         ])
         .current_dir(root))?;
 
-    // The demo app is outside the workspace because it is built for WebAssembly, not the host.
-    run(Command::new("cargo")
-        .args([
-            "fmt",
-            "--manifest-path",
-            "apps/hello/Cargo.toml",
-            "--",
-            "--check",
-        ])
-        .current_dir(root))?;
-    run(Command::new("cargo")
-        .args([
-            "clippy",
-            "--locked",
-            "--manifest-path",
-            "apps/hello/Cargo.toml",
-            "--target",
-            "wasm32-wasip2",
-            "--",
-            "-D",
-            "warnings",
-        ])
-        .current_dir(root))?;
+    // The demo apps are outside the workspace because they are built for WebAssembly, not the host.
+    for app in APPS {
+        let manifest = app.manifest();
+        run(Command::new("cargo")
+            .args(["fmt", "--manifest-path", &manifest, "--", "--check"])
+            .current_dir(root))?;
+        run(Command::new("cargo")
+            .args([
+                "clippy",
+                "--locked",
+                "--manifest-path",
+                &manifest,
+                "--target",
+                app.target,
+                "--",
+                "-D",
+                "warnings",
+            ])
+            .current_dir(root))?;
+    }
 
     // Lint the Linux-only code too, which the host Clippy above never compiles on a Mac.
     let tools = toolchain::install(root)?;
@@ -171,44 +172,89 @@ fn check(root: &Path) -> Result<()> {
     dependencies(root)
 }
 
-/// The dependency gate: fails when classical-only cryptography is in any build of the workspace.
-/// `cargo tree` lists every package some build includes, unlike Cargo.lock, which also names
-/// optional dependencies that are never built.
+/// The dependency gate: fails when classical-only cryptography is in any build of the workspace
+/// or of an app. `cargo tree` lists every package some build includes, unlike Cargo.lock, which
+/// also names optional dependencies that are never built.
 fn dependencies(root: &Path) -> Result<()> {
-    let tree_args = [
+    for tree in trees() {
+        println!("+ cargo {}", tree.args.join(" "));
+        let output = Command::new("cargo")
+            .args(&tree.args)
+            .current_dir(root)
+            .output()
+            .context("failed to start cargo tree")?;
+        if !output.status.success() {
+            bail!(
+                "cargo tree of {} failed with {}:\n{}",
+                tree.name,
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let printed =
+            String::from_utf8(output.stdout).context("cargo tree printed invalid UTF-8")?;
+        for line in printed.lines() {
+            if is_classical_crypto(line) {
+                bail!(
+                    "dependency gate: classical-only cryptography is not allowed in {}: {line}",
+                    tree.name
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// One dependency tree the gate reads: what it is, and the `cargo` arguments that print it.
+struct Tree {
+    name: String,
+    args: Vec<String>,
+}
+
+/// The trees the dependency gate reads: the whole workspace for every target, then each app,
+/// which has its own lockfile outside the workspace, for its own target.
+fn trees() -> Vec<Tree> {
+    let format = ["--prefix", "none", "--format", "{p} {f}"];
+    let workspace = [
         "tree",
         "--locked",
         "--workspace",
         "--all-features",
         "--target",
         "all",
-        "--prefix",
-        "none",
-        "--format",
-        "{p} {f}",
     ];
-    println!("+ cargo {}", tree_args.join(" "));
-    let output = Command::new("cargo")
-        .args(tree_args)
-        .current_dir(root)
-        .output()
-        .context("failed to start cargo tree")?;
-    if !output.status.success() {
-        bail!(
-            "cargo tree failed with {}:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let mut trees = vec![Tree {
+        name: "the workspace".to_owned(),
+        args: workspace
+            .iter()
+            .chain(&format)
+            .map(ToString::to_string)
+            .collect(),
+    }];
+    for app in APPS {
+        let manifest = app.manifest();
+        let args = [
+            "tree",
+            "--locked",
+            "--manifest-path",
+            &manifest,
+            "--all-features",
+            "--target",
+            app.target,
+        ];
+        trees.push(Tree {
+            name: format!("app {}", app.name),
+            args: args
+                .iter()
+                .chain(&format)
+                .map(ToString::to_string)
+                .collect(),
+        });
     }
 
-    let tree = String::from_utf8(output.stdout).context("cargo tree printed invalid UTF-8")?;
-    for line in tree.lines() {
-        if is_classical_crypto(line) {
-            bail!("dependency gate: classical-only cryptography is not allowed: {line}");
-        }
-    }
-
-    Ok(())
+    trees
 }
 
 /// Prints a command, runs it, and fails unless it exits successfully.
@@ -253,7 +299,8 @@ fn is_classical_crypto(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_classical_crypto;
+    use super::{is_classical_crypto, trees};
+    use crate::app::APPS;
 
     #[test]
     fn rejects_classical_only_cryptography() {
@@ -271,5 +318,22 @@ mod tests {
         assert!(!is_classical_crypto("spring v1.0.0"));
         assert!(!is_classical_crypto("rustls v0.23.48 aws_lc_rs,std (*)"));
         assert!(!is_classical_crypto(""));
+    }
+
+    #[test]
+    fn gate_reads_every_app_for_its_target() {
+        let trees = trees();
+        for app in APPS {
+            let manifest = ["--manifest-path".to_owned(), app.manifest()];
+            let target = ["--target".to_owned(), app.target.to_owned()];
+            assert!(
+                trees.iter().any(|tree| {
+                    tree.args.windows(2).any(|pair| pair == manifest)
+                        && tree.args.windows(2).any(|pair| pair == target)
+                }),
+                "the dependency gate does not read app {}",
+                app.name
+            );
+        }
     }
 }
