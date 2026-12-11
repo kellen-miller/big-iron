@@ -7,12 +7,13 @@
 //! another binds the port at the next change of the state. A request to the port therefore
 //! reaches some machine, and the answer names the machine whose unit answered.
 
+mod command_line;
+mod deployed_apps;
 mod formation;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use bi::Operator;
@@ -20,13 +21,10 @@ use big_iron::config::MachineConfig;
 use big_iron::machine::Machine;
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{MachineStatus, NodeId};
+use command_line::bi;
+use deployed_apps::{answering_machine, deploy_hello, get_response, placement, status_of, voters};
 use formation::{TestResult, form, free_port, hello_component, join, scratch, wait_status};
-use http_body_util::Empty;
-use hyper::body::Bytes;
-use hyper::header::HOST;
-use hyper::{Request, StatusCode};
-use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
+use hyper::StatusCode;
 use tokio::time::Instant;
 
 /// How long a stopped machine may take to show as down, with its units placed and answering
@@ -36,11 +34,7 @@ const RECOVERED_WITHIN: Duration = Duration::from_secs(90);
 const REPLACED_WITHIN: Duration = Duration::from_secs(60);
 /// How long deployed apps may take to be placed, and a fourth machine to become a member.
 const PLACED_WITHIN: Duration = Duration::from_secs(30);
-/// The longest one request to an app may take.
-const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(200);
-/// The header that names the machine whose unit answered.
-const MACHINE_HEADER: &str = "x-big-iron-machine";
 
 /// Three machines, `first`, `second` and `third`, and the apps they run.
 struct Running {
@@ -78,22 +72,12 @@ impl Running {
 /// three apps land on three different machines. Returns once every app is placed.
 async fn three_running(test: &str, apps: &[&str]) -> TestResult<Running> {
     let formation = form(test).await?;
-    let hello = std::fs::read(hello_component()?)?;
-    let mut deployed = Vec::new();
-    for app in apps {
-        let port = free_port()?;
-        formation.operator.deploy(app, port, hello.clone()).await?;
-        deployed.push(((*app).to_owned(), port));
-    }
-
-    wait_status(
-        &formation.operator,
-        PLACED_WITHIN,
-        "every app placed",
-        |status| apps.iter().all(|app| placement(status, app).is_some()),
-    )
-    .await?;
-
+    let ports = deploy_hello(&formation.operator, PLACED_WITHIN, apps).await?;
+    let deployed = apps
+        .iter()
+        .map(|app| (*app).to_owned())
+        .zip(ports)
+        .collect();
     let machines: BTreeMap<String, Machine> = ["first", "second", "third"]
         .into_iter()
         .map(str::to_owned)
@@ -108,26 +92,6 @@ async fn three_running(test: &str, apps: &[&str]) -> TestResult<Running> {
     })
 }
 
-/// The machine the status places `app` on.
-fn placement(status: &MainframeStatus, app: &str) -> Option<String> {
-    status
-        .status
-        .apps
-        .iter()
-        .find(|line| line.name.as_str() == app)
-        .and_then(|line| line.placed_on.clone())
-}
-
-/// The status of the machine `name`.
-fn status_of(status: &MainframeStatus, name: &str) -> Option<MachineStatus> {
-    status
-        .status
-        .machines
-        .iter()
-        .find(|line| line.name == name)
-        .map(|line| line.status)
-}
-
 /// The node id of the machine `name`.
 fn node_of(status: &MainframeStatus, name: &str) -> TestResult<NodeId> {
     status
@@ -137,11 +101,6 @@ fn node_of(status: &MainframeStatus, name: &str) -> TestResult<NodeId> {
         .find(|line| line.name == name)
         .map(|line| line.node)
         .ok_or_else(|| format!("{name} is not listed").into())
-}
-
-/// The voters, as a set.
-fn voters(status: &MainframeStatus) -> BTreeSet<NodeId> {
-    status.status.voters.iter().copied().collect()
 }
 
 /// The leader's name.
@@ -184,19 +143,8 @@ async fn app_on(running: &Running, on_leader: bool) -> TestResult<Chosen> {
 
 /// One `GET /` on the app port `port` of loopback: the status and the machine the answer names.
 async fn ask(port: u16) -> TestResult<(StatusCode, Option<String>)> {
-    let tcp = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-    // Drives the connection until the answer is read and the sender is dropped.
-    tokio::spawn(connection);
-    let request = Request::get("/")
-        .header(HOST, "app.test")
-        .body(Empty::<Bytes>::new())?;
-    let response = tokio::time::timeout(REQUEST_LIMIT, sender.send_request(request)).await??;
-    let machine = match response.headers().get(MACHINE_HEADER) {
-        Some(value) => Some(value.to_str()?.to_owned()),
-        None => None,
-    };
-    Ok((response.status(), machine))
+    let response = get_response(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
+    Ok((response.status(), answering_machine(&response)?))
 }
 
 /// Asks the app on `port` until the unit on `machine` answers 200, until `deadline`.
@@ -291,14 +239,12 @@ async fn a_machine_without_the_app_goes_down_and_the_app_stays() -> TestResult {
 /// Runs the built `bi` with `--config <config>`, an `--endpoint` for each of `endpoints`, and
 /// `mainframe status`; its standard output.
 async fn status_table(config: &Path, endpoints: &[SocketAddr]) -> TestResult<String> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bi"));
-    command.arg("--config").arg(config);
-    for endpoint in endpoints {
-        command.arg("--endpoint").arg(endpoint.to_string());
-    }
-
-    command.args(["mainframe", "status"]);
-    let output = tokio::task::spawn_blocking(move || command.output()).await??;
+    let mut arguments: Vec<String> = endpoints
+        .iter()
+        .flat_map(|endpoint| ["--endpoint".to_owned(), endpoint.to_string()])
+        .collect();
+    arguments.extend(["mainframe", "status"].map(str::to_owned));
+    let output = bi(config, arguments).await?;
     if !output.status.success() {
         return Err(format!(
             "bi mainframe status failed: {}",

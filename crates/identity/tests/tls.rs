@@ -1,5 +1,7 @@
 //! Real TLS handshakes over loopback TCP with the settings this crate builds.
 
+mod issued;
+
 use std::error::Error;
 use std::io;
 use std::sync::Arc;
@@ -8,10 +10,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use big_iron_identity::{
-    Authority, AuthorityCertificate, Identity, PendingIdentity, Role, SERVER_NAME, join_tls,
-    peer_role,
+    Authority, AuthorityCertificate, Identity, Role, SERVER_NAME, join_tls, peer_role,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
+use issued::issue_identity;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, SignatureAlgorithm,
@@ -110,14 +112,6 @@ async fn connect(
             .map(|group| group.name()),
         alpn: connection.alpn_protocol().map(<[u8]>::to_vec),
     }))
-}
-
-fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
-    let pending = PendingIdentity::generate()?;
-    let issued = authority.issue(&pending.public_key(), role)?;
-    let certificate = authority.certificate().clone();
-    let fingerprint = certificate.fingerprint();
-    Ok(pending.complete(issued, certificate, &fingerprint)?)
 }
 
 fn machine(node: u64) -> Role {

@@ -1,17 +1,18 @@
 //! The operator's tool end to end, against machines on loopback: the library driven only through
 //! [`Operator`], and the `bi` program run as a person runs it.
 
+mod command_line;
 mod formation;
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
-use std::process::{Command, Output};
 use std::time::Duration;
 
 use bi::Operator;
 use big_iron_identity::{JoinAddress, KeyDigest, PendingIdentity};
 use big_iron_mainframe::OperatorGrant;
+use command_line::bi;
 use formation::{
     OPERATOR, TestResult, all_up_and_voting, form, found, free_port, hello_component, scratch,
     wait_status,
@@ -249,13 +250,6 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
     }
 
     Ok(())
-}
-
-/// Runs the built `bi` with `--config <config>` and `arguments`, off the async workers.
-async fn bi(config: &Path, arguments: &[&str]) -> TestResult<Output> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bi"));
-    command.arg("--config").arg(config).args(arguments);
-    Ok(tokio::task::spawn_blocking(move || command.output()).await??)
 }
 
 /// The standard output of a run that must succeed.

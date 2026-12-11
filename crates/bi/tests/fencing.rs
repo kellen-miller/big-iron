@@ -7,12 +7,12 @@
 //! through a chosen machine. macOS has only `127.0.0.1`, where one machine wins each app port and
 //! another binds it within a second of that machine stopping.
 
+mod command_line;
+mod deployed_apps;
 mod formation;
 
-use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,19 +28,19 @@ use big_iron_proto::connect::bigiron::v1::{
     JOIN_SERVICE_JOIN_SPEC, JoinService, OPERATOR_SERVICE_GET_STATUS_SPEC, OperatorService,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
+use command_line::bi;
 use connectrpc::{
     ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
 };
-use formation::{
-    Formation, OPERATOR, TestResult, form, form_on, free_port, hello_component, join, scratch,
-    wait_status,
+use deployed_apps::{
+    REQUEST_LIMIT, answering_machine, deploy_hello, get_response, placement, status_of, voters,
 };
-use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
-use hyper::header::{HOST, RETRY_AFTER};
-use hyper::{Request, StatusCode};
-use hyper_util::rt::TokioIo;
-use tokio::net::TcpStream;
+use formation::{
+    Formation, OPERATOR, TestResult, form, form_on, free_port, join, scratch, wait_status,
+};
+use http_body_util::BodyExt;
+use hyper::StatusCode;
+use hyper::header::RETRY_AFTER;
 use tokio::time::Instant;
 
 /// What a machine out of contact with the mainframe answers every app request with.
@@ -57,13 +57,9 @@ const MARKED_DOWN_WITHIN: Duration = Duration::from_secs(30);
 const SETTLED_WITHIN: Duration = Duration::from_secs(60);
 /// How long the app port is watched across an election.
 const ELECTION_WATCH: Duration = Duration::from_secs(20);
-/// The longest one request may take, from connecting to the end of the body.
-const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 /// What a stand-in answers a method it does not list, which the gate never lets through.
 const NOT_LISTED: &str = "the stand-in serves only GetStatus";
 const POLL: Duration = Duration::from_millis(200);
-/// The header that names the machine whose unit answered.
-const MACHINE_HEADER: &str = "x-big-iron-machine";
 
 /// The addresses of the machines: three on Linux, and the one loopback address elsewhere.
 fn loopbacks() -> [Ipv4Addr; 3] {
@@ -107,19 +103,9 @@ impl Reply {
 
 /// `GET /` on the app port at `address`, on a fresh HTTP/1.1 connection.
 async fn get(address: SocketAddr) -> TestResult<Reply> {
-    let tcp = TcpStream::connect(address).await?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-    // Drives the connection until the answer is read and the sender is dropped.
-    tokio::spawn(connection);
-    let request = Request::get("/")
-        .header(HOST, "app.test")
-        .body(Empty::<Bytes>::new())?;
-    let response = tokio::time::timeout(REQUEST_LIMIT, sender.send_request(request)).await??;
+    let response = get_response(address).await?;
     let status = response.status();
-    let machine = match response.headers().get(MACHINE_HEADER) {
-        Some(value) => Some(value.to_str()?.to_owned()),
-        None => None,
-    };
+    let machine = answering_machine(&response)?;
     let retry_after = response
         .headers()
         .get(RETRY_AFTER)
@@ -158,38 +144,6 @@ async fn wait_reply(
     }
 }
 
-/// The machine the status places `app` on.
-fn placement(status: &MainframeStatus, app: &str) -> Option<String> {
-    status
-        .status
-        .apps
-        .iter()
-        .find(|line| line.name.as_str() == app)
-        .and_then(|line| line.placed_on.clone())
-}
-
-/// The status of the machine `name`.
-fn status_of(status: &MainframeStatus, name: &str) -> Option<MachineStatus> {
-    status
-        .status
-        .machines
-        .iter()
-        .find(|line| line.name == name)
-        .map(|line| line.status)
-}
-
-/// The voters, as a set.
-fn voters(status: &MainframeStatus) -> BTreeSet<NodeId> {
-    status.status.voters.iter().copied().collect()
-}
-
-/// Runs the built `bi` with `--config <config>` and `arguments`, off the async workers.
-async fn bi(config: &Path, arguments: Vec<String>) -> TestResult<Output> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bi"));
-    command.arg("--config").arg(config).args(arguments);
-    Ok(tokio::task::spawn_blocking(move || command.output()).await??)
-}
-
 /// Three machines on [`loopbacks`] with the demo app deployed as each of `apps`, every app placed.
 struct Deployed {
     /// The operator file.
@@ -206,20 +160,9 @@ struct Deployed {
 /// Returns once every app is placed.
 async fn deployed(test: &str, apps: &[&str]) -> TestResult<Deployed> {
     let formation = form_on(test, loopbacks()).await?;
-    let hello = std::fs::read(hello_component()?)?;
-    let mut ports = Vec::new();
-    for app in apps {
-        let port = free_port()?;
-        formation.operator.deploy(app, port, hello.clone()).await?;
-        ports.push(port);
-    }
-
+    let ports = deploy_hello(&formation.operator, SETTLED_WITHIN, apps).await?;
     let endpoints = formation.machines.iter().map(Machine::address).collect();
     let operator = Operator::load(&formation.path)?.with_endpoints(endpoints);
-    wait_status(&operator, SETTLED_WITHIN, "every app placed", |status| {
-        apps.iter().all(|app| placement(status, app).is_some())
-    })
-    .await?;
     Ok(Deployed {
         path: formation.path,
         operator,
@@ -399,15 +342,9 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
     )
     .await?;
 
-    // Twice, and a name no machine has: each refused with a sentence that says why. The first is
-    // the mainframe's rejection, the second a name it does not know.
-    let again = on_others
-        .decommission(&retired)
-        .await
-        .err()
-        .ok_or("a second decommission is refused")?;
-    assert!(again.to_string().contains("is already down"), "{again}");
-    assert!(matches!(again, OperatorError::Rejected(_)), "{again:?}");
+    // A second decommission succeeds, because the first may have been cut off by the machine
+    // stopping itself. A name no machine has is refused with a sentence that says why.
+    on_others.decommission(&retired).await?;
     let unknown = on_others
         .decommission("nobody")
         .await

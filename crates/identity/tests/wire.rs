@@ -1,6 +1,8 @@
 //! The identity types to and from their protobuf messages. Messages print their bytes in full
 //! with `{:?}`, so these tests compare messages with `==` and never format one.
 
+mod issued;
+
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,10 +10,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use big_iron_identity::{
-    Authority, AuthorityCertificate, AuthorityFingerprint, Identity, IssuedCertificate, JoinCode,
-    KeyDigest, PendingIdentity, PublicKey, Role, SERVER_NAME, WireError, WireFault, peer_role,
+    Authority, AuthorityCertificate, AuthorityFingerprint, IssuedCertificate, JoinCode, KeyDigest,
+    PendingIdentity, PublicKey, Role, SERVER_NAME, WireError, WireFault, peer_role,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
+use issued::{issue, issue_identity};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -94,19 +97,6 @@ fn short_and_long(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut long = bytes.to_vec();
     long.push(0);
     (short, long)
-}
-
-fn issue(authority: &Authority, role: &Role) -> TestResult<(PendingIdentity, IssuedCertificate)> {
-    let pending = PendingIdentity::generate()?;
-    let issued = authority.issue(&pending.public_key(), role)?;
-    Ok((pending, issued))
-}
-
-fn issue_identity(authority: &Authority, role: &Role) -> TestResult<Identity> {
-    let (pending, issued) = issue(authority, role)?;
-    let certificate = authority.certificate().clone();
-    let fingerprint = certificate.fingerprint();
-    Ok(pending.complete(issued, certificate, &fingerprint)?)
 }
 
 /// Serves one TLS connection on a loopback port with `server` and dials it with `client`.

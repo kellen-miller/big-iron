@@ -1,18 +1,18 @@
 //! Deploying apps end to end, against three machines on loopback, driven only through
 //! [`Operator`]: what is placed where, what is refused, and the size and storage limits.
 
+mod command_line;
 mod formation;
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
-use std::path::Path;
-use std::process::{Command, Output};
 use std::time::Duration;
 
 use bi::{Operator, OperatorError};
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{AppStatusLine, COMPONENT_LIMIT, MachineStatus};
+use command_line::bi;
 use connectrpc::ErrorCode;
 use formation::{TestResult, form, free_port, hello_component, wait_status};
 
@@ -48,13 +48,6 @@ fn placed_on_up(status: &MainframeStatus, name: &str) -> bool {
                 .iter()
                 .any(|line| line.name == machine && line.status == MachineStatus::Up)
         })
-}
-
-/// Runs the built `bi` with `--config <config>` and `arguments`, off the async workers.
-async fn bi(config: &Path, arguments: Vec<String>) -> TestResult<Output> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bi"));
-    command.arg("--config").arg(config).args(arguments);
-    Ok(tokio::task::spawn_blocking(move || command.output()).await??)
 }
 
 /// Why a deploy was refused; an error when it was not refused.
