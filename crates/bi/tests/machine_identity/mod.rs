@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bi::Operator;
-use big_iron_identity::{AuthorityFingerprint, Dialer, PendingIdentity, join_tls};
+use big_iron_identity::{AuthorityFingerprint, Dialer, Identity, PendingIdentity, join_tls};
 use big_iron_mainframe::api::{JoinRequest, JoinResponse};
 use big_iron_mainframe::{Claim, MachineInfo, NodeId};
 use big_iron_proto::connect::bigiron::v1::JoinServiceClient;
@@ -26,20 +26,31 @@ pub(crate) async fn machine_tls(
     at: SocketAddr,
     node: NodeId,
 ) -> TestResult<Arc<ClientConfig>> {
+    let info = MachineInfo {
+        name: "certificate".to_owned(),
+        address: SocketAddr::from(([127, 0, 0, 1], 9)),
+        arch: "test".to_owned(),
+    };
+    let identity = admitted(operator, authority, at, node, info).await?;
+    Ok(identity.client_tls()?)
+}
+
+/// The identity of a machine that `operator` commissioned and the machine at `at` admitted as
+/// node `node`, with the details `info`.
+pub(crate) async fn admitted(
+    operator: &Operator,
+    authority: &AuthorityFingerprint,
+    at: SocketAddr,
+    node: NodeId,
+    info: MachineInfo,
+) -> TestResult<Identity> {
     let key = PendingIdentity::generate()?;
     operator
         .commission(&key.public_key().digest().code())
         .await?;
     let request = JoinRequest {
         key: key.public_key(),
-        claim: Claim::Machine {
-            node,
-            info: MachineInfo {
-                name: "certificate".to_owned(),
-                address: SocketAddr::from(([127, 0, 0, 1], 9)),
-                arch: "test".to_owned(),
-            },
-        },
+        claim: Claim::Machine { node, info },
     };
     let clients = Dialer::new(join_tls(authority)?)?.clients([at], JoinServiceClient::new);
     let (_, client) = clients.first().ok_or("one client for one endpoint")?;
@@ -48,6 +59,5 @@ pub(crate) async fn machine_tls(
     let JoinResponse::Joined(joined) = JoinResponse::try_from(answer.into_owned())? else {
         return Err("the commissioned key was not admitted".into());
     };
-    let identity = key.complete(joined.certificate, joined.authority, authority)?;
-    Ok(identity.client_tls()?)
+    Ok(key.complete(joined.certificate, joined.authority, authority)?)
 }

@@ -14,6 +14,7 @@ mod entrances;
 mod formation;
 mod machine_identity;
 mod misbehave;
+mod next_machine;
 mod unit_route;
 
 use std::net::SocketAddr;
@@ -33,6 +34,7 @@ use hyper::header::HOST;
 use hyper::{Request, StatusCode};
 use machine_identity::machine_tls;
 use misbehave::{MISBEHAVE, misbehave_component};
+use next_machine::NextMachine;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -54,17 +56,28 @@ fn placement(status: &MainframeStatus, app: &str) -> Option<String> {
         .and_then(|line| line.placed_on.clone())
 }
 
-/// Waits until every machine of `formation` has seen `app` placed, so that a request through any
-/// of them is routed by that placement.
-async fn placed_everywhere(formation: &Formation, app: &str) -> TestResult {
+/// Waits until the status of every machine of `formation` passes `check`, so that a request
+/// through any of them is routed by a state that does. Returns the last status.
+async fn wait_everywhere(
+    formation: &Formation,
+    what: &str,
+    check: impl Fn(&MainframeStatus) -> bool,
+) -> TestResult<MainframeStatus> {
+    let mut last = None;
     for machine in &formation.machines {
         let on_machine = Operator::load(&formation.path)?.with_endpoints(vec![machine.address()]);
-        wait_status(&on_machine, PLACED_WITHIN, "the app placed", |status| {
-            placement(status, app).is_some()
-        })
-        .await?;
+        last = Some(wait_status(&on_machine, PLACED_WITHIN, what, &check).await?);
     }
 
+    last.ok_or_else(|| "a formation has machines".into())
+}
+
+/// Waits until every machine of `formation` has seen `app` placed.
+async fn placed_everywhere(formation: &Formation, app: &str) -> TestResult {
+    wait_everywhere(formation, "the app placed", |status| {
+        placement(status, app).is_some()
+    })
+    .await?;
     Ok(())
 }
 
@@ -202,6 +215,79 @@ async fn a_machine_passes_a_request_for_another_machines_unit_on_but_not_forever
         "waited {waited:?}"
     );
 
+    for machine in formation.machines {
+        machine.stop().await;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_cannot_have_the_headers_a_machine_adds_removed() -> TestResult {
+    let hello = std::fs::read(hello_component()?)?;
+    let ips = loopbacks();
+    let formation = form_on("routing-named", ips).await?;
+    let operator = &formation.operator;
+    let port = free_port()?;
+    operator.deploy("demo", port, hello).await?;
+    let entrances = entrances(ips, port);
+    for entrance in &entrances {
+        assert_eq!(wait_ok(*entrance, "/").await?.body, HELLO);
+    }
+
+    // The unit moves to a machine that keeps the headers of what the others pass on to it.
+    let authority = formation.machines[0].join_address().authority;
+    let at = formation.machines[0].address();
+    let mut next = NextMachine::join(operator, &authority, at).await?;
+    placed_everywhere(&formation, "demo").await?;
+    wait_everywhere(&formation, "the next machine up", |status| {
+        status
+            .status
+            .machines
+            .iter()
+            .any(|line| line.name == next_machine::NAME)
+    })
+    .await?;
+    operator.move_app("demo", next_machine::NAME).await?;
+    let moved = wait_everywhere(&formation, "the app on the next machine", |status| {
+        placement(status, "demo").as_deref() == Some(next_machine::NAME)
+    })
+    .await?;
+    let incarnation = moved
+        .status
+        .apps
+        .first()
+        .and_then(|line| line.incarnation)
+        .ok_or("the app is placed")?;
+
+    // The client names the machines' headers as ones of its connection, which a machine removes.
+    let named = [
+        (
+            "connection",
+            "x-hop, x-big-iron-wait-ms, x-big-iron-incarnation, x-big-iron-forwards",
+        ),
+        ("x-hop", "1"),
+        ("x-big-iron-forwards", "4"),
+    ];
+    for entrance in &entrances {
+        let reply = get_with(*entrance, &named).await?;
+        assert_eq!(
+            (reply.status, reply.body.as_str()),
+            (StatusCode::OK, next_machine::ANSWER),
+            "{entrance}: {reply:?}"
+        );
+        let headers = next.passed_on.recv().await.ok_or("a request was passed")?;
+        let number = |name: &str| -> TestResult<u64> {
+            Ok(headers.get(name).ok_or("the header")?.to_str()?.parse()?)
+        };
+        assert_eq!(number("x-big-iron-incarnation")?, incarnation);
+        assert_eq!(number("x-big-iron-forwards")?, 1);
+        let wait = number("x-big-iron-wait-ms")?;
+        assert!((10_000..=25_000).contains(&wait), "{wait} ms left");
+        assert!(!headers.contains_key("x-hop"), "{headers:?}");
+    }
+
+    next.listener.stop().await;
     for machine in formation.machines {
         machine.stop().await;
     }

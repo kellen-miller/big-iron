@@ -19,6 +19,7 @@ mod moving;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use app_reply::Reply;
@@ -57,6 +58,9 @@ const RECOVERED_WITHIN: Duration = Duration::from_secs(120);
 const CERTIFIED_NODE: u64 = 9_000_002;
 /// The pages the cap of 64 MiB lets a stateful unit's memory grow to.
 const CAP_PAGES: usize = 1024;
+/// How many snapshots no move asked for are on their way at once, and how large each is.
+const UNASKED: usize = 8;
+const UNASKED_BYTES: usize = 8 * 1024 * 1024;
 
 /// The counter app on three machines.
 async fn counting(test: &str) -> TestResult<Counting> {
@@ -364,17 +368,43 @@ struct Impostor {
 }
 
 impl Impostor {
+    /// An impostor that calls the machine `name` of `counting` about its app.
+    async fn against(counting: &Counting, name: &str) -> TestResult<Impostor> {
+        let at = counting
+            .machines
+            .get(name)
+            .ok_or("the target runs")?
+            .address();
+        let authority = counting.operator.status().await?.authority;
+        Ok(Impostor {
+            tls: machine_tls(&counting.operator, &authority, at, CERTIFIED_NODE).await?,
+            at,
+            app: counting.app,
+        })
+    }
+
     /// Sends the snapshot of move `move_id`, which is not even a snapshot, and checks that the
     /// target refuses it with `expected`. A target refuses a move its state does not show before
     /// it reads the snapshot.
     async fn is_refused(&self, move_id: u64, expected: ErrorCode) -> TestResult {
+        self.is_refused_sending(move_id, expected, b"not a snapshot".to_vec())
+            .await
+    }
+
+    /// [`Impostor::is_refused`] with `snapshot` as what is sent.
+    async fn is_refused_sending(
+        &self,
+        move_id: u64,
+        expected: ErrorCode,
+        snapshot: Vec<u8>,
+    ) -> TestResult {
         let tls = Arc::clone(&self.tls);
         let clients = Dialer::new(tls)?.clients([self.at], UnitServiceClient::new);
         let (_, client) = clients.first().ok_or("one client for one endpoint")?;
         let request = proto::ReceiveRequest {
             app: self.app.to_owned(),
             move_id,
-            snapshot: b"not a snapshot".to_vec(),
+            snapshot,
             ..Default::default()
         };
         let options = CallOptions::default().with_timeout(Duration::from_secs(15));
@@ -394,17 +424,7 @@ async fn a_late_snapshot_is_refused_and_the_target_serves_the_later_moves_state(
     let source = counting.placed_on().await?;
     let (target, third) = Counting::others(&source)?;
     let entrance = counting.entrance(&third)?;
-    let at = counting
-        .machines
-        .get(&target)
-        .ok_or("the target runs")?
-        .address();
-    let authority = counting.operator.status().await?.authority;
-    let impostor = Impostor {
-        tls: machine_tls(&counting.operator, &authority, at, CERTIFIED_NODE).await?,
-        at,
-        app: counting.app,
-    };
+    let impostor = Impostor::against(&counting, &target).await?;
     count_through(entrance, 1..=2).await?;
 
     // Move one is in progress, towards the target, while the unit is busy. A machine that is not
@@ -434,6 +454,49 @@ async fn a_late_snapshot_is_refused_and_the_target_serves_the_later_moves_state(
         .await?;
 
     counted_by(entrance, 4, &target).await?;
+    counting.stop_all().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshots_for_a_move_that_is_not_in_progress_hold_up_no_restore() -> TestResult {
+    let counting = counting("moves-unasked").await?;
+    let source = counting.placed_on().await?;
+    let (target, third) = Counting::others(&source)?;
+    let entrance = counting.entrance(&third)?;
+    let impostor = Arc::new(Impostor::against(&counting, &target).await?);
+    count_through(entrance, 1..=2).await?;
+
+    // Large snapshots for a move no state has begun: each is refused once the target has waited
+    // its 2 s for the state to show the move. Were they to wait with the restore lock, the real
+    // snapshot would queue behind all of them.
+    let stop = Arc::new(AtomicBool::new(false));
+    let unasked: Vec<JoinHandle<TestResult>> = (0..UNASKED)
+        .map(|_| {
+            let (impostor, stop) = (Arc::clone(&impostor), Arc::clone(&stop));
+            tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    let snapshot = vec![0; UNASKED_BYTES];
+                    impostor
+                        .is_refused_sending(u64::MAX, ErrorCode::FailedPrecondition, snapshot)
+                        .await?;
+                }
+
+                Ok(())
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let last = counting.moved_to(&target).await?;
+    stop.store(true, Ordering::SeqCst);
+    let frozen_millis = completed(&last)?;
+    assert!(frozen_millis < 10_000, "{last:?}");
+    for calls in unasked {
+        calls.await??;
+    }
+
+    counted_by(entrance, 3, &target).await?;
     counting.stop_all().await;
     Ok(())
 }

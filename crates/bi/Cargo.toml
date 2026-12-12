@@ -27,7 +27,7 @@ big-iron = { path = "../machine" }
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-rustls.workspace = true
 
 [lints]

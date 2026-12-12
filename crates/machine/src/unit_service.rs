@@ -8,6 +8,10 @@
 //! hands it to the reconciler with [`Local::hold`] before it answers; the reconciler adopts it
 //! when the state places the app here, and drops it when the state shows the move gone. A refusal
 //! is `FailedPrecondition`.
+//!
+//! Restores are one at a time, and each has [`RESTORE_LIMIT`]. A `Receive` is checked before it
+//! waits for its turn to restore, so a call that would be refused holds up no other, and checked
+//! again when the turn comes, as the move may have ended meanwhile.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +36,9 @@ pub(crate) const RECEIVE_LIMIT: usize = 96 * 1024 * 1024;
 /// How long a call waits for this machine's state to show the move: the caller may have read a
 /// newer state than this machine has.
 const STATE_WAIT: Duration = Duration::from_secs(2);
+/// How long a restore may take: the target's share of the 20 s a unit may stay frozen for a move,
+/// which is what is left after the source's 8 s of patience with the requests in flight.
+const RESTORE_LIMIT: Duration = Duration::from_secs(12);
 
 /// The methods of `UnitService`, both for machines only.
 pub(crate) const METHODS: [GrpcMethod; 2] = [
@@ -74,15 +81,15 @@ impl Handover {
         }
     }
 
-    /// Checks a call: the caller is a machine, the app's name is valid, and this machine's state
-    /// shows move `move_id` of the app in progress towards this machine, with the app placed on
-    /// the caller. Returns the app and that state.
+    /// Checks a call: the caller is a machine, the app's name is valid, and, waiting up to
+    /// [`STATE_WAIT`] for it, this machine's state shows what [`Handover::shown`] asks. Returns
+    /// the app, the caller and that state.
     async fn expect(
         &self,
         ctx: &RequestContext,
         app: &str,
         move_id: u64,
-    ) -> Result<(AppName, Arc<State>), ConnectError> {
+    ) -> Result<(AppName, NodeId, Arc<State>), ConnectError> {
         let Some(Caller::Machine { node: caller }) = ctx.extensions().get::<Caller>() else {
             return Err(ConnectError::permission_denied(
                 "only a machine may call UnitService",
@@ -95,31 +102,44 @@ impl Handover {
 
         let node = self.node;
         let mut states = self.state.clone();
-        let waited = tokio::time::timeout(
+        // A wait that runs out leaves the check below to refuse with the state as it is.
+        if let Ok(Err(_)) = tokio::time::timeout(
             STATE_WAIT,
             states.wait_for(|state| {
                 shows(state, node, &app, move_id) || state.next_move_id() > move_id
             }),
         )
-        .await;
-        let state = match waited {
-            Ok(Ok(state)) => Arc::clone(&state),
-            Ok(Err(_)) => return Err(ConnectError::unavailable("this machine is stopping")),
-            Err(_) => Arc::clone(&self.state.borrow()),
-        };
-        if !shows(&state, node, &app, move_id) {
+        .await
+        {
+            return Err(ConnectError::unavailable("this machine is stopping"));
+        }
+
+        let state = self.shown(&app, move_id, caller)?;
+        Ok((app, caller, state))
+    }
+
+    /// The latest state, if it shows move `move_id` of `app` in progress towards this machine,
+    /// with the app placed on `caller`.
+    fn shown(
+        &self,
+        app: &AppName,
+        move_id: u64,
+        caller: NodeId,
+    ) -> Result<Arc<State>, ConnectError> {
+        let state = Arc::clone(&self.state.borrow());
+        if !shows(&state, self.node, app, move_id) {
             return Err(ConnectError::failed_precondition(format!(
                 "this machine's state does not show move {move_id} of {app} in progress towards it"
             )));
         }
 
-        if state.placement(&app).map(|placement| placement.node) != Some(caller) {
+        if state.placement(app).map(|placement| placement.node) != Some(caller) {
             return Err(ConnectError::permission_denied(
                 "the caller is not the machine the app is placed on",
             ));
         }
 
-        Ok((app, state))
+        Ok(state)
     }
 }
 
@@ -139,7 +159,7 @@ impl UnitService for Handover {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::PrepareRequest>,
     ) -> ServiceResult<impl Encodable<proto::PrepareResponse> + Send + use<'a>> {
-        let (app, state) = self.expect(&ctx, request.app, request.move_id).await?;
+        let (app, _, state) = self.expect(&ctx, request.app, request.move_id).await?;
         let record = state.app(&app).ok_or_else(|| {
             ConnectError::internal("a move is in progress for an app with no record")
         })?;
@@ -161,8 +181,9 @@ impl UnitService for Handover {
         request: ServiceRequest<'_, proto::ReceiveRequest>,
     ) -> ServiceResult<impl Encodable<proto::ReceiveResponse> + Send + use<'a>> {
         let move_id = request.move_id;
+        let (app, caller, _) = self.expect(&ctx, request.app, move_id).await?;
         let mut received = self.received.lock().await;
-        let (app, state) = self.expect(&ctx, request.app, move_id).await?;
+        let state = self.shown(&app, move_id, caller)?;
         if received.get(&app) == Some(&move_id) {
             return Response::ok(proto::ReceiveResponse::default());
         }
@@ -175,10 +196,15 @@ impl UnitService for Handover {
             ConnectError::invalid_argument(format!("the snapshot is unreadable: {error}"))
         })?;
 
-        let unit = self
-            .units
-            .restore(&snapshot, record.component.bytes())
+        // A restore given up is dropped, which unloads whatever it had started.
+        let restoring = self.units.restore(&snapshot, record.component.bytes());
+        let unit = tokio::time::timeout(RESTORE_LIMIT, restoring)
             .await
+            .map_err(|_| {
+                ConnectError::deadline_exceeded(format!(
+                    "this machine did not restore {app} within {RESTORE_LIMIT:?}"
+                ))
+            })?
             .map_err(|error| {
                 ConnectError::failed_precondition(format!(
                     "this machine cannot restore {app}: {error}"

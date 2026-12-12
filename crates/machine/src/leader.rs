@@ -3,6 +3,7 @@
 //! them. On each wake it detects failed machines, changes the membership, places units, and aborts
 //! moves that took too long, in that order. Later slices add their steps to the same loop.
 
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use big_iron_mainframe::{
     Command, MachineCommand, MembershipChange, MoveCommand, MoveFailure, NodeId, Outcome, State,
     next_change, placement, suspects,
 };
+use tokio::time::Instant;
 
 use crate::consensus::{Consensus, ConsensusError};
 use crate::join::unix_now;
@@ -24,11 +26,17 @@ const CALL_LIMIT: Duration = Duration::from_secs(5);
 /// is gone or cannot propose.
 const MOVE_LIMIT: Duration = Duration::from_secs(120);
 
+/// When this machine, as leader, first saw each move in progress, on its own monotonic clock, by
+/// term and move id. A new term has new keys, so a machine that becomes leader starts the count
+/// again. Another machine's clock, which a move's `started_at` is read from, is never compared.
+type MovesSeen = BTreeMap<(u64, u64), Instant>;
+
 /// Runs the leader duties of machine `node` until the consensus stops. Every command goes through
 /// [`Consensus::propose`] or a membership call that works only on the leader, so a machine that
 /// has just lost leadership cannot push a decision into the next leader's term.
 pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
     let mut changes = consensus.state();
+    let mut moves_seen = MovesSeen::new();
     loop {
         let state = Arc::clone(&changes.borrow_and_update());
         // Detect first. A machine that turns out not to be the leader any more ends this wake.
@@ -39,12 +47,8 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
         {
             change_membership(&consensus, node, &state).await;
             propose_each(&consensus, "placed a unit", placement::decide(&state)).await;
-            propose_each(
-                &consensus,
-                "aborted a move that took too long",
-                overdue_moves(&state),
-            )
-            .await;
+            let overdue = overdue_moves(&state, consensus.term(), Instant::now(), &mut moves_seen);
+            propose_each(&consensus, "aborted a move that took too long", overdue).await;
         }
 
         tokio::select! {
@@ -128,23 +132,31 @@ async fn change_membership(consensus: &Consensus, node: NodeId, state: &State) {
     }
 }
 
-/// Time limit of moves: an abort for every move in progress for longer than [`MOVE_LIMIT`].
-fn overdue_moves(state: &State) -> Vec<Command> {
-    let now = unix_now();
-    state
-        .apps()
-        .filter_map(|(app, _)| {
-            let moving = state.moving(app)?;
-            (now.saturating_sub(moving.started_at) > MOVE_LIMIT.as_secs()).then(|| {
-                Command::Move(MoveCommand::Abort {
-                    app: app.clone(),
-                    id: moving.id,
-                    reason: MoveFailure::TimedOut,
-                    now,
-                })
-            })
-        })
-        .collect()
+/// Time limit of moves: an abort for every move in `state` that the leader of `term` first saw
+/// more than [`MOVE_LIMIT`] before `now`. `seen` is brought in line with the moves in `state`: a
+/// move not seen in this term is first seen `now`.
+fn overdue_moves(state: &State, term: u64, now: Instant, seen: &mut MovesSeen) -> Vec<Command> {
+    let mut in_progress = MovesSeen::new();
+    let mut overdue = Vec::new();
+    for (app, _) in state.apps() {
+        let Some(moving) = state.moving(app) else {
+            continue;
+        };
+        let key = (term, moving.id);
+        let first = seen.get(&key).copied().unwrap_or(now);
+        in_progress.insert(key, first);
+        if now.duration_since(first) > MOVE_LIMIT {
+            overdue.push(Command::Move(MoveCommand::Abort {
+                app: app.clone(),
+                id: moving.id,
+                reason: MoveFailure::TimedOut,
+                now: unix_now(),
+            }));
+        }
+    }
+
+    *seen = in_progress;
+    overdue
 }
 
 /// Proposes each of `commands`, which a policy decided on `what`, one at a time. The state may
@@ -188,3 +200,6 @@ fn report(duty: &str, result: Result<Result<(), ConsensusError>, tokio::time::er
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
