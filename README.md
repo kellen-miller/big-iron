@@ -16,6 +16,8 @@ and the operator talk to each other over post-quantum TLS only.
 
 ## Prerequisites
 
+- [mise](https://mise.jdx.dev); run `mise install` for the pinned tools (Java
+  for the TLA+ specs).
 - Rust through `rustup`; `rust-toolchain.toml` picks the version and targets.
 - QEMU (`brew install qemu` on macOS, `qemu-system-arm` and
   `qemu-system-x86` on Debian or Ubuntu).
