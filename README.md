@@ -38,6 +38,10 @@ this (which machine gets the app, and the time, vary):
     acceptance: counter answered 1, 2, 3 through machine-1, machine-2, machine-3
     acceptance: app counter placed on machine-1
     acceptance: counter starts again from 1 when deployed again
+    acceptance: moved counter from machine-1 (aarch64) to machine-3 (x86_64), frozen 2.9 s
+    acceptance: 60 calls across the move, 0 failed, counts unbroken, answered by machine-1 then machine-3
+    acceptance: moved counter from machine-3 (x86_64) to machine-1 (aarch64), frozen 0.9 s
+    acceptance: 24 calls across the move, 0 failed, counts unbroken, answered by machine-3 then machine-1
     acceptance: killed machine-2
     acceptance: app hello placed on machine-3
     acceptance: hello answered through machine-1, machine-3
@@ -48,9 +52,17 @@ this (which machine gets the app, and the time, vary):
 The second app, `counter`, keeps a count in memory. It shows that a unit
 keeps its state between requests, through whichever machine they enter, that
 deploying it again starts it from 1, and that a counter whose machine is
-killed starts from 1 on another machine. The last of those lines appears only
-when the counter ran on the machine that was killed; otherwise the counter
-goes on counting.
+killed starts from 1 on another machine. The run moves the counter onto the
+machine it then kills, so that last line appears every time.
+
+The two `moved` lines show the counter moving, with 16 MiB of state, from a
+machine of one CPU type to a machine of the other and back, with `bi app move`.
+Four callers send `/slow?ms=200` back to back through the third machine, so a
+request is always in flight. The run requires every call to be answered 200,
+the counts to run on with no repeat and no gap, the answering machine to change
+once per move, and the 16 MiB to still be held. The frozen time is how long the
+counter stood still. One of the machines is emulated on any host, which makes
+the move toward or from it the slow one.
 
 Each run has its own directory, `target/acceptance/<time>/`. Machine
 consoles and every `bi` command with its output are in `logs/`; the

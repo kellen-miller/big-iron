@@ -32,6 +32,8 @@ pub(super) struct StatusView {
 pub(super) struct AppView {
     pub(super) name: String,
     pub(super) placed_on: Option<String>,
+    /// The incarnation of the app's placement, which a deploy raises.
+    pub(super) incarnation: Option<u64>,
 }
 
 /// One machine in [`StatusView`].
@@ -57,6 +59,14 @@ impl StatusView {
             .iter()
             .find(|line| line.name == app)
             .and_then(|line| line.placed_on.as_deref())
+    }
+
+    /// The incarnation of `app`'s placement, when it is placed.
+    pub(super) fn incarnation(&self, app: &str) -> Option<u64> {
+        self.apps
+            .iter()
+            .find(|line| line.name == app)
+            .and_then(|line| line.incarnation)
     }
 }
 
