@@ -30,11 +30,12 @@ use crate::state::{
 };
 
 mod api;
+mod apps;
+mod machines;
 mod moves;
 mod restart;
 
-use moves::{last_move_entries, move_entries, move_failure, read_last_moves, read_moves};
-use restart::restart_reason;
+use moves::{last_move_entries, move_entries, read_last_moves, read_moves};
 
 /// A message that does not convert to the type it stands for, or the rare value that has no
 /// message: which field, and why.
@@ -381,102 +382,9 @@ impl From<Command> for proto::Command {
                 ..Default::default()
             }),
 
-            Command::Commission {
-                code,
-                issued_at,
-                expires_at,
-            } => command::Kind::from(proto::CommissionCommand {
-                code: proto::JoinCode::from(code).into(),
-                issued_at,
-                expires_at,
-                ..Default::default()
-            }),
-
-            Command::AdmitMachine {
-                key,
-                node,
-                info,
-                now,
-            } => command::Kind::from(proto::AdmitMachineCommand {
-                key: proto::KeyDigest::from(key).into(),
-                node,
-                info: proto::MachineInfo::from(info).into(),
-                now,
-                ..Default::default()
-            }),
-
-            Command::MarkMachineDown { node } => {
-                command::Kind::from(proto::MarkMachineDownCommand {
-                    node,
-                    ..Default::default()
-                })
-            }
-
-            Command::DeployApp {
-                name,
-                port,
-                component,
-            } => command::Kind::from(proto::DeployAppCommand {
-                name: name.into(),
-                port: port.into(),
-                component: component.bytes().to_vec(),
-                ..Default::default()
-            }),
-
-            Command::PlaceUnit { app, node } => command::Kind::from(proto::PlaceUnitCommand {
-                app: app.into(),
-                node,
-                ..Default::default()
-            }),
-
-            Command::NoteUnitRestart {
-                app,
-                incarnation,
-                reason,
-                at,
-            } => command::Kind::from(proto::NoteUnitRestartCommand {
-                app: app.into(),
-                incarnation,
-                reason: proto::RestartReason::from(reason).into(),
-                at,
-                ..Default::default()
-            }),
-
-            Command::BeginMove { id, app, to, now } => {
-                command::Kind::from(proto::BeginMoveCommand {
-                    app: app.into(),
-                    id,
-                    to,
-                    now,
-                    ..Default::default()
-                })
-            }
-
-            Command::CompleteMove {
-                app,
-                id,
-                frozen_millis,
-                now,
-            } => command::Kind::from(proto::CompleteMoveCommand {
-                app: app.into(),
-                id,
-                frozen_millis,
-                now,
-                ..Default::default()
-            }),
-
-            Command::AbortMove {
-                app,
-                id,
-                reason,
-                now,
-            } => command::Kind::from(proto::AbortMoveCommand {
-                app: app.into(),
-                id,
-                reason: proto::MoveFailure::from(reason).into(),
-                now,
-                ..Default::default()
-            }),
+            Command::Machine(command) => command.into(),
+            Command::App(command) => command.into(),
+            Command::Move(command) => command.into(),
         };
         proto::Command {
             kind: Some(kind),
@@ -498,58 +406,15 @@ impl TryFrom<proto::Command> for Command {
                     .try_into()?,
             },
 
-            command::Kind::Commission(commission) => Command::Commission {
-                code: identity("CommissionCommand.code", commission.code.into_option())?,
-                issued_at: commission.issued_at,
-                expires_at: commission.expires_at,
-            },
-
-            command::Kind::AdmitMachine(admit) => Command::AdmitMachine {
-                key: identity("AdmitMachineCommand.key", admit.key.into_option())?,
-                node: admit.node,
-                info: present("AdmitMachineCommand.info", admit.info.into_option())?.try_into()?,
-                now: admit.now,
-            },
-
-            command::Kind::MarkMachineDown(down) => Command::MarkMachineDown { node: down.node },
-            command::Kind::DeployApp(deploy) => Command::DeployApp {
-                name: app_name("DeployAppCommand.name", deploy.name)?,
-                port: port("DeployAppCommand.port", deploy.port)?,
-                component: Component::new(deploy.component),
-            },
-
-            command::Kind::PlaceUnit(place) => Command::PlaceUnit {
-                app: app_name("PlaceUnitCommand.app", place.app)?,
-                node: place.node,
-            },
-
-            command::Kind::NoteUnitRestart(note) => Command::NoteUnitRestart {
-                app: app_name("NoteUnitRestartCommand.app", note.app)?,
-                incarnation: note.incarnation,
-                reason: restart_reason("NoteUnitRestartCommand.reason", note.reason)?,
-                at: note.at,
-            },
-
-            command::Kind::BeginMove(begin) => Command::BeginMove {
-                id: begin.id,
-                app: app_name("BeginMoveCommand.app", begin.app)?,
-                to: begin.to,
-                now: begin.now,
-            },
-
-            command::Kind::CompleteMove(complete) => Command::CompleteMove {
-                app: app_name("CompleteMoveCommand.app", complete.app)?,
-                id: complete.id,
-                frozen_millis: complete.frozen_millis,
-                now: complete.now,
-            },
-
-            command::Kind::AbortMove(abort) => Command::AbortMove {
-                app: app_name("AbortMoveCommand.app", abort.app)?,
-                id: abort.id,
-                reason: move_failure("AbortMoveCommand.reason", abort.reason)?,
-                now: abort.now,
-            },
+            kind @ (command::Kind::Commission(_)
+            | command::Kind::AdmitMachine(_)
+            | command::Kind::MarkMachineDown(_)) => Command::Machine(kind.try_into()?),
+            kind @ (command::Kind::DeployApp(_)
+            | command::Kind::PlaceUnit(_)
+            | command::Kind::NoteUnitRestart(_)) => Command::App(kind.try_into()?),
+            kind @ (command::Kind::BeginMove(_)
+            | command::Kind::CompleteMove(_)
+            | command::Kind::AbortMove(_)) => Command::Move(kind.try_into()?),
         };
         Ok(command)
     }

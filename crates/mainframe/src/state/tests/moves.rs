@@ -5,10 +5,10 @@ use big_iron_proto::generated::bigiron::v1 as proto;
 use buffa::{EnumValue, Message as _};
 
 use super::apps::{deploy, incarnation_of, mainframe, name, place};
-use super::{FOUNDER, NOW, assert_rejected_without_change};
+use super::{FOUNDER, NOW, assert_rejected_without_change, mark_down};
 use crate::state::{
-    Command, LastMove, LastMoveStatus, MOVES_AT_ONCE, Move, MoveEnd, MoveFailure, MoveStatus,
-    NodeId, Outcome, Placement, STALE_MOVE_ID, State,
+    Command, LastMove, LastMoveStatus, MOVES_AT_ONCE, Move, MoveCommand, MoveEnd, MoveFailure,
+    MoveStatus, NodeId, Outcome, Placement, STALE_MOVE_ID, State,
 };
 use crate::wire::WireFault;
 use crate::wire::encode_state;
@@ -39,30 +39,30 @@ struct Refusal {
 }
 
 fn begin(id: u64, app: &str, to: NodeId) -> Command {
-    Command::BeginMove {
+    Command::Move(MoveCommand::Begin {
         id,
         app: name(app),
         to,
         now: NOW,
-    }
+    })
 }
 
 fn complete(app: &str, id: u64) -> Command {
-    Command::CompleteMove {
+    Command::Move(MoveCommand::Complete {
         app: name(app),
         id,
         frozen_millis: 1400,
         now: LATER,
-    }
+    })
 }
 
 fn abort(app: &str, id: u64, reason: MoveFailure) -> Command {
-    Command::AbortMove {
+    Command::Move(MoveCommand::Abort {
         app: name(app),
         id,
         reason,
         now: LATER,
-    }
+    })
 }
 
 fn applied(state: &mut State, command: &Command) {
@@ -315,7 +315,7 @@ fn marking_the_target_down_ends_the_move_and_keeps_the_placement() {
     let mut state = moving();
     let before = placement_of(&state, "web");
 
-    applied(&mut state, &Command::MarkMachineDown { node: LEARNER });
+    applied(&mut state, &mark_down(LEARNER));
 
     assert_eq!(state.moving(&name("web")), None);
     assert_eq!(placement_of(&state, "web"), before);
@@ -338,7 +338,7 @@ fn marking_the_target_down_ends_the_move_and_keeps_the_placement() {
 fn marking_the_source_down_ends_the_move_and_clears_the_placement() {
     let mut state = moving();
 
-    applied(&mut state, &Command::MarkMachineDown { node: FOUNDER });
+    applied(&mut state, &mark_down(FOUNDER));
 
     assert_eq!(state.moving(&name("web")), None);
     assert_eq!(placement_of(&state, "web"), None);
@@ -359,7 +359,7 @@ fn marking_the_source_down_ends_the_move_and_clears_the_placement() {
 fn marking_an_unrelated_machine_down_leaves_the_move_alone() {
     let mut state = moving();
 
-    applied(&mut state, &Command::MarkMachineDown { node: JOINER });
+    applied(&mut state, &mark_down(JOINER));
 
     assert_eq!(state.moving(&name("web")).map(|moving| moving.id), Some(1));
     assert_eq!(state.last_move(&name("web")), None);
@@ -396,7 +396,7 @@ fn placing_a_unit_again_carries_no_move() {
     let mut state = placed();
     applied(&mut state, &begin(1, "web", LEARNER));
     applied(&mut state, &complete("web", 1));
-    applied(&mut state, &Command::MarkMachineDown { node: LEARNER });
+    applied(&mut state, &mark_down(LEARNER));
     assert_eq!(placement_of(&state, "web"), None);
 
     applied(&mut state, &place("web", FOUNDER));

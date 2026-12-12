@@ -6,7 +6,8 @@ use buffa::{EnumValue, Message as _};
 use super::restart_reason;
 use crate::app::{AppName, Component};
 use crate::state::{
-    AppStatusLine, Command, Placement, RestartReason, State, Status, StorageStatus, UnitRestart,
+    AppCommand, AppStatusLine, Command, Placement, RestartReason, State, Status, StorageStatus,
+    UnitRestart,
 };
 use crate::wire::WireFault;
 use crate::wire::tests::refused;
@@ -24,20 +25,20 @@ fn app(name: &str) -> AppName {
 #[test]
 fn a_noted_restart_round_trips_with_every_reason() {
     for reason in REASONS {
-        let command = Command::NoteUnitRestart {
+        let command = Command::App(AppCommand::NoteRestart {
             app: app("web"),
             incarnation: 7,
             reason,
             at: 1_800_000_000,
-        };
+        });
         let bytes = proto::Command::from(command).encode_to_vec();
         let message = proto::Command::decode_from_slice(&bytes).expect("decode");
-        let Command::NoteUnitRestart {
+        let Command::App(AppCommand::NoteRestart {
             app: read_app,
             incarnation,
             reason: read_reason,
             at,
-        } = Command::try_from(message).expect("command")
+        }) = Command::try_from(message).expect("command")
         else {
             panic!("a noted restart reads back as one");
         };

@@ -39,24 +39,9 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
     remember(uri.path());
     let (status, content) = match (request.method(), uri.path()) {
         (&Method::GET, "/history") => (StatusCode::OK, history()),
-        (&Method::GET, "/grow") => match query_number(uri, "mib") {
-            Some(mib) => grow(mib),
-            None => bad_query("mib"),
-        },
-        (&Method::GET, "/slow") => match query_number(uri, "ms") {
-            Some(ms) => {
-                task::sleep(Duration::from_millis(ms)).await;
-                (StatusCode::OK, count())
-            }
-            None => bad_query("ms"),
-        },
-        (&Method::GET, "/spin") => match query_number(uri, "ms") {
-            Some(ms) => {
-                spin(ms);
-                (StatusCode::OK, count())
-            }
-            None => bad_query("ms"),
-        },
+        (&Method::GET, "/grow") => grow(uri),
+        (&Method::GET, "/slow") => slow(uri).await,
+        (&Method::GET, "/spin") => spin(uri),
         (&Method::GET, _) => (StatusCode::OK, count()),
         _ => (StatusCode::METHOD_NOT_ALLOWED, "only GET\n".to_owned()),
     };
@@ -99,10 +84,11 @@ fn history() -> String {
         .collect()
 }
 
-/// Allocates `mib` MiB and keeps it. Every byte is written, so every page is really held.
-fn grow(mib: u64) -> (StatusCode, String) {
-    let Some(bytes) = usize::try_from(mib)
-        .ok()
+/// `/grow?mib=N`: allocates N MiB and keeps it. Every byte is written, so every page is really
+/// held.
+fn grow(uri: &Uri) -> (StatusCode, String) {
+    let Some(bytes) = query_number(uri, "mib")
+        .and_then(|mib| usize::try_from(mib).ok())
         .and_then(|mib| mib.checked_mul(MIB))
     else {
         return bad_query("mib");
@@ -113,8 +99,20 @@ fn grow(mib: u64) -> (StatusCode, String) {
     (StatusCode::OK, format!("held={}\n", held / MIB))
 }
 
-/// Computes for `ms` milliseconds of wall time without yielding.
-fn spin(ms: u64) {
+/// `/slow?ms=N`: waits N ms, then counts.
+async fn slow(uri: &Uri) -> (StatusCode, String) {
+    let Some(ms) = query_number(uri, "ms") else {
+        return bad_query("ms");
+    };
+    task::sleep(Duration::from_millis(ms)).await;
+    (StatusCode::OK, count())
+}
+
+/// `/spin?ms=N`: computes for N ms of wall time without yielding, then counts.
+fn spin(uri: &Uri) -> (StatusCode, String) {
+    let Some(ms) = query_number(uri, "ms") else {
+        return bad_query("ms");
+    };
     let until = Duration::from_millis(ms);
     let started = Instant::now();
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -124,6 +122,8 @@ fn spin(ms: u64) {
         x ^= x << 17;
         black_box(x);
     }
+
+    (StatusCode::OK, count())
 }
 
 /// The number in the query parameter `name`, if it is there and is one.

@@ -1,15 +1,92 @@
-//! Moves to and from the messages of `proto/bigiron/v1/state.proto` and `operator.proto`: how a
-//! move ended, the moves a state holds and the move lines of the status.
+//! Moves to and from the messages of `proto/bigiron/v1/state.proto` and `operator.proto`: the
+//! commands, how a move ended, the moves a state holds and the move lines of the status.
 
 use std::collections::BTreeMap;
 
 use big_iron_proto::generated::bigiron::v1 as proto;
 use buffa::EnumValue;
-use proto::__buffa::oneof::move_end;
+use proto::__buffa::oneof::{command, move_end};
 
 use super::{WireError, WireFault, app_name, present};
 use crate::app::AppName;
-use crate::state::{LastMove, LastMoveStatus, Move, MoveEnd, MoveFailure, MoveStatus};
+use crate::state::{LastMove, LastMoveStatus, Move, MoveCommand, MoveEnd, MoveFailure, MoveStatus};
+
+impl From<MoveCommand> for command::Kind {
+    fn from(command: MoveCommand) -> Self {
+        match command {
+            MoveCommand::Begin { id, app, to, now } => {
+                command::Kind::from(proto::BeginMoveCommand {
+                    app: app.into(),
+                    id,
+                    to,
+                    now,
+                    ..Default::default()
+                })
+            }
+
+            MoveCommand::Complete {
+                app,
+                id,
+                frozen_millis,
+                now,
+            } => command::Kind::from(proto::CompleteMoveCommand {
+                app: app.into(),
+                id,
+                frozen_millis,
+                now,
+                ..Default::default()
+            }),
+
+            MoveCommand::Abort {
+                app,
+                id,
+                reason,
+                now,
+            } => command::Kind::from(proto::AbortMoveCommand {
+                app: app.into(),
+                id,
+                reason: proto::MoveFailure::from(reason).into(),
+                now,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+/// Refuses a kind that is not about moves.
+impl TryFrom<command::Kind> for MoveCommand {
+    type Error = WireError;
+
+    fn try_from(kind: command::Kind) -> Result<Self, Self::Error> {
+        match kind {
+            command::Kind::BeginMove(begin) => Ok(MoveCommand::Begin {
+                id: begin.id,
+                app: app_name("BeginMoveCommand.app", begin.app)?,
+                to: begin.to,
+                now: begin.now,
+            }),
+
+            command::Kind::CompleteMove(complete) => Ok(MoveCommand::Complete {
+                app: app_name("CompleteMoveCommand.app", complete.app)?,
+                id: complete.id,
+                frozen_millis: complete.frozen_millis,
+                now: complete.now,
+            }),
+
+            command::Kind::AbortMove(abort) => Ok(MoveCommand::Abort {
+                app: app_name("AbortMoveCommand.app", abort.app)?,
+                id: abort.id,
+                reason: move_failure("AbortMoveCommand.reason", abort.reason)?,
+                now: abort.now,
+            }),
+
+            _ => Err(WireError {
+                field: "Command.kind",
+                fault: WireFault::UnknownValue,
+            }),
+        }
+    }
+}
 
 impl From<MoveFailure> for proto::MoveFailure {
     fn from(failure: MoveFailure) -> Self {
@@ -26,7 +103,7 @@ impl From<MoveFailure> for proto::MoveFailure {
 }
 
 /// Refuses the zero value and any value this build does not know.
-pub(super) fn move_failure(
+fn move_failure(
     field: &'static str,
     failure: EnumValue<proto::MoveFailure>,
 ) -> Result<MoveFailure, WireError> {

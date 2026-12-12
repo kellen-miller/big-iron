@@ -19,9 +19,10 @@ pub use failure::{FAILURE_GRACE, SERVE_LEASE, suspects};
 pub use membership::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
 pub use raft::{LogStore, RaftMessage, StateMachine, TypeConfig};
 pub use state::{
-    APPS_BUDGET, AppRecord, AppStatusLine, COMPONENT_LIMIT, Claim, Command, InvalidInfo, LastMove,
-    LastMoveStatus, MAX_COMMISSIONS, MOVES_AT_ONCE, MachineInfo, MachineRecord, MachineStatus,
-    MachineStatusLine, Move, MoveEnd, MoveFailure, MoveStatus, NodeId, OperatorGrant, Outcome,
-    Placement, RestartReason, STALE_MOVE_ID, State, Status, StorageStatus, UnitRestart,
+    APPS_BUDGET, AppCommand, AppRecord, AppStatusLine, COMPONENT_LIMIT, Claim, Command,
+    InvalidInfo, LastMove, LastMoveStatus, MAX_COMMISSIONS, MOVES_AT_ONCE, MachineCommand,
+    MachineInfo, MachineRecord, MachineStatus, MachineStatusLine, Move, MoveCommand, MoveEnd,
+    MoveFailure, MoveStatus, NodeId, OperatorGrant, Outcome, Placement, RestartReason,
+    STALE_MOVE_ID, State, Status, StorageStatus, UnitRestart,
 };
 pub use wire::{WireError, WireFault};

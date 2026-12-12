@@ -18,8 +18,8 @@ use big_iron_mainframe::api::{
     CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, MainframeStatus,
 };
 use big_iron_mainframe::{
-    AppName, COMPONENT_LIMIT, Command, InvalidAppName, MachineStatus, NodeId, Outcome,
-    STALE_MOVE_ID, State,
+    AppCommand, AppName, COMPONENT_LIMIT, Command, InvalidAppName, MachineCommand, MachineStatus,
+    MoveCommand, NodeId, Outcome, STALE_MOVE_ID, State,
 };
 use big_iron_proto::connect::bigiron::v1::{
     OPERATOR_SERVICE_COMMISSION_SPEC, OPERATOR_SERVICE_DECOMMISSION_SPEC,
@@ -126,11 +126,11 @@ impl OperatorService for Operations {
             .map_err(|error: IdentityError| ConnectError::invalid_argument(error.to_string()))?;
         let issued_at = unix_now();
         let expires_at = issued_at + COMMISSION_LIFETIME;
-        let command = Command::Commission {
+        let command = Command::Machine(MachineCommand::Commission {
             code,
             issued_at,
             expires_at,
-        };
+        });
         let outcome = self
             .consensus
             .propose_through_leader(command)
@@ -173,11 +173,11 @@ impl OperatorService for Operations {
             ));
         }
 
-        let command = Command::DeployApp {
+        let command = Command::App(AppCommand::Deploy {
             name,
             port,
             component,
-        };
+        });
         let outcome = self
             .consensus
             .propose_through_leader(command)
@@ -219,7 +219,7 @@ impl OperatorService for Operations {
         let outcome = match live[..] {
             [node] => self
                 .consensus
-                .propose_through_leader(Command::MarkMachineDown { node })
+                .propose_through_leader(Command::Machine(MachineCommand::MarkDown { node }))
                 .await
                 .map_err(|error| ConnectError::unavailable(error.to_string()))?,
             [] => Outcome::Applied,
@@ -251,12 +251,12 @@ impl OperatorService for Operations {
         };
         for _ in 0..MOVE_ATTEMPTS {
             let id = states.borrow_and_update().next_move_id();
-            let begin = Command::BeginMove {
+            let begin = Command::Move(MoveCommand::Begin {
                 id,
                 app: app.clone(),
                 to,
                 now: unix_now(),
-            };
+            });
             outcome = self
                 .consensus
                 .propose_through_leader(begin)

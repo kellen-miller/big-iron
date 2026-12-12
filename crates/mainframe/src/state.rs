@@ -9,10 +9,15 @@ use serde::Serialize;
 
 use crate::app::{AppName, Component};
 
+mod apps;
+mod machines;
 mod moves;
 
+pub use apps::AppCommand;
+pub use machines::MachineCommand;
 pub use moves::{
-    LastMove, LastMoveStatus, MOVES_AT_ONCE, Move, MoveEnd, MoveFailure, MoveStatus, STALE_MOVE_ID,
+    LastMove, LastMoveStatus, MOVES_AT_ONCE, Move, MoveCommand, MoveEnd, MoveFailure, MoveStatus,
+    STALE_MOVE_ID,
 };
 
 /// A machine's id in the consensus group. It is never reused: a machine that boots again joins
@@ -30,10 +35,6 @@ pub const COMPONENT_LIMIT: usize = 16 * 1024 * 1024;
 pub const APPS_BUDGET: usize = 32 * 1024 * 1024;
 /// How the reason of a deploy rejected for [`APPS_BUDGET`] begins.
 pub(crate) const OVER_BUDGET: &str = "over the storage budget for apps";
-/// The port a machine serves the mainframe on, which no app may take.
-const MAINFRAME_PORT: u16 = 7443;
-/// Ports below this are not offered to apps.
-const FIRST_APP_PORT: u16 = 1024;
 
 /// What a machine tells the mainframe about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,7 +127,8 @@ pub struct OperatorGrant {
 }
 
 /// A change to the replicated state. Every machine applies the same commands in the same order.
-/// Times are seconds since the Unix epoch, read by the machine that proposes the command.
+/// Times are seconds since the Unix epoch, read by the machine that proposes the command. Apart
+/// from founding, each command belongs to the group of what it changes.
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Creates the mainframe: stores its authority, registers the founding machine and admits
@@ -137,83 +139,21 @@ pub enum Command {
         info: MachineInfo,
         operator: OperatorGrant,
     },
-    /// Lets one machine whose key has `code` join, once, until `expires_at`.
-    Commission {
-        code: JoinCode,
-        issued_at: u64,
-        expires_at: u64,
-    },
-    /// Admits the machine holding `key` as `node`, using the commission for the key's code.
-    AdmitMachine {
-        key: KeyDigest,
-        node: NodeId,
-        info: MachineInfo,
-        now: u64,
-    },
-    /// Marks a machine down for good, clears every placement on it and ends every move that has
-    /// it as its target or its source. Marking one that is already down is applied and changes
-    /// nothing.
-    MarkMachineDown { node: NodeId },
-    /// Deploys a new app, or replaces the component of a deployed one.
-    DeployApp {
-        name: AppName,
-        port: u16,
-        component: Component,
-    },
-    /// Places the unit of `app` on `node`, under a new incarnation.
-    PlaceUnit { app: AppName, node: NodeId },
-    /// Records that the machine running the unit of `app` restarted it. The unit ran under
-    /// `incarnation`, and `at` is when the machine saw it restart. Applied only while the app's
-    /// placement still has that incarnation.
-    NoteUnitRestart {
-        app: AppName,
-        incarnation: u64,
-        reason: RestartReason,
-        at: u64,
-    },
-    /// Starts move number `id` of the unit of `app` to `to`. Applied only when `id` is the next
-    /// one, so a proposer that read an older state is rejected and tries again.
-    BeginMove {
-        id: u64,
-        app: AppName,
-        to: NodeId,
-        now: u64,
-    },
-    /// Ends move `id` of `app`: the unit is placed on the move's target, under a new
-    /// incarnation. It was frozen for `frozen_millis`.
-    CompleteMove {
-        app: AppName,
-        id: u64,
-        frozen_millis: u32,
-        now: u64,
-    },
-    /// Ends move `id` of `app` for `reason` and leaves the placement as it was.
-    AbortMove {
-        app: AppName,
-        id: u64,
-        reason: MoveFailure,
-        now: u64,
-    },
+    /// Which machines are in the mainframe.
+    Machine(MachineCommand),
+    /// Which apps are deployed, and their units.
+    App(AppCommand),
+    /// The move of a unit from one machine to another.
+    Move(MoveCommand),
 }
 
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Command::Found { founder, .. } => write!(f, "found the mainframe on node {founder}"),
-            Command::Commission { code, .. } => write!(f, "commission join code {code}"),
-            Command::AdmitMachine { node, .. } => write!(f, "admit node {node}"),
-            Command::MarkMachineDown { node } => write!(f, "mark node {node} down"),
-            Command::DeployApp { name, port, .. } => write!(f, "deploy app {name} on port {port}"),
-            Command::PlaceUnit { app, node } => write!(f, "place app {app} on node {node}"),
-            Command::NoteUnitRestart {
-                app, incarnation, ..
-            } => write!(f, "note a restart of app {app} incarnation {incarnation}"),
-            Command::BeginMove { id, app, to, .. } => {
-                write!(f, "begin move {id} of app {app} to node {to}")
-            }
-
-            Command::CompleteMove { app, id, .. } => write!(f, "complete move {id} of app {app}"),
-            Command::AbortMove { app, id, .. } => write!(f, "abort move {id} of app {app}"),
+            Command::Machine(command) => command.fmt(f),
+            Command::App(command) => command.fmt(f),
+            Command::Move(command) => command.fmt(f),
         }
     }
 }
@@ -369,24 +309,6 @@ pub struct State {
     pub(crate) last_move_id: u64,
 }
 
-/// Checks what a deploy asks for without the state: the port is one apps may take and the
-/// component of `size` bytes is neither empty nor over [`COMPONENT_LIMIT`].
-fn check_app_request(port: u16, size: usize) -> Result<(), &'static str> {
-    if port < FIRST_APP_PORT || port == MAINFRAME_PORT {
-        return Err("an app port must be 1024 or above and not 7443");
-    }
-
-    if size == 0 {
-        return Err("the component is empty");
-    }
-
-    if size > COMPONENT_LIMIT {
-        return Err("the component is larger than 16 MiB");
-    }
-
-    Ok(())
-}
-
 impl State {
     /// Applies one command. The result depends only on the state and the command: no clock, no
     /// randomness. A rejected command changes nothing.
@@ -400,51 +322,9 @@ impl State {
             } => self.found(authority, *founder, info, operator),
 
             _ if self.authority.is_none() => Outcome::rejected("the mainframe is not founded yet"),
-            Command::Commission {
-                code,
-                issued_at,
-                expires_at,
-            } => self.add_commission(*code, *issued_at, *expires_at),
-            Command::AdmitMachine {
-                key,
-                node,
-                info,
-                now,
-            } => self.admit_machine(key, *node, info, *now),
-            Command::MarkMachineDown { node } => self.mark_down(*node),
-            Command::DeployApp {
-                name,
-                port,
-                component,
-            } => self.deploy(name, *port, component),
-            Command::PlaceUnit { app, node } => self.place(app, *node),
-            Command::NoteUnitRestart {
-                app,
-                incarnation,
-                reason,
-                at,
-            } => self.note_unit_restart(app, *incarnation, *reason, *at),
-            Command::BeginMove { id, app, to, now } => self.begin_move(*id, app, *to, *now),
-            Command::CompleteMove {
-                app,
-                id,
-                frozen_millis,
-                now,
-            } => self.end_move(
-                app,
-                *id,
-                MoveEnd::Completed {
-                    frozen_millis: *frozen_millis,
-                },
-                *now,
-            ),
-
-            Command::AbortMove {
-                app,
-                id,
-                reason,
-                now,
-            } => self.end_move(app, *id, MoveEnd::Aborted(*reason), *now),
+            Command::Machine(command) => self.apply_machine(command),
+            Command::App(command) => self.apply_app(command),
+            Command::Move(command) => self.apply_move(command),
         }
     }
 
@@ -482,225 +362,12 @@ impl State {
         Outcome::Applied
     }
 
-    /// Implements `MarkDown(m)` of `specs/Placement.tla`, the effect `Detect` and `Suspect`
-    /// share: marks the machine down and clears every placement on it. Marking a machine that is
-    /// already down changes nothing and is applied, because the failure detector and an operator
-    /// can race to retire the same machine and both must see it done.
-    fn mark_down(&mut self, node: NodeId) -> Outcome {
-        match self.machines.get_mut(&node) {
-            None => Outcome::rejected("no such machine"),
-            Some(record) if record.status == MachineStatus::Down => Outcome::Applied,
-
-            Some(record) => {
-                record.status = MachineStatus::Down;
-                self.end_moves_broken_by(node);
-                self.placements.retain(|_, placed| placed.node != node);
-                self.restarts
-                    .retain(|app, _| self.placements.contains_key(app));
-                Outcome::Applied
-            }
-        }
-    }
-
-    /// Implements `Deploy(a)` of `specs/Placement.tla`: a new app is recorded with no placement.
-    /// Deploying an app again on the same port replaces its component and keeps its machine, but
-    /// gives the placement a new incarnation, so the machine starts the unit empty even when the
-    /// component is the same; changing its port is not supported. The components of all apps, as
-    /// they would be after this deploy, must fit in [`APPS_BUDGET`].
-    fn deploy(&mut self, name: &AppName, port: u16, component: &Component) -> Outcome {
-        let size = component.bytes().len();
-        if let Err(reason) = check_app_request(port, size) {
-            return Outcome::rejected(reason);
-        }
-
-        if self
-            .apps
-            .iter()
-            .any(|(other, record)| other != name && record.port == port)
-        {
-            return Outcome::rejected("another app already uses this port");
-        }
-
-        let replaced = match self.apps.get(name) {
-            Some(record) if record.port != port => {
-                return Outcome::rejected("an app cannot change its port");
-            }
-
-            Some(record) => record.component.bytes().len(),
-            None => 0,
-        };
-        let used = self.apps_bytes();
-        let after = used - replaced + size;
-        if after > APPS_BUDGET {
-            return Outcome::Rejected {
-                reason: format!(
-                    "{OVER_BUDGET}: {used} of {APPS_BUDGET} bytes are in use, and this deploy \
-                     would make it {after}"
-                ),
-            };
-        }
-
-        self.apps.insert(
-            name.clone(),
-            AppRecord {
-                port,
-                component: component.clone(),
-            },
-        );
-        // A deploy supersedes a move in progress, and nothing is left to say about it or about
-        // the move before.
-        self.moves.remove(name);
-        self.last_moves.remove(name);
-        if let Some(placement) = self.placements.get_mut(name) {
-            self.last_incarnation += 1;
-            placement.incarnation = self.last_incarnation;
-            placement.carried = None;
-            self.restarts.remove(name);
-        }
-
-        Outcome::Applied
-    }
-
-    /// Implements `Place(a, m)` of `specs/Placement.tla`: the app is deployed and has no
-    /// placement. The spec asks only that the machine is not marked down; here it must also be
-    /// `Up`, so a machine still joining is not chosen.
-    fn place(&mut self, app: &AppName, node: NodeId) -> Outcome {
-        if !self.apps.contains_key(app) {
-            return Outcome::rejected("no such app");
-        }
-
-        if self.placements.contains_key(app) {
-            return Outcome::rejected("the app is already placed");
-        }
-
-        if self.machines.get(&node).map(|record| record.status) != Some(MachineStatus::Up) {
-            return Outcome::rejected("the machine is not up");
-        }
-
-        self.last_incarnation += 1;
-        self.placements.insert(
-            app.clone(),
-            Placement {
-                node,
-                incarnation: self.last_incarnation,
-                carried: None,
-            },
-        );
-        self.restarts.remove(app);
-        Outcome::Applied
-    }
-
-    /// Keeps `app`'s last restart, if the app is placed under `incarnation`. A restart of any
-    /// other incarnation is about a unit that no longer exists.
-    fn note_unit_restart(
-        &mut self,
-        app: &AppName,
-        incarnation: u64,
-        reason: RestartReason,
-        at: u64,
-    ) -> Outcome {
-        if self
-            .placements
-            .get(app)
-            .is_none_or(|placement| placement.incarnation != incarnation)
-        {
-            return Outcome::rejected("the app has no unit under this incarnation");
-        }
-
-        self.restarts.insert(
-            app.clone(),
-            UnitRestart {
-                incarnation,
-                reason,
-                at,
-            },
-        );
-        Outcome::Applied
-    }
-
     /// Bytes of all components together.
     fn apps_bytes(&self) -> usize {
         self.apps
             .values()
             .map(|record| record.component.bytes().len())
             .sum()
-    }
-
-    /// Records or renews the commission for `code`. A commission is live while its expiry is
-    /// after `issued_at`; applying this drops every commission that is not.
-    fn add_commission(&mut self, code: JoinCode, issued_at: u64, expires_at: u64) -> Outcome {
-        if expires_at <= issued_at {
-            return Outcome::rejected("a commission must expire after it is issued");
-        }
-
-        let live = self
-            .commissions
-            .values()
-            .filter(|expiry| **expiry > issued_at)
-            .count();
-        if !self.commissions.contains_key(&code) && live >= MAX_COMMISSIONS {
-            return Outcome::rejected("64 commissions are already live");
-        }
-
-        self.commissions.retain(|_, expiry| *expiry > issued_at);
-        self.commissions.insert(code, expires_at);
-        Outcome::Applied
-    }
-
-    /// Admits a machine's key, using up the commission for its code. The same key with an equal
-    /// claim is applied again and changes nothing, so a joiner whose answer was lost can ask
-    /// again.
-    fn admit_machine(
-        &mut self,
-        key: &KeyDigest,
-        node: NodeId,
-        info: &MachineInfo,
-        now: u64,
-    ) -> Outcome {
-        if let Err(invalid) = info.validate() {
-            return Outcome::rejected(&invalid.to_string());
-        }
-
-        let claim = Claim::Machine {
-            node,
-            info: info.clone(),
-        };
-        if let Some(admitted) = self.admissions.get(key) {
-            if *admitted == claim {
-                return Outcome::Applied;
-            }
-
-            return Outcome::rejected("this key was already admitted as something else");
-        }
-
-        let code = key.code();
-        if !self
-            .commissions
-            .get(&code)
-            .is_some_and(|expiry| *expiry > now)
-        {
-            return Outcome::rejected("there is no live commission for this key's join code");
-        }
-
-        // A node id is never reused, whatever became of the machine that had it.
-        if self.machines.contains_key(&node) {
-            return Outcome::rejected("this node id is already registered");
-        }
-
-        self.commissions.remove(&code);
-        self.register(node, info.clone());
-        self.admissions.insert(*key, claim);
-        Outcome::Applied
-    }
-
-    /// Registers a machine: `Up` if it is already a member of the consensus group, else `Joining`.
-    fn register(&mut self, node: NodeId, info: MachineInfo) {
-        let status = if self.is_member(node) {
-            MachineStatus::Up
-        } else {
-            MachineStatus::Joining
-        };
-        self.machines.insert(node, MachineRecord { info, status });
     }
 
     fn is_member(&self, node: NodeId) -> bool {

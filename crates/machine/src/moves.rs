@@ -3,7 +3,7 @@
 //! placement's incarnation, it starts [`Source::carry_out`] for it, once.
 //!
 //! The sequence asks the target to prepare, captures the unit, sends the snapshot, and proposes
-//! the outcome: `CompleteMove` when the target acknowledged the snapshot, otherwise `AbortMove`
+//! the outcome: the move completed when the target acknowledged the snapshot, otherwise aborted
 //! with the reason. It never resumes, unloads or drops anything. A unit it captured is frozen, and
 //! [`Local::mark_frozen`] tells the reconciler, which lets it serve again, or unloads it, when the
 //! state shows how the move ended. Only the replicated state says who serves.
@@ -16,7 +16,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_mainframe::{AppName, Command, Move, MoveFailure, NodeId, Outcome, State};
+use big_iron_mainframe::{
+    AppName, Command, Move, MoveCommand, MoveFailure, NodeId, Outcome, State,
+};
 use big_iron_proto::generated::bigiron::v1 as proto;
 use big_iron_units::{CaptureError, Units};
 use connectrpc::ConnectError;
@@ -121,20 +123,20 @@ impl Source {
     /// the move in progress; one the state rejects ends the sequence, as the move is over.
     async fn carry_out(self: Arc<Self>, app: AppName, id: u64, target: Peer) {
         let command = match self.transfer(&app, id, &target).await {
-            Ok(frozen_millis) => Command::CompleteMove {
+            Ok(frozen_millis) => Command::Move(MoveCommand::Complete {
                 app: app.clone(),
                 id,
                 frozen_millis,
                 now: unix_now(),
-            },
+            }),
             Err(reason) => {
                 tracing::warn!(%app, move_id = id, ?reason, "the move is given up");
-                Command::AbortMove {
+                Command::Move(MoveCommand::Abort {
                     app: app.clone(),
                     id,
                     reason,
                     now: unix_now(),
-                }
+                })
             }
         };
 

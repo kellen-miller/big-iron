@@ -10,7 +10,8 @@ use big_iron::consensus::{Consensus, ConsensusError};
 use big_iron::transport::{BoundListener, Listener, Peer, Peers, RouteTable, TransportError};
 use big_iron_identity::{Authority, Identity, JoinCode, PendingIdentity, Role};
 use big_iron_mainframe::{
-    Command, MachineInfo, NodeId, OperatorGrant, Outcome, RaftMessage, State, TypeConfig,
+    Command, MachineCommand, MachineInfo, NodeId, OperatorGrant, Outcome, RaftMessage, State,
+    TypeConfig,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
 use buffa::Message as _;
@@ -100,11 +101,11 @@ async fn wait_state(member: &Member, what: &str, check: impl Fn(&State) -> bool)
 /// A sample command: commissioning a fresh key's join code.
 fn commission() -> TestResult<(JoinCode, Command)> {
     let code = PendingIdentity::generate()?.public_key().digest().code();
-    let command = Command::Commission {
+    let command = Command::Machine(MachineCommand::Commission {
         code,
         issued_at: ISSUED_AT,
         expires_at: ISSUED_AT + 900,
-    };
+    });
     Ok((code, command))
 }
 
