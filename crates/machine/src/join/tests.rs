@@ -1,5 +1,7 @@
 use big_iron_identity::{Authority, KeyDigest, PendingIdentity};
-use big_iron_mainframe::{Claim, Command, MachineInfo, NodeId, OperatorGrant, Outcome, State};
+use big_iron_mainframe::{
+    Claim, Command, MachineCommand, MachineInfo, NodeId, OperatorGrant, Outcome, State,
+};
 
 use super::{Decision, decide};
 
@@ -52,11 +54,11 @@ fn founded(operator_key: KeyDigest) -> State {
 }
 
 fn commission(state: &mut State, key: &KeyDigest) {
-    let command = Command::Commission {
+    let command = Command::Machine(MachineCommand::Commission {
         code: key.code(),
         issued_at: NOW,
         expires_at: EXPIRY,
-    };
+    });
     assert_eq!(state.apply(&command), Outcome::Applied);
 }
 
@@ -96,12 +98,12 @@ fn an_admitted_key_is_issued_only_for_an_equal_claim() {
     let mut state = founded(fresh_key());
     let key = fresh_key();
     commission(&mut state, &key);
-    let admit = Command::AdmitMachine {
+    let admit = Command::Machine(MachineCommand::Admit {
         key,
         node: 2,
         info: info("two"),
         now: NOW,
-    };
+    });
     assert_eq!(state.apply(&admit), Outcome::Applied);
 
     // Long after the commission is used up and would have expired.

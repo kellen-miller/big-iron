@@ -23,7 +23,8 @@ use super::{LogStore, StateMachine, TypeConfig};
 use crate::app::{AppName, Component};
 use crate::placement;
 use crate::state::{
-    Claim, Command, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome, State,
+    AppCommand, Claim, Command, MachineCommand, MachineInfo, MachineStatus, NodeId, OperatorGrant,
+    Outcome, State,
 };
 use crate::wire::encode_state;
 
@@ -59,11 +60,11 @@ fn found(authority: Authority, operator: KeyDigest) -> Command {
 }
 
 fn commission(code: JoinCode) -> Command {
-    Command::Commission {
+    Command::Machine(MachineCommand::Commission {
         code,
         issued_at: NOW,
         expires_at: NOW + 900,
-    }
+    })
 }
 
 /// A network factory for a group of one, which has no peers to reach.
@@ -173,11 +174,11 @@ async fn a_deployed_app_is_placed_through_raft_and_cleared_when_its_machine_goes
         .await
         .expect("write found");
     let deployed = raft
-        .client_write(Command::DeployApp {
+        .client_write(Command::App(AppCommand::Deploy {
             name: app.clone(),
             port: 8080,
             component: Component::new(b"wasm".to_vec()),
-        })
+        }))
         .await
         .expect("write deploy");
     assert_eq!(founded.data, Outcome::Applied);
@@ -196,7 +197,7 @@ async fn a_deployed_app_is_placed_through_raft_and_cleared_when_its_machine_goes
     assert!(placement::decide(&placed).is_empty());
 
     let marked = raft
-        .client_write(Command::MarkMachineDown { node: NODE })
+        .client_write(Command::Machine(MachineCommand::MarkDown { node: NODE }))
         .await
         .expect("write mark down");
     assert_eq!(marked.data, Outcome::Applied);
@@ -240,12 +241,12 @@ async fn a_snapshot_installs_into_a_fresh_state_machine_as_an_equal_state() {
         entry(4, EntryPayload::Normal(commission(joiner.code()))),
         entry(
             5,
-            EntryPayload::Normal(Command::AdmitMachine {
+            EntryPayload::Normal(Command::Machine(MachineCommand::Admit {
                 key: joiner,
                 node: 2,
                 info: info(),
                 now: NOW,
-            }),
+            })),
         ),
     ];
     let (mut source, source_state) = StateMachine::new();

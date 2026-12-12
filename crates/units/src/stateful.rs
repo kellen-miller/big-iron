@@ -570,6 +570,34 @@ struct GuestBody {
     hold: Option<BodyHold>,
 }
 
+impl GuestBody {
+    /// The error the request has been failed with, if it has been failed.
+    fn poll_failure(&mut self, cx: &mut Context<'_>) -> Option<UnitError> {
+        match Pin::new(self.fail.as_mut()?).poll(cx) {
+            Poll::Ready(Ok(error)) => Some(error),
+            // Nothing will fail the request any more.
+            Poll::Ready(Err(_)) => {
+                self.fail = None;
+                None
+            }
+            Poll::Pending => None,
+        }
+    }
+
+    /// The next frame of the guest's body. The slot is locked only during this call.
+    fn poll_guest(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, UnitError>>> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(inner) = slot.as_mut() else {
+            // The supervisor dropped the guest's body at the deadline, after this poll saw no
+            // error.
+            return Poll::Ready(Some(Err(UnitError::DeadlineExceeded)));
+        };
+        Pin::new(inner)
+            .poll_frame(cx)
+            .map_err(|error| UnitError::Failed(error.to_string()))
+    }
+}
+
 impl Body for GuestBody {
     type Data = Bytes;
     type Error = UnitError;
@@ -583,41 +611,17 @@ impl Body for GuestBody {
             return Poll::Ready(None);
         }
 
-        if let Some(fail) = this.fail.as_mut() {
-            match Pin::new(fail).poll(cx) {
-                Poll::Ready(Ok(error)) => {
-                    this.hold = None;
-                    return Poll::Ready(Some(Err(error)));
-                }
-                // Nothing will fail the request any more.
-                Poll::Ready(Err(_)) => this.fail = None,
-                Poll::Pending => {}
-            }
-        }
-
-        // The slot is unlocked before the hold is dropped: the supervisor locks the other way round.
-        let mut slot = this.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(inner) = slot.as_mut() else {
-            // The supervisor dropped the guest's body at the deadline, after this poll saw no error.
-            drop(slot);
-            this.hold = None;
-            return Poll::Ready(Some(Err(UnitError::DeadlineExceeded)));
+        let polled = match this.poll_failure(cx) {
+            Some(error) => Poll::Ready(Some(Err(error))),
+            None => this.poll_guest(cx),
         };
-        let polled = Pin::new(inner).poll_frame(cx);
-        drop(slot);
-
-        match polled {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
-            Poll::Ready(Some(Err(error))) => {
-                this.hold = None;
-                Poll::Ready(Some(Err(UnitError::Failed(error.to_string()))))
-            }
-            Poll::Ready(None) => {
-                this.hold = None;
-                Poll::Ready(None)
-            }
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            // The slot is unlocked before the hold is dropped: the supervisor locks the other way
+            // round.
+            this.hold = None;
         }
+
+        polled
     }
 }
 

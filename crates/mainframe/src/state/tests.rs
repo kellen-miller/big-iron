@@ -4,8 +4,8 @@ use big_iron_identity::{Authority, JoinCode, KeyDigest, PendingIdentity};
 use big_iron_proto::generated::bigiron::v1 as proto;
 
 use super::{
-    Claim, Command, InvalidInfo, MAX_COMMISSIONS, MachineInfo, MachineStatus, NodeId,
-    OperatorGrant, Outcome, State,
+    Claim, Command, InvalidInfo, MAX_COMMISSIONS, MachineCommand, MachineInfo, MachineStatus,
+    NodeId, OperatorGrant, Outcome, State,
 };
 use crate::wire::encode_state;
 
@@ -61,20 +61,24 @@ fn founded() -> (State, Authority, KeyDigest) {
 }
 
 fn commission(code: JoinCode, issued_at: u64, expires_at: u64) -> Command {
-    Command::Commission {
+    Command::Machine(MachineCommand::Commission {
         code,
         issued_at,
         expires_at,
-    }
+    })
 }
 
 fn admit(key: KeyDigest, node: NodeId, name: &str, now: u64) -> Command {
-    Command::AdmitMachine {
+    Command::Machine(MachineCommand::Admit {
         key,
         node,
         info: info(name),
         now,
-    }
+    })
+}
+
+fn mark_down(node: NodeId) -> Command {
+    Command::Machine(MachineCommand::MarkDown { node })
 }
 
 /// Commissions a fresh key's code at `NOW` and admits that key as `node`.
@@ -194,7 +198,7 @@ fn every_other_command_is_rejected_before_found() {
     let commands = [
         commission(joiner.code(), NOW, NOW + LIFETIME),
         admit(joiner, 20, "joiner", NOW),
-        Command::MarkMachineDown { node: FOUNDER },
+        mark_down(FOUNDER),
     ];
 
     for command in &commands {
@@ -425,10 +429,7 @@ fn the_same_key_with_another_claim_is_rejected() {
 fn a_node_id_that_was_ever_registered_cannot_be_admitted_again() {
     let (mut state, _, _) = founded();
     join(&mut state, 20, "joiner");
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: 20 }),
-        Outcome::Applied
-    );
+    assert_eq!(state.apply(&mark_down(20)), Outcome::Applied);
 
     let newcomer = key();
     assert_eq!(
@@ -502,12 +503,12 @@ fn names_and_cpu_types_outside_the_rules_are_rejected() {
             Outcome::Applied
         );
         let node = 100 + NodeId::try_from(index).expect("index");
-        let command = Command::AdmitMachine {
+        let command = Command::Machine(MachineCommand::Admit {
             key: joiner,
             node,
             info,
             now: NOW,
-        };
+        });
         assert_rejected_without_change(&mut state, &command);
     }
 
@@ -523,12 +524,12 @@ fn names_and_cpu_types_outside_the_rules_are_rejected() {
             Outcome::Applied
         );
         let node = 200 + NodeId::try_from(index).expect("index");
-        let command = Command::AdmitMachine {
+        let command = Command::Machine(MachineCommand::Admit {
             key: joiner,
             node,
             info,
             now: NOW,
-        };
+        });
         assert_rejected_without_change(&mut state, &command);
     }
 }
@@ -537,23 +538,15 @@ fn names_and_cpu_types_outside_the_rules_are_rejected() {
 fn marking_down_needs_a_known_machine_and_marking_a_down_machine_changes_nothing() {
     let (mut state, _, _) = founded();
 
-    assert!(is_rejected(
-        &state.apply(&Command::MarkMachineDown { node: 99 })
-    ));
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: FOUNDER }),
-        Outcome::Applied
-    );
+    assert!(is_rejected(&state.apply(&mark_down(99))));
+    assert_eq!(state.apply(&mark_down(FOUNDER)), Outcome::Applied);
     assert_eq!(
         state.machine(FOUNDER).map(|record| record.status),
         Some(MachineStatus::Down)
     );
 
     let before = encode_state(&state);
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: FOUNDER }),
-        Outcome::Applied
-    );
+    assert_eq!(state.apply(&mark_down(FOUNDER)), Outcome::Applied);
     assert!(encode_state(&state) == before);
 }
 
@@ -616,10 +609,7 @@ fn a_joining_machine_named_only_in_the_replaced_set_becomes_up() {
 #[test]
 fn a_down_machine_stays_down_while_it_is_still_a_voter() {
     let (mut state, _, _) = founded();
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: FOUNDER }),
-        Outcome::Applied
-    );
+    assert_eq!(state.apply(&mark_down(FOUNDER)), Outcome::Applied);
 
     state.set_membership(vec![set(&[FOUNDER])], set(&[]));
 

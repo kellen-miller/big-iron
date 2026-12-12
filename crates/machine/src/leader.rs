@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_mainframe::{
-    Command, MembershipChange, MoveFailure, NodeId, Outcome, State, next_change, placement,
-    suspects,
+    Command, MachineCommand, MembershipChange, MoveCommand, MoveFailure, NodeId, Outcome, State,
+    next_change, placement, suspects,
 };
 
 use crate::consensus::{Consensus, ConsensusError};
@@ -58,7 +58,7 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
     }
 }
 
-/// The detect step: proposes `MarkMachineDown` for every machine [`suspects`] names, one at a
+/// The detect step: proposes marking down every machine [`suspects`] names, one at a
 /// time, each awaited for at most [`CALL_LIMIT`], so no proposal is left queued behind the loop.
 /// The other steps see the result on the next wake, which the change itself causes. Breaks when
 /// this machine is no longer the leader; any other failure ends the step and the next wake tries
@@ -67,7 +67,7 @@ async fn mark_down_suspects(consensus: &Consensus, node: NodeId, state: &State) 
     for suspect in suspects(state, node, &consensus.followers()) {
         let marked = tokio::time::timeout(
             CALL_LIMIT,
-            consensus.propose(Command::MarkMachineDown { node: suspect }),
+            consensus.propose(Command::Machine(MachineCommand::MarkDown { node: suspect })),
         )
         .await;
         match marked {
@@ -128,7 +128,7 @@ async fn change_membership(consensus: &Consensus, node: NodeId, state: &State) {
     }
 }
 
-/// Time limit of moves: an `AbortMove` for every move in progress for longer than [`MOVE_LIMIT`].
+/// Time limit of moves: an abort for every move in progress for longer than [`MOVE_LIMIT`].
 fn overdue_moves(state: &State) -> Vec<Command> {
     let now = unix_now();
     state
@@ -136,12 +136,12 @@ fn overdue_moves(state: &State) -> Vec<Command> {
         .filter_map(|(app, _)| {
             let moving = state.moving(app)?;
             (now.saturating_sub(moving.started_at) > MOVE_LIMIT.as_secs()).then(|| {
-                Command::AbortMove {
+                Command::Move(MoveCommand::Abort {
                     app: app.clone(),
                     id: moving.id,
                     reason: MoveFailure::TimedOut,
                     now,
-                }
+                })
             })
         })
         .collect()

@@ -25,7 +25,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_mainframe::{AppName, Command, NodeId, Outcome, Placement, RestartReason, State};
+use big_iron_mainframe::{
+    AppCommand, AppName, Command, NodeId, Outcome, Placement, RestartReason, State,
+};
 use big_iron_units::{
     ADMIT_LIMIT, Restart, RestartReason as UnitRestartReason, Turn, UnitBody, UnitError, Units,
 };
@@ -435,12 +437,12 @@ pub(crate) async fn report_restarts(
             UnitRestartReason::OutOfMemory => RestartReason::OutOfMemory,
             UnitRestartReason::Stuck => RestartReason::Stuck,
         };
-        let note = Command::NoteUnitRestart {
+        let note = Command::App(AppCommand::NoteRestart {
             app: name,
             incarnation,
             reason,
             at: unix_now(),
-        };
+        });
         match ingress.consensus.propose_through_leader(note).await {
             Ok(Outcome::Applied) => {}
             Ok(Outcome::Rejected { reason }) => {

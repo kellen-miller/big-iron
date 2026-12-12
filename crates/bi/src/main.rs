@@ -369,17 +369,21 @@ fn move_text(line: &AppStatusLine) -> String {
         }
 
         MoveEnd::Aborted(failure) => {
-            let why = match failure {
-                MoveFailure::Busy => "busy",
-                MoveFailure::HoldsHandles => "holds handles",
-                MoveFailure::Full => "full",
-                MoveFailure::NotMovable => "not movable",
-                MoveFailure::TargetFailed => "target failed",
-                MoveFailure::TimedOut => "timed out",
-                MoveFailure::Superseded => "superseded",
-            };
-            format!("move to {} given up: {why}", last.to)
+            format!("move to {} given up: {}", last.to, failure_text(failure))
         }
+    }
+}
+
+/// Why a move was given up, in plain words.
+fn failure_text(failure: MoveFailure) -> &'static str {
+    match failure {
+        MoveFailure::Busy => "busy",
+        MoveFailure::HoldsHandles => "holds handles",
+        MoveFailure::Full => "full",
+        MoveFailure::NotMovable => "not movable",
+        MoveFailure::TargetFailed => "target failed",
+        MoveFailure::TimedOut => "timed out",
+        MoveFailure::Superseded => "superseded",
     }
 }
 

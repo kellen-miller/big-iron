@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::state::{Command, MachineStatus, NodeId, State};
+use crate::state::{AppCommand, Command, MachineStatus, NodeId, State};
 
 /// Chooses, for `Place(a, m)` of `specs/Placement.tla`, a machine for every app that has no
 /// placement, in name order: the `Up` machine with the fewest placements, counting the ones
@@ -37,10 +37,10 @@ pub fn decide(state: &State) -> Vec<Command> {
             break;
         };
         *count += 1;
-        commands.push(Command::PlaceUnit {
+        commands.push(Command::App(AppCommand::Place {
             app: app.clone(),
             node,
-        });
+        }));
     }
 
     commands

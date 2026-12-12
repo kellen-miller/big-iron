@@ -11,7 +11,8 @@ use bi::Operator;
 use big_iron::machine::Machine;
 use big_iron_mainframe::{AppStatusLine, LastMoveStatus};
 
-use crate::app_requests::wait_ok;
+use crate::app_reply::Reply;
+use crate::app_requests::{get, wait_ok};
 use crate::entrances::{entrances, loopbacks};
 use crate::formation::{Formation, TestResult, form_on, free_port, wait_status};
 
@@ -22,6 +23,23 @@ const PLACED_WITHIN: Duration = Duration::from_secs(30);
 /// How long a move may take to end, whatever way it ends: the longest a unit may be busy, a
 /// capture's patience, and the time to propose and to see the outcome.
 const ENDED_WITHIN: Duration = Duration::from_secs(90);
+
+/// Checks that `GET /` of the counter app at `entrance` is answered by `machine` with the count
+/// `count`, and returns the reply.
+pub(crate) async fn counted_by(
+    entrance: SocketAddr,
+    count: u32,
+    machine: &str,
+) -> TestResult<Reply> {
+    let reply = get(entrance, "/").await?;
+    assert_eq!(
+        reply.body,
+        format!("counter={count}\n"),
+        "through {entrance}: {reply:?}"
+    );
+    assert_eq!(reply.machine.as_deref(), Some(machine), "{reply:?}");
+    Ok(reply)
+}
 
 /// Three machines and an app on them.
 pub(crate) struct Counting {

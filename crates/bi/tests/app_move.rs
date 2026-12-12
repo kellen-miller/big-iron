@@ -19,7 +19,7 @@ use app_requests::get;
 use command_line::bi;
 use formation::{TestResult, form, free_port, hello_component, wait_status};
 use guests::guests;
-use moving::Counting;
+use moving::{Counting, counted_by};
 
 /// A request that keeps the unit busy for longer than a capture waits.
 const BUSY: &str = "/slow?ms=22000";
@@ -68,9 +68,7 @@ async fn the_command_moves_the_counter_and_says_so() -> TestResult {
 
     // Through every entrance the next answers are the next counts, from the machine it moved to.
     for (count, entrance) in (3..).zip(counting.entrances()) {
-        let reply = get(entrance, "/").await?;
-        assert_eq!(reply.body, format!("counter={count}\n"), "{reply:?}");
-        assert_eq!(reply.machine.as_deref(), Some(target.as_str()));
+        let reply = counted_by(entrance, count, &target).await?;
         assert!(!reply.retry_after, "{reply:?}");
     }
 

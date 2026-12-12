@@ -20,9 +20,11 @@ use crate::api::{
 };
 use crate::app::{AppName, Component};
 use crate::state::{
-    AppRecord, AppStatusLine, Claim, Command, MachineInfo, MachineRecord, MachineStatus, NodeId,
-    OperatorGrant, Outcome, RestartReason, State,
+    AppCommand, AppRecord, AppStatusLine, Claim, Command, MachineCommand, MachineInfo,
+    MachineRecord, MachineStatus, NodeId, OperatorGrant, Outcome, RestartReason, State,
 };
+
+mod commands;
 
 const FOUNDER: NodeId = 1;
 /// Seconds since the Unix epoch at which the generated commands happen.
@@ -169,41 +171,41 @@ enum Step {
 
 fn draw_step(draws: &mut Draws, keys: &[KeyDigest]) -> Step {
     let command = match draws.below(7) {
-        0 => Command::Commission {
+        0 => Command::Machine(MachineCommand::Commission {
             code: draws.pick(keys).code(),
             issued_at: NOW + draws.below(100),
             expires_at: NOW + draws.below(1000),
-        },
+        }),
 
-        1 => Command::AdmitMachine {
+        1 => Command::Machine(MachineCommand::Admit {
             key: draws.pick(keys),
             node: draws.pick(&NODES),
             info: draws.info(),
             now: NOW + draws.below(1000),
-        },
+        }),
 
-        2 => Command::MarkMachineDown {
+        2 => Command::Machine(MachineCommand::MarkDown {
             node: draws.pick(&NODES),
-        },
+        }),
 
         3 => {
             let length = if draws.chance(10) { 0 } else { draws.below(24) };
             let bytes = (0..length)
                 .map(|_| draws.pick(&[0u8, 7, 0x61, 255]))
                 .collect();
-            Command::DeployApp {
+            Command::App(AppCommand::Deploy {
                 name: app(draws.pick(&APPS)),
                 port: draws.pick(&PORTS),
                 component: Component::new(bytes),
-            }
+            })
         }
 
-        4 => Command::PlaceUnit {
+        4 => Command::App(AppCommand::Place {
             app: app(draws.pick(&APPS)),
             node: draws.pick(&NODES),
-        },
+        }),
 
-        5 => Command::NoteUnitRestart {
+        5 => Command::App(AppCommand::NoteRestart {
             app: app(draws.pick(&APPS)),
             incarnation: 1 + draws.below(3),
             reason: draws.pick(&[
@@ -212,7 +214,7 @@ fn draw_step(draws: &mut Draws, keys: &[KeyDigest]) -> Step {
                 RestartReason::Stuck,
             ]),
             at: NOW + draws.below(1000),
-        },
+        }),
 
         _ => {
             // Sometimes a change of voters is half done, and sometimes the replaced set is empty.
@@ -323,10 +325,12 @@ fn replaced_voters_keeps_set_and_empty_apart_from_absent() {
 fn commands_apply_rejects_round_trip_unchanged() {
     let authority = Authority::create().expect("authority");
     let state = founded(&authority);
-    let deploy = |port: u16, bytes: &[u8]| Command::DeployApp {
-        name: app("web"),
-        port,
-        component: Component::new(bytes.to_vec()),
+    let deploy = |port: u16, bytes: &[u8]| {
+        Command::App(AppCommand::Deploy {
+            name: app("web"),
+            port,
+            component: Component::new(bytes.to_vec()),
+        })
     };
     let mut refounding = found(&authority);
     if let Command::Found { operator, .. } = &mut refounding {
@@ -338,16 +342,16 @@ fn commands_apply_rejects_round_trip_unchanged() {
         deploy(80, b"\0asm"),
         deploy(7443, b"\0asm"),
         deploy(8080, b""),
-        Command::MarkMachineDown { node: 99 },
-        Command::PlaceUnit {
+        Command::Machine(MachineCommand::MarkDown { node: 99 }),
+        Command::App(AppCommand::Place {
             app: app("nowhere"),
             node: FOUNDER,
-        },
-        Command::PlaceUnit {
+        }),
+        Command::App(AppCommand::Place {
             app: app("web"),
             node: 99,
-        },
-        Command::AdmitMachine {
+        }),
+        Command::Machine(MachineCommand::Admit {
             key: Draws(7).key(),
             node: 2,
             info: MachineInfo {
@@ -356,12 +360,12 @@ fn commands_apply_rejects_round_trip_unchanged() {
                 arch: "a".repeat(17),
             },
             now: NOW,
-        },
-        Command::Commission {
+        }),
+        Command::Machine(MachineCommand::Commission {
             code: Draws(8).key().code(),
             issued_at: NOW,
             expires_at: NOW,
-        },
+        }),
         refounding,
     ];
     for command in &commands {
@@ -372,7 +376,8 @@ fn commands_apply_rejects_round_trip_unchanged() {
         assert_eq!(state.clone().apply(&read), outcome, "{command}");
     }
 
-    let Command::AdmitMachine { info, .. } = round_trip::<_, proto::Command>(commands[6].clone())
+    let Command::Machine(MachineCommand::Admit { info, .. }) =
+        round_trip::<_, proto::Command>(commands[6].clone())
     else {
         panic!("an admission reads back as an admission");
     };
@@ -478,20 +483,20 @@ fn status_requests_and_answers_round_trip() {
     let mut state = founded(&authority);
     let component = Component::new(b"\0asm\x0d\0\x01\0".to_vec());
     let deploys = [
-        Command::DeployApp {
+        Command::App(AppCommand::Deploy {
             name: app("web"),
             port: 8080,
             component: component.clone(),
-        },
-        Command::DeployApp {
+        }),
+        Command::App(AppCommand::Deploy {
             name: app("api"),
             port: 8081,
             component,
-        },
-        Command::PlaceUnit {
+        }),
+        Command::App(AppCommand::Place {
             app: app("web"),
             node: FOUNDER,
-        },
+        }),
     ];
     for command in &deploys {
         assert_eq!(state.apply(command), Outcome::Applied, "{command}");
@@ -689,12 +694,12 @@ fn unrepresentable_values_are_refused_by_field() {
 
 #[test]
 fn identity_fields_and_digests_are_refused_by_field() {
-    let admit = proto::Command::from(Command::AdmitMachine {
+    let admit = proto::Command::from(Command::Machine(MachineCommand::Admit {
         key: Draws(5).key(),
         node: 2,
         info: info("alpha", "192.0.2.1:7443"),
         now: NOW,
-    });
+    }));
     let mut short_key = admit;
     if let Some(command_kind::Kind::AdmitMachine(admit)) = &mut short_key.kind {
         admit.key = proto::KeyDigest {

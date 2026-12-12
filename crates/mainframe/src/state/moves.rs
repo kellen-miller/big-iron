@@ -2,6 +2,8 @@
 //! begins, how it ends and what the state keeps of it. Nothing here carries a move out; a machine
 //! proposes the commands, and the state decides whether each applies.
 
+use std::fmt;
+
 use serde::Serialize;
 
 use super::{MachineStatus, NodeId, Outcome, Placement, State};
@@ -10,9 +12,51 @@ use crate::app::AppName;
 /// One move at a time in the whole mainframe.
 pub const MOVES_AT_ONCE: usize = 1;
 
-/// How the reason of a `BeginMove` begins when its id is not [`State::next_move_id`]: the machine
-/// that proposed it read an older state, and should read the state again and try again.
+/// How the reason of a [`MoveCommand::Begin`] begins when its id is not [`State::next_move_id`]:
+/// the machine that proposed it read an older state, and should read the state again and try
+/// again.
 pub const STALE_MOVE_ID: &str = "the move id is not the next one";
+
+/// A change to the move of a unit.
+#[derive(Clone, Debug)]
+pub enum MoveCommand {
+    /// Starts move number `id` of the unit of `app` to `to`. Applied only when `id` is the next
+    /// one, so a proposer that read an older state is rejected and tries again.
+    Begin {
+        id: u64,
+        app: AppName,
+        to: NodeId,
+        now: u64,
+    },
+    /// Ends move `id` of `app`: the unit is placed on the move's target, under a new
+    /// incarnation. It was frozen for `frozen_millis`.
+    Complete {
+        app: AppName,
+        id: u64,
+        frozen_millis: u32,
+        now: u64,
+    },
+    /// Ends move `id` of `app` for `reason` and leaves the placement as it was.
+    Abort {
+        app: AppName,
+        id: u64,
+        reason: MoveFailure,
+        now: u64,
+    },
+}
+
+impl fmt::Display for MoveCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MoveCommand::Begin { id, app, to, .. } => {
+                write!(f, "begin move {id} of app {app} to node {to}")
+            }
+
+            MoveCommand::Complete { app, id, .. } => write!(f, "complete move {id} of app {app}"),
+            MoveCommand::Abort { app, id, .. } => write!(f, "abort move {id} of app {app}"),
+        }
+    }
+}
 
 /// A move in progress: the unit of an app is on its way to `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,10 +130,36 @@ pub struct LastMoveStatus {
 }
 
 impl State {
+    pub(super) fn apply_move(&mut self, command: &MoveCommand) -> Outcome {
+        match command {
+            MoveCommand::Begin { id, app, to, now } => self.begin_move(*id, app, *to, *now),
+            MoveCommand::Complete {
+                app,
+                id,
+                frozen_millis,
+                now,
+            } => self.end_move(
+                app,
+                *id,
+                MoveEnd::Completed {
+                    frozen_millis: *frozen_millis,
+                },
+                *now,
+            ),
+
+            MoveCommand::Abort {
+                app,
+                id,
+                reason,
+                now,
+            } => self.end_move(app, *id, MoveEnd::Aborted(*reason), *now),
+        }
+    }
+
     /// Starts the move `id` of `app` to `to`. The id must be the next one, so a machine that read
     /// an older state is told to read again; the app must be placed on another machine, `to` must
     /// be `Up`, and no move may be in progress for the app or, within [`MOVES_AT_ONCE`], anywhere.
-    pub(super) fn begin_move(&mut self, id: u64, app: &AppName, to: NodeId, now: u64) -> Outcome {
+    fn begin_move(&mut self, id: u64, app: &AppName, to: NodeId, now: u64) -> Outcome {
         if id != self.next_move_id() {
             return Outcome::rejected(STALE_MOVE_ID);
         }
@@ -132,7 +202,7 @@ impl State {
     /// Ends the move `id` of `app`, which must be in progress. A move that completed puts the
     /// unit on its target under a new incarnation that carries the move's id; one that aborted
     /// leaves the placement as it was.
-    pub(super) fn end_move(&mut self, app: &AppName, id: u64, end: MoveEnd, now: u64) -> Outcome {
+    fn end_move(&mut self, app: &AppName, id: u64, end: MoveEnd, now: u64) -> Outcome {
         let (Some(moving), Some(placement)) = (
             self.moves.get(app).filter(|moving| moving.id == id),
             self.placements.get_mut(app),
@@ -197,7 +267,8 @@ impl State {
         }
     }
 
-    /// The id the next `BeginMove` must carry: one more than the last begun, so the first is 1.
+    /// The id the next [`MoveCommand::Begin`] must carry: one more than the last begun, so the
+    /// first is 1.
     #[must_use]
     pub fn next_move_id(&self) -> u64 {
         self.last_move_id + 1

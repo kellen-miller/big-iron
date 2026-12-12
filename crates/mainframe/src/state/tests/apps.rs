@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use super::{FOUNDER, assert_rejected_without_change, founded, is_rejected, join, set};
+use super::{FOUNDER, assert_rejected_without_change, founded, is_rejected, join, mark_down, set};
 use crate::app::{AppName, Component};
 use crate::state::{
-    APPS_BUDGET, COMPONENT_LIMIT, Command, MachineStatus, NodeId, OVER_BUDGET, Outcome,
+    APPS_BUDGET, AppCommand, COMPONENT_LIMIT, Command, MachineStatus, NodeId, OVER_BUDGET, Outcome,
     RestartReason, State, UnitRestart,
 };
 
@@ -14,18 +14,18 @@ pub(super) fn name(text: &str) -> AppName {
 }
 
 pub(super) fn deploy(app: &str, port: u16, bytes: &[u8]) -> Command {
-    Command::DeployApp {
+    Command::App(AppCommand::Deploy {
         name: name(app),
         port,
         component: Component::new(bytes.to_vec()),
-    }
+    })
 }
 
 pub(super) fn place(app: &str, node: NodeId) -> Command {
-    Command::PlaceUnit {
+    Command::App(AppCommand::Place {
         app: name(app),
         node,
-    }
+    })
 }
 
 fn node_of(state: &State, app: &str) -> Option<NodeId> {
@@ -40,12 +40,12 @@ pub(super) fn incarnation_of(state: &State, app: &str) -> u64 {
 }
 
 fn note_restart(app: &str, incarnation: u64, reason: RestartReason, at: u64) -> Command {
-    Command::NoteUnitRestart {
+    Command::App(AppCommand::NoteRestart {
         app: name(app),
         incarnation,
         reason,
         at,
-    }
+    })
 }
 
 /// A founded mainframe whose founder votes, with machine 20 up and not voting, 21 still joining
@@ -57,10 +57,7 @@ pub(super) fn mainframe() -> State {
     }
 
     state.set_membership(vec![set(&[FOUNDER])], set(&[20, 22]));
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: 22 }),
-        Outcome::Applied
-    );
+    assert_eq!(state.apply(&mark_down(22)), Outcome::Applied);
     state
 }
 
@@ -226,10 +223,7 @@ fn marking_a_machine_down_clears_every_placement_on_it_and_only_those() {
         assert_eq!(state.apply(&place(app, node)), Outcome::Applied);
     }
 
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: 20 }),
-        Outcome::Applied
-    );
+    assert_eq!(state.apply(&mark_down(20)), Outcome::Applied);
     assert_eq!(
         state.machine(20).map(|record| record.status),
         Some(MachineStatus::Down)
@@ -305,10 +299,7 @@ fn every_placement_and_redeploy_takes_a_new_incarnation() {
     // A deploy that is rejected gives nothing away, and a unit placed again after its machine
     // was marked down gets an incarnation never used before.
     assert_rejected_without_change(&mut state, &deploy("a", 8081, b"wasm"));
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: 20 }),
-        Outcome::Applied
-    );
+    assert_eq!(state.apply(&mark_down(20)), Outcome::Applied);
     assert_eq!(state.apply(&place("a", FOUNDER)), Outcome::Applied);
     assert!(incarnation_of(&state, "a") > redeployed);
 }
@@ -366,10 +357,7 @@ fn a_restart_does_not_outlive_the_placement_it_belongs_to() {
         assert_eq!(state.apply(&restart), Outcome::Applied);
     }
 
-    assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: 20 }),
-        Outcome::Applied
-    );
+    assert_eq!(state.apply(&mark_down(20)), Outcome::Applied);
     let restarted: Vec<bool> = state
         .status()
         .apps

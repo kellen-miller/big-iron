@@ -34,7 +34,7 @@ use formation::{TestResult, form, hello_component, wait_status};
 use guests::guests;
 use hyper::StatusCode;
 use machine_identity::machine_tls;
-use moving::Counting;
+use moving::{Counting, counted_by};
 use tokio_rustls::rustls::ClientConfig;
 
 /// What the counting apps answer once they have counted to `count`.
@@ -113,9 +113,7 @@ async fn a_move_carries_the_count() -> TestResult {
 
     // The next answer, through any machine, is the next count, from the unit that moved.
     for (count, entrance) in (4..).zip(counting.entrances()) {
-        let reply = get(entrance, "/").await?;
-        assert_eq!(reply.body, counted(count), "through {entrance}: {reply:?}");
-        assert_eq!(reply.machine.as_deref(), Some(target.as_str()));
+        counted_by(entrance, count, &target).await?;
     }
 
     let line = counting.line().await?;
@@ -187,9 +185,7 @@ async fn requests_in_flight_when_the_move_begins_are_answered_and_counted() -> T
     assert_eq!(unbroken(&replies, 1)?, [source]);
     completed(&counting.ended(id).await?)?;
     // Their counts are in the state that moved.
-    let next = get(entrance, "/").await?;
-    assert_eq!(next.body, counted(5), "{next:?}");
-    assert_eq!(next.machine.as_deref(), Some(target.as_str()));
+    counted_by(entrance, 5, &target).await?;
     counting.stop_all().await;
     Ok(())
 }
@@ -262,9 +258,7 @@ async fn an_aborted_move_leaves_nothing_held_and_the_next_one_carries_the_curren
     count_through(entrance, 4..=4).await?;
 
     completed(&counting.moved_to(&target).await?)?;
-    let next = get(entrance, "/").await?;
-    assert_eq!(next.body, counted(5), "{next:?}");
-    assert_eq!(next.machine.as_deref(), Some(target.as_str()));
+    counted_by(entrance, 5, &target).await?;
     counting.stop_all().await;
     Ok(())
 }
@@ -407,9 +401,7 @@ async fn a_late_snapshot_is_refused_and_the_target_serves_the_later_moves_state(
         .is_refused(first, ErrorCode::FailedPrecondition)
         .await?;
 
-    let next = get(entrance, "/").await?;
-    assert_eq!(next.body, counted(4), "{next:?}");
-    assert_eq!(next.machine.as_deref(), Some(target.as_str()));
+    counted_by(entrance, 4, &target).await?;
     counting.stop_all().await;
     Ok(())
 }

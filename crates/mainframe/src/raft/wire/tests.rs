@@ -25,7 +25,9 @@ use openraft::{
 use super::RaftMessage;
 use crate::app::{AppName, Component};
 use crate::raft::{StateMachine, TypeConfig};
-use crate::state::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State};
+use crate::state::{
+    AppCommand, Command, MachineCommand, MachineInfo, NodeId, OperatorGrant, Outcome, State,
+};
 use crate::wire::tests::refused;
 use crate::wire::{WireFault, encode_state};
 
@@ -365,24 +367,24 @@ async fn a_snapshot_with_an_app_and_several_machines_installs_as_an_equal_state(
     let app: AppName = "hello".parse().expect("app name");
     let mut commands = vec![found(&authority)];
     for (node, joiner) in [(2, key()), (3, key())] {
-        commands.push(Command::Commission {
+        commands.push(Command::Machine(MachineCommand::Commission {
             code: joiner.code(),
             issued_at: NOW,
             expires_at: NOW + 900,
-        });
-        commands.push(Command::AdmitMachine {
+        }));
+        commands.push(Command::Machine(MachineCommand::Admit {
             key: joiner,
             node,
             info: info(node),
             now: NOW,
-        });
+        }));
     }
 
-    commands.push(Command::DeployApp {
+    commands.push(Command::App(AppCommand::Deploy {
         name: app.clone(),
         port: 8080,
         component: Component::new(b"\0asm\x01\0\0\0".to_vec()),
-    });
+    }));
     let entries = [
         entry(
             0,
