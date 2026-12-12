@@ -17,6 +17,12 @@
 //! request, on an app's port or on `/unit/`, with 503, and runs and passes on nothing: what it
 //! knows may be out of date, and the leader may already have given its units to another machine.
 //! It serves again as soon as contact returns; nothing is unloaded or closed meanwhile.
+//!
+//! A wait for a turn can outlast the right to serve, so contact, the placement and the running
+//! incarnation are looked at again once the turn is granted, before the unit gets the request. One
+//! limit is accepted: a request that began in time may still finish after its machine has lost
+//! contact, and even after it was marked down. WASI 0.3 cannot cancel it, and the state of a
+//! machine that goes down is lost by decision, so its answer cannot fork a state that continues.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -47,7 +53,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::consensus::Consensus;
-use crate::local::{Local, Readiness, Serving};
+use crate::local::{Local, Readiness, Serving, placed_under};
 use crate::transport::{
     Access, BodyError, Peer, Peers, ResponseBody, Route, full_body, strip_hop_by_hop,
 };
@@ -66,7 +72,9 @@ const INCARNATION_HEADER: &str = "x-big-iron-incarnation";
 /// How many times a request has been passed on.
 const FORWARDS_HEADER: &str = "x-big-iron-forwards";
 /// How many milliseconds a request may still wait, from when the machine that passed it on sent
-/// it.
+/// it. The time to connect to the next machine and to cross to it is not counted, as the clocks of
+/// two machines cannot be compared, so a request can wait longer than [`WAIT_LIMIT`] by that much
+/// for each time it is passed on.
 const WAIT_HEADER: &str = "x-big-iron-wait-ms";
 /// How many times a request is passed from machine to machine.
 const MAX_FORWARDS: u64 = 4;
@@ -164,8 +172,8 @@ fn remove_internal(headers: &mut HeaderMap) {
 enum Next {
     /// The request has its answer already.
     Answer(Response<ResponseBody>),
-    /// The unit has a turn for the request.
-    Serve(Turn),
+    /// The unit of this incarnation has a turn for the request.
+    Serve(Turn, u64),
     /// The unit is placed on another machine: pass the request on.
     PassOn(Placement),
     /// Nothing to do yet: the state or the units change, and this is what 503 says if they do
@@ -244,9 +252,11 @@ impl Ingress {
     /// It looks at the state and at the units again whenever either changes, until `hop`'s
     /// deadline: for the state to reach the claimed incarnation, for the unit of the placement's
     /// incarnation to be running, and for a unit that left while the request waited for a turn,
-    /// which sends the request round again with the state as it now is. Out of contact with the
-    /// mainframe, before or after any of those waits, it answers 503 and does nothing else. The
-    /// request's body is not read until it is handed to the unit or passed on.
+    /// which sends the request round again with the state as it now is. So does a turn that
+    /// [`Ingress::may_serve`] no longer allows to be used: it is given back. Out of contact with
+    /// the mainframe, before or after any of those waits, it answers 503 and does nothing else.
+    /// The headers of the client's connection are removed first. The request's body is not read
+    /// until it is handed to the unit or passed on.
     async fn answer<B>(
         &self,
         app: &AppName,
@@ -257,6 +267,8 @@ impl Ingress {
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BodyError>,
     {
+        // Before anything is added to them: the client's `connection` header names what goes.
+        strip_hop_by_hop(request.headers_mut());
         let mut states = self.state.clone();
         let mut serving = self.local.serving();
         loop {
@@ -268,8 +280,12 @@ impl Ingress {
             let running = Arc::clone(&serving.borrow_and_update());
             let waiting = match self.look(app, &hop, &state, &running).await {
                 Next::Answer(response) => return response,
-                Next::Serve(turn) => {
-                    strip_hop_by_hop(request.headers_mut());
+                Next::Serve(turn, incarnation) => {
+                    // Going round again drops the turn, which gives it back.
+                    if !self.may_serve(app, incarnation, &states.borrow(), &serving.borrow()) {
+                        continue;
+                    }
+
                     let answered = turn.handle(request).await;
                     return self.respond(app, answered);
                 }
@@ -316,14 +332,23 @@ impl Ingress {
                 Next::Answer(unavailable(&format!("unit failed to load: {reason}\n")))
             }
 
-            Readiness::Running => self.admit(app, hop.deadline).await,
+            Readiness::Running => self.admit(app, placement.incarnation, hop.deadline).await,
         }
     }
 
-    /// Waits for a turn at `app`'s unit until `deadline`.
-    async fn admit(&self, app: &AppName, deadline: Instant) -> Next {
+    /// Whether this machine may hand a request to the unit of `app`'s `incarnation`: it is in
+    /// contact with the mainframe, `state` places the app here under that incarnation, and that
+    /// is the incarnation running.
+    fn may_serve(&self, app: &AppName, incarnation: u64, state: &State, running: &Serving) -> bool {
+        self.consensus.connected()
+            && placed_under(state, self.node, app, incarnation)
+            && matches!(running.readiness(app, incarnation), Readiness::Running)
+    }
+
+    /// Waits for a turn at `app`'s unit, running as `incarnation`, until `deadline`.
+    async fn admit(&self, app: &AppName, incarnation: u64, deadline: Instant) -> Next {
         match tokio::time::timeout_at(deadline, self.units.admit(app.as_str())).await {
-            Ok(Ok(turn)) => Next::Serve(turn),
+            Ok(Ok(turn)) => Next::Serve(turn, incarnation),
             // The unit left while the request waited, or is going: the units say so in a moment,
             // and the state may already have moved on.
             Ok(Err(UnitError::Gone | UnitError::NotLoaded)) => Next::Wait("unit is starting\n"),

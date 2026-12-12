@@ -14,4 +14,6 @@ pub mod machine;
 mod moves;
 mod operator;
 pub mod transport;
+#[cfg(test)]
+mod two_machines;
 mod unit_service;

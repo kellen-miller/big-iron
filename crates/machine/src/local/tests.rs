@@ -4,9 +4,8 @@
 mod reconciler;
 
 use super::*;
+use crate::two_machines::{OTHER, THIS};
 
-const THIS: NodeId = 1;
-const OTHER: NodeId = 2;
 const THIRD: NodeId = 3;
 const UNLOAD: Step = Step::Retire {
     unload: true,

@@ -668,9 +668,10 @@ impl Peers {
 
     /// Passes `request` on to `path` on the machine `to`, with its method, headers and body, and
     /// returns that machine's response as it arrives, whatever its status. Both bodies stream.
-    /// The headers that belong to one connection are removed from the request before it is sent
-    /// and from the response before it is returned. `limit` bounds the time until the response's
-    /// status and headers arrive.
+    /// The request's headers are sent as they are: the caller removes those that belong to the
+    /// connection the request came on before it adds any of its own, which that connection's
+    /// `connection` header could otherwise name. Those of the response are removed before it is
+    /// returned. `limit` bounds the time until the response's status and headers arrive.
     ///
     /// # Errors
     ///
@@ -692,7 +693,6 @@ impl Peers {
         parts.uri = format!("https://{SERVER_NAME}{path}").parse().map_err(
             |error: hyper::http::uri::InvalidUri| TransportError::Encode(error.to_string()),
         )?;
-        strip_hop_by_hop(&mut parts.headers);
         let request = Request::from_parts(parts, body.map_err(Into::into).boxed_unsync());
         let exchange = async {
             let mut sender = self.connection(to).await?;

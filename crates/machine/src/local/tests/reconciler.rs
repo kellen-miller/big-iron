@@ -1,17 +1,12 @@
 //! The reconciler with real units and no machines. Each test publishes the states machines would,
 //! in an order machines can produce, and asks the units what serves.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command as Cargo;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use big_iron_identity::{Authority, KeyDigest, PendingIdentity};
-use big_iron_mainframe::{
-    AppCommand, AppName, Command, Component, MachineCommand, MachineInfo, MoveCommand, NodeId,
-    OperatorGrant, Outcome, State,
-};
+use big_iron_mainframe::{Command, MoveCommand, NodeId, State};
 use big_iron_units::{Snapshot, Units};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
@@ -19,12 +14,8 @@ use tokio::sync::watch;
 
 use super::{OTHER, THIS};
 use crate::local::{Local, Readiness, Reconciler};
+use crate::two_machines::{APP, NOW, app, apply, deploy, placed_on};
 
-/// The app every test runs.
-const APP: &str = "counter";
-const PORT: u16 = 8080;
-/// Seconds since the Unix epoch at which the other machine is admitted.
-const NOW: u64 = 1_800_000_000;
 /// How long a unit may take to be loaded or adopted.
 const READY_WITHIN: Duration = Duration::from_secs(60);
 /// How long a request may take: far less than a frozen unit makes it wait.
@@ -66,76 +57,6 @@ fn counter() -> &'static [u8] {
 fn hello() -> &'static [u8] {
     static BUILT: OnceLock<Vec<u8>> = OnceLock::new();
     BUILT.get_or_init(|| component("apps/hello", "wasm32-wasip2"))
-}
-
-fn app() -> AppName {
-    APP.parse().expect("an app name")
-}
-
-fn apply(state: &mut State, command: &Command) {
-    assert_eq!(state.apply(command), Outcome::Applied, "{command}");
-}
-
-fn key() -> KeyDigest {
-    PendingIdentity::generate()
-        .expect("key")
-        .public_key()
-        .digest()
-}
-
-fn info(name: &str) -> MachineInfo {
-    MachineInfo {
-        name: name.to_owned(),
-        address: "192.0.2.1:7443".parse().expect("address"),
-        arch: "aarch64".to_owned(),
-    }
-}
-
-/// Deploys `component` as the app, for the first time or again.
-fn deploy(state: &mut State, component: &[u8]) {
-    let deploy = AppCommand::Deploy {
-        name: app(),
-        port: PORT,
-        component: Component::new(component.to_vec()),
-    };
-    apply(state, &Command::App(deploy));
-}
-
-/// A mainframe of this machine and another, both up, with the counter deployed and placed on
-/// `node`.
-fn placed_on(node: NodeId) -> State {
-    let mut state = State::default();
-    state.set_membership(vec![BTreeSet::from([THIS, OTHER])], BTreeSet::new());
-    let found = Command::Found {
-        authority: Authority::create().expect("authority"),
-        founder: THIS,
-        info: info("this"),
-        operator: OperatorGrant {
-            name: "ada".to_owned(),
-            key: key(),
-        },
-    };
-    apply(&mut state, &found);
-    let other = key();
-    let commission = MachineCommand::Commission {
-        code: other.code(),
-        issued_at: NOW,
-        expires_at: NOW + 900,
-    };
-    apply(&mut state, &Command::Machine(commission));
-    let admit = MachineCommand::Admit {
-        key: other,
-        node: OTHER,
-        info: info("other"),
-        now: NOW,
-    };
-    apply(&mut state, &Command::Machine(admit));
-    deploy(&mut state, counter());
-    apply(
-        &mut state,
-        &Command::App(AppCommand::Place { app: app(), node }),
-    );
-    state
 }
 
 fn begin(state: &mut State, id: u64, to: NodeId) {
@@ -230,7 +151,7 @@ impl ThisMachine {
 async fn a_unit_held_before_the_completed_move_is_published_is_adopted_with_its_count() {
     let snapshot = captured_counter(3).await;
     for round in 0..3 {
-        let mut state = placed_on(OTHER);
+        let mut state = placed_on(OTHER, counter());
         begin(&mut state, 1, THIS);
         let ThisMachine {
             units,
@@ -262,7 +183,7 @@ async fn a_unit_held_before_the_completed_move_is_published_is_adopted_with_its_
 /// given up ends after the one that is wanted.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_unit_of_the_newer_incarnation_serves_when_two_loads_end_in_the_wrong_order() {
-    let mut state = placed_on(THIS);
+    let mut state = placed_on(THIS, counter());
     let ThisMachine {
         units,
         local,
@@ -289,7 +210,7 @@ async fn the_unit_of_the_newer_incarnation_serves_when_two_loads_end_in_the_wron
 /// while the new incarnation loads. The note is of a unit that is gone; the new unit serves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_freeze_noted_while_a_redeploy_loads_leaves_the_new_unit_serving() {
-    let mut state = placed_on(THIS);
+    let mut state = placed_on(THIS, counter());
     let ThisMachine {
         units,
         local,

@@ -57,7 +57,14 @@ A move is carried out by machines; an operator only asks for it.
   up. A snapshot for any other move, or for one that is over, is refused with
   `FailedPrecondition` before it is read. `Receive` of a move it already holds answers success
   without doing anything.
-- The leader aborts a move that has been in progress for more than 120 s (`TimedOut`).
+- The target restores one snapshot at a time. A `Receive` is checked before it waits for its
+  turn, so a call that would be refused holds up no other, and checked again when the turn
+  comes. A restore that takes more than 12 s, the target's share of the 20 s, is given up with
+  `DeadlineExceeded` and leaves nothing loaded.
+- The leader aborts a move that has been in progress for more than 120 s (`TimedOut`), counted
+  on the leader's own monotonic clock from when it first saw the move; a new leader starts the
+  count again. `started_at`, in the state and the status, is the wall clock of the machine that
+  proposed the move and decides nothing.
 - Only the replicated state says which machine serves. `UnitService` never makes a unit serve;
   each machine's reconciler does that when the state places the app on it.
 
@@ -129,6 +136,14 @@ arrives on an app's port, so a client cannot send them:
 | `x-big-iron-forwards` | the machine passing the request on | how many times the request has been passed on; it is refused after 4 |
 | `x-big-iron-wait-ms` | the machine passing the request on | how long the request may still wait, in milliseconds |
 | `x-big-iron-machine` | the machine whose unit answered | the answering machine's name, on the response |
+
+A machine removes the headers of the client's connection, including those its `connection` header
+names, before it adds any of these, so a client cannot have one removed.
+
+A request may wait 25 s in all, from its arrival at the first machine. `x-big-iron-wait-ms`
+carries what is left as a length, because the clocks of two machines cannot be compared, so the
+time to connect to the next machine and to cross to it is not counted: the wait can exceed 25 s
+by that much for each time the request is passed on.
 
 The calls of `UnitService` use no such headers: they are gRPC, and name the move in the message.
 

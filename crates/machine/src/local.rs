@@ -256,7 +256,7 @@ impl Local {
 }
 
 /// Whether the state places `app` on `node` under `incarnation`.
-fn placed_under(state: &State, node: NodeId, app: &AppName, incarnation: u64) -> bool {
+pub(crate) fn placed_under(state: &State, node: NodeId, app: &AppName, incarnation: u64) -> bool {
     state
         .app(app)
         .and_then(|_| state.placement(app))

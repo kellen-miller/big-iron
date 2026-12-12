@@ -106,9 +106,14 @@ pub(crate) async fn found(name: &str, ip: Ipv4Addr, grant: &OperatorGrant) -> Te
 /// Prepares a machine on `ip` with the operator's join address, commissions the code it shows,
 /// and starts it.
 pub(crate) async fn join(operator: &Operator, name: &str, ip: Ipv4Addr) -> TestResult<Machine> {
+    join_as(operator, machine_config(name, ip)).await
+}
+
+/// [`join`] for a machine set up as `config` says.
+pub(crate) async fn join_as(operator: &Operator, config: MachineConfig) -> TestResult<Machine> {
     let config = MachineConfig {
         join: Some(operator.join_address().await?),
-        ..machine_config(name, ip)
+        ..config
     };
     let prepared = Machine::prepare(config).await?;
     let code = prepared

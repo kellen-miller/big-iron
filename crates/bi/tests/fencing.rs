@@ -12,7 +12,10 @@ mod app_reply;
 mod command_line;
 mod deployed_apps;
 mod formation;
+mod machine_identity;
+mod relay;
 mod stand_in;
+mod unit_route;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -21,6 +24,7 @@ use std::time::Duration;
 
 use app_reply::Reply;
 use bi::{Operator, OperatorError};
+use big_iron::config::MachineConfig;
 use big_iron::machine::{Machine, MachineError};
 use big_iron_identity::{Authority, JoinAddress};
 use big_iron_mainframe::{MachineStatus, State};
@@ -28,11 +32,23 @@ use command_line::bi;
 use connectrpc::ErrorCode;
 use deployed_apps::{REQUEST_LIMIT, deploy_hello, get_response, placement, status_of, voters};
 use formation::{
-    Formation, OPERATOR, TestResult, form, form_on, free_port, join, scratch, wait_status,
+    Formation, OPERATOR, TestResult, build_component, form, form_on, free_port, join, join_as,
+    scratch, wait_status,
 };
 use hyper::StatusCode;
+use machine_identity::machine_tls;
+use relay::Relay;
 use stand_in::stand_in;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_rustls::rustls::ClientConfig;
+
+/// The node of the machine certificate the tests call `/unit/` with.
+const CERTIFIED_NODE: u64 = 9_000_004;
+/// How many requests a stateful unit serves at once.
+const TURNS: usize = 16;
+/// The longest a request that keeps a unit busy may take to be answered.
+const BUSY_LIMIT: Duration = Duration::from_secs(40);
 
 /// What a machine out of contact with the mainframe answers every app request with.
 const DISCONNECTED: &str = "machine is disconnected from the mainframe\n";
@@ -376,6 +392,170 @@ async fn a_decommissioned_non_voting_member_learns_it_and_stops() -> TestResult 
     )
     .await?;
     assert_eq!(voters(&status), voters(&before));
+
+    for machine in machines {
+        machine.stop().await;
+    }
+
+    Ok(())
+}
+
+/// The counter's unit on the machine at `at`, called on its `/unit/` route, which needs no app
+/// port and reaches no other machine first.
+struct UnitCalls {
+    tls: Arc<ClientConfig>,
+    at: SocketAddr,
+}
+
+/// Requests in flight.
+type InFlight = JoinHandle<TestResult<Reply>>;
+
+impl UnitCalls {
+    /// Calls on the machine at `at`, with a certificate the mainframe of `operator` admits.
+    async fn on(operator: &Operator, at: SocketAddr) -> TestResult<UnitCalls> {
+        let authority = operator.status().await?.authority;
+        let tls = machine_tls(operator, &authority, at, CERTIFIED_NODE).await?;
+        Ok(UnitCalls { tls, at })
+    }
+
+    /// Sends `GET path` to the unit.
+    fn send(&self, path: &str) -> InFlight {
+        let (tls, at, path) = (
+            Arc::clone(&self.tls),
+            self.at,
+            format!("/unit/counter{path}"),
+        );
+        tokio::spawn(async move {
+            let response = unit_route::get(tls, at, &path, &[]).await?;
+            Reply::read(response, BUSY_LIMIT).await
+        })
+    }
+
+    /// Takes every turn of the unit with requests that keep it for `millis`, then sends one more,
+    /// which waits for a turn. Returns the first ones and the one that waits.
+    async fn busy(&self, millis: u32) -> TestResult<(Vec<InFlight>, InFlight)> {
+        // The unit runs: the requests that follow get their turns at once.
+        self.send("/history").await??;
+        let path = format!("/slow?ms={millis}");
+        let holding = (0..TURNS).map(|_| self.send(&path)).collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waiting = self.send("/");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok((holding, waiting))
+    }
+}
+
+/// The counter app's component.
+fn counter_component() -> TestResult<Vec<u8>> {
+    let built = build_component("apps/counter", "counter", "wasm32-wasip3")?;
+    Ok(std::fs::read(built)?)
+}
+
+/// Waits for every request of `holding` to be answered with a count.
+async fn all_counted(holding: Vec<InFlight>) -> TestResult {
+    for request in holding {
+        let reply = request.await??;
+        assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_gets_its_turn_after_contact_is_lost_does_not_reach_the_unit() -> TestResult
+{
+    let Formation {
+        path,
+        operator,
+        machines,
+    } = form("fencing-late-turn").await?;
+    // Placed before the fourth machine is there, so that it is moved there.
+    operator
+        .deploy("counter", free_port()?, counter_component()?)
+        .await?;
+    wait_status(&operator, SETTLED_WITHIN, "the app placed", |status| {
+        placement(status, "counter").is_some()
+    })
+    .await?;
+
+    // A fourth machine, which no one dials but through the relay, and which is never the leader.
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
+    let relay = Relay::to(listen).await?;
+    let config = MachineConfig {
+        name: "fourth".to_owned(),
+        listen,
+        advertise: Some(relay.address),
+        found: false,
+        join: None,
+        operator: None,
+        interfaces: Vec::new(),
+    };
+    let fourth = join_as(&operator, config).await?;
+    let on_fourth = Operator::load(&path)?.with_endpoints(vec![listen]);
+    wait_status(&on_fourth, SETTLED_WITHIN, "the fourth up", |status| {
+        status_of(status, "fourth") == Some(MachineStatus::Up)
+    })
+    .await?;
+    operator.move_app("counter", "fourth").await?;
+    wait_status(&on_fourth, SETTLED_WITHIN, "the app moved", |status| {
+        placement(status, "counter").as_deref() == Some("fourth")
+    })
+    .await?;
+
+    // The turns free up 11 s or more after the cut: past the 10 s serving lease, and before the
+    // 15 s of silence after which the machine is marked down.
+    let calls = UnitCalls::on(&operator, listen).await?;
+    let (holding, waiting) = calls.busy(12_500).await?;
+    relay.cut();
+    let reply = waiting.await??;
+    relay.mend();
+    assert!(reply.disconnected(), "{reply:?}");
+    all_counted(holding).await?;
+
+    wait_status(&on_fourth, SETTLED_WITHIN, "contact again", |status| {
+        status.connected
+    })
+    .await?;
+    let next = calls.send("/").await??;
+    assert_eq!(next.body, format!("counter={}\n", TURNS + 1), "{next:?}");
+
+    fourth.stop().await;
+    for machine in machines {
+        machine.stop().await;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waiting_for_a_turn_across_a_redeploy_is_answered_by_the_new_unit() -> TestResult
+{
+    let Formation {
+        operator, machines, ..
+    } = form("fencing-late-redeploy").await?;
+    let port = free_port()?;
+    operator
+        .deploy("counter", port, counter_component()?)
+        .await?;
+    let status = wait_status(&operator, SETTLED_WITHIN, "the app placed", |status| {
+        placement(status, "counter").is_some()
+    })
+    .await?;
+    let runs_it = placement(&status, "counter").ok_or("counter is placed")?;
+    let at = machines
+        .get(position(&runs_it)?)
+        .ok_or("the machine runs")?
+        .address();
+
+    let calls = UnitCalls::on(&operator, at).await?;
+    let (holding, waiting) = calls.busy(8_000).await?;
+    operator
+        .deploy("counter", port, counter_component()?)
+        .await?;
+    // The new unit starts empty.
+    let reply = waiting.await??;
+    assert_eq!(reply.body, "counter=1\n", "{reply:?}");
+    all_counted(holding).await?;
 
     for machine in machines {
         machine.stop().await;

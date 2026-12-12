@@ -445,6 +445,12 @@ impl Consensus {
         self.raft.is_leader()
     }
 
+    /// The term this machine is in. A machine that becomes leader does so in a new term.
+    #[must_use]
+    pub(crate) fn term(&self) -> u64 {
+        self.raft.metrics().borrow_watched().current_term
+    }
+
     /// Whether this machine was in contact with the mainframe within [`SERVE_LEASE`], and so may
     /// serve apps. A leader that is the only voter always is. Before its first contact a machine
     /// is not.
