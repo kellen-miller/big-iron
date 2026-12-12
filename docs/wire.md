@@ -26,21 +26,49 @@ Package `bigiron.v1`. Every method is unary.
 | --- | --- | --- |
 | `ConsensusService` | `AppendEntries`, `Vote`, `PreVote`, `InstallSnapshot`, `Propose` | machines only |
 | `JoinService` | `Join` | anyone |
-| `OperatorService` | `GetStatus`, `Commission`, `Deploy`, `Decommission` | operators only |
+| `OperatorService` | `GetStatus`, `Commission`, `Deploy`, `Decommission`, `Move` | operators only |
+| `UnitService` | `Prepare`, `Receive` | machines only |
 
 Who is calling comes from the client's certificate: a machine, an operator, or anonymous.
 Ordinary outcomes are fields of the answer (`Join` answers joined or waiting, `Propose` answers
-an outcome or not-leader, `Deploy` answers applied or rejected). Errors are gRPC status codes:
-`InvalidArgument` for a message that does not convert or a request that fails validation,
-`PermissionDenied`, `NotFound`, `Unavailable` (try another machine or retry),
+an outcome or not-leader, `Deploy` answers applied or rejected, `Move` answers an outcome and,
+when applied, the id of the move). Errors are gRPC status codes: `InvalidArgument` for a
+message that does not convert or a request that fails validation, `PermissionDenied`,
+`NotFound`, `FailedPrecondition` (the machine's state does not show what the call needs, or the
+machine cannot do what the call asks), `Unavailable` (try another machine or retry),
 `ResourceExhausted` and `DeadlineExceeded`.
+
+## Moving a unit
+
+A move is carried out by machines; an operator only asks for it.
+
+- `OperatorService.Move { app, machine }` resolves `machine` to the one machine that is up with
+  that name (`NotFound` when there is none, `FailedPrecondition` when there are several),
+  reads the next move id from the state of the machine it asked and proposes `BeginMove` with
+  it. When the id is stale, which the rejection says, it waits for a newer state and tries
+  again, at most five times. It answers applied with the move's id, or the rejection's reason.
+- The machine that has the unit sees the move in the replicated state and calls the target's
+  `UnitService`. `Prepare { app, move_id }` makes the target compile the deployed component, so
+  that a machine that cannot run it is found before anything is paused. `Receive { app,
+  move_id, snapshot }` hands over the unit's state, which the target restores frozen and
+  holds. Then the source proposes `CompleteMove`, or `AbortMove` with the reason.
+- The target answers only while its own state shows that move, by id, in progress towards it,
+  and the caller is the machine the app is placed on. It waits up to 2 s for its state to catch
+  up. A snapshot for any other move, or for one that is over, is refused with
+  `FailedPrecondition` before it is read. `Receive` of a move it already holds answers success
+  without doing anything.
+- The leader aborts a move that has been in progress for more than 120 s (`TimedOut`).
+- Only the replicated state says which machine serves. `UnitService` never makes a unit serve;
+  each machine's reconciler does that when the state places the app on it.
 
 ## Commands and the status
 
 A command is what `Propose` carries and the log replicates (`Command` in `state.proto`):
-`Found`, `Commission`, `AdmitMachine`, `MarkMachineDown`, `DeployApp`, `PlaceUnit` and
-`NoteUnitRestart`. Operators reach only `Commission`, `Deploy` and `Decommission`; the leader
-proposes `PlaceUnit` and `MarkMachineDown`, and a machine proposes `NoteUnitRestart`.
+`Found`, `Commission`, `AdmitMachine`, `MarkMachineDown`, `DeployApp`, `PlaceUnit`,
+`NoteUnitRestart`, `BeginMove`, `CompleteMove` and `AbortMove`. Operators reach only
+`Commission`, `Deploy`, `Decommission` and `Move` (which proposes `BeginMove`); the leader
+proposes `PlaceUnit`, `MarkMachineDown` and the `AbortMove` of a move that took too long, and a
+machine proposes `NoteUnitRestart` and, as the source of a move, `CompleteMove` or `AbortMove`.
 
 - A placement is a machine and an *incarnation*, a number from a counter in the state that only
   grows. `PlaceUnit`, and `DeployApp` of an app that is already placed, take the next one. A
@@ -75,15 +103,34 @@ other path is a raw route, such as `/unit/`, and gets 404 unless a route lists i
 - Message limit: 64 KiB unless a method needs more. `Deploy` 17 MiB (a 16 MiB component and
   room to spare); `Propose` 17 MiB (one command); `AppendEntries` and `InstallSnapshot`
   256 MiB (a whole snapshot, or a batch of at most 8 commands with an app each; a build-time
-  assertion keeps 8 `Propose` messages within the limit). A message over its limit is refused
-  with `ResourceExhausted`, which the sender logs as a warning and retries as a network error.
+  assertion keeps 8 `Propose` messages within the limit); `UnitService.Receive` 96 MiB (a unit
+  at its cap of 64 MiB, its code and the header). A message over its limit is refused with
+  `ResourceExhausted`, which the sender logs as a warning and retries as a network error.
 - Server time limit: 30 s when a caller sends none, at most 120 s when it does. Both cover
   receiving the request, so a caller that stalls is cut off.
 - Consensus calls: openraft's short limit for heartbeats and votes, 60 s when a call carries
   entries or a snapshot. The same value goes to the server as the call's time limit, so both
   ends stop. A failure to reach the named machine makes openraft back off; any other failure is
   a network error it retries.
+- Unit calls: `Prepare` 30 s, and `Receive` what is left of 20 s since the unit was frozen,
+  both as the call's time limit.
 - `bi` and a joining machine allow 15 s per attempt at each endpoint.
+
+## Headers between machines
+
+An app request that a machine passes to the machine that has the unit travels as an ordinary
+HTTP request to `/unit/<app>/<original path and query>`, on the same mutual-TLS port. It
+carries headers that begin `x-big-iron-`, which a machine removes from every request that
+arrives on an app's port, so a client cannot send them:
+
+| header | set by | meaning |
+| --- | --- | --- |
+| `x-big-iron-incarnation` | the machine passing the request on | the incarnation of the placement it routed by; the receiver waits for its state to reach it |
+| `x-big-iron-forwards` | the machine passing the request on | how many times the request has been passed on; it is refused after 4 |
+| `x-big-iron-wait-ms` | the machine passing the request on | how long the request may still wait, in milliseconds |
+| `x-big-iron-machine` | the machine whose unit answered | the answering machine's name, on the response |
+
+The calls of `UnitService` use no such headers: they are gRPC, and name the move in the message.
 
 ## Where things live
 
@@ -92,6 +139,7 @@ other path is a raw route, such as `/unit/`, and gets 404 unless a route lists i
     proto/bigiron/v1/consensus.proto     ConsensusService and the openraft messages
     proto/bigiron/v1/join.proto          JoinService
     proto/bigiron/v1/operator.proto      OperatorService and the status
+    proto/bigiron/v1/unit.proto          UnitService
     buf.yaml, buf.gen.yaml               lint rules and the generation template
     crates/proto/src/generated/          generated code, never edited by hand
     crates/identity/src/wire.rs          identity types to and from messages
@@ -102,6 +150,8 @@ other path is a raw route, such as `/unit/`, and gets 404 unless a route lists i
     crates/machine/src/consensus.rs      ConsensusService and its client
     crates/machine/src/join.rs           JoinService and the joiner
     crates/machine/src/operator.rs       OperatorService
+    crates/machine/src/unit_service.rs   UnitService, the target's half of a move
+    crates/machine/src/moves.rs          the source's half of a move
     crates/bi/src/client.rs              the operator's client
 
 Each crate converts its own types. The rest of the code uses the domain types; a message exists

@@ -21,7 +21,8 @@ use crate::ingress::Ingress;
 pub use crate::join::JoinError;
 use crate::local::Local;
 use crate::transport::{BoundListener, Listener, Peers, RouteTable, Services, TransportError};
-use crate::{ingress, join, leader, operator};
+use crate::unit_service::Handover;
+use crate::{ingress, join, leader, moves, operator, unit_service};
 
 /// Why a machine could not start or can no longer run.
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +85,8 @@ pub struct Machine {
     ingress: JoinHandle<()>,
     /// Loads, adopts, resumes and unloads the units placed here.
     reconciler: JoinHandle<()>,
+    /// Carries out the moves of the units this machine has.
+    moves: JoinHandle<()>,
     /// Logs the restarts of stateful units and tells the mainframe.
     restarts: JoinHandle<()>,
 }
@@ -191,13 +194,14 @@ impl Machine {
         }
     }
 
-    /// Stops the ingress, which closes every app's port, the reconciler of units, the leader
-    /// duties and the report of unit restarts, closes the listener with every connection, and
-    /// stops consensus.
+    /// Stops the ingress, which closes every app's port, the reconciler of units, the carrying
+    /// out of moves, the leader duties and the report of unit restarts, closes the listener with
+    /// every connection, and stops consensus.
     pub async fn stop(self) {
         for (task, handle) in [
             ("ingress", self.ingress),
             ("reconciler", self.reconciler),
+            ("moves", self.moves),
             ("leader duties", self.duties),
             ("unit restarts", self.restarts),
         ] {
@@ -265,6 +269,19 @@ impl Prepared {
         let name = HeaderValue::from_str(&info.name)
             .map_err(|_| ConfigError::Details(InvalidInfo::Name))?;
         let (local, reconciler) = Local::new(node, Arc::clone(&units), consensus.state());
+        let handover = Arc::new(Handover::new(
+            node,
+            Arc::clone(&units),
+            consensus.state(),
+            local.clone(),
+        ));
+        let source = Arc::new(moves::Source {
+            node,
+            consensus: Arc::clone(&consensus),
+            peers: Arc::clone(&peers),
+            units: Arc::clone(&units),
+            local: local.clone(),
+        });
         let ingress = Arc::new(Ingress::new(
             node,
             name,
@@ -279,7 +296,7 @@ impl Prepared {
         let listen_ip = bound.address().ip();
         let table = RouteTable {
             routes: vec![ingress.route()],
-            services: services(&consensus),
+            services: services(&consensus, handover),
         };
         let listener = bound.serve(&identity, table)?;
 
@@ -312,11 +329,12 @@ impl Prepared {
         // 6. The leader duties, which act only while this machine leads.
         let duties = tokio::spawn(leader::run(Arc::clone(&consensus), node));
 
-        // 7. The reconciler, which loads and unloads the units placed here; the ingress, a
-        //    listener on every app's port, whose requests are answered here or passed to the
-        //    machine that has the unit; and the task that logs every restart of a stateful unit
-        //    and tells the mainframe.
+        // 7. The reconciler, which loads and unloads the units placed here; the carrying out of
+        //    the moves of those units; the ingress, a listener on every app's port, whose
+        //    requests are answered here or passed to the machine that has the unit; and the task
+        //    that logs every restart of a stateful unit and tells the mainframe.
         let reconciler = tokio::spawn(reconciler.run());
+        let moves = tokio::spawn(moves::run(source));
         let restarts = tokio::spawn(ingress::report_restarts(Arc::clone(&ingress), restarts));
         let ingress = tokio::spawn(ingress::run(ingress, listen_ip));
 
@@ -329,14 +347,15 @@ impl Prepared {
             duties,
             ingress,
             reconciler,
+            moves,
             restarts,
         })
     }
 }
 
-/// The gRPC services a machine serves: [`Consensus::services`] for machines, `JoinService`, whose
-/// one method is open to anyone, and `OperatorService` for operators.
-fn services(consensus: &Arc<Consensus>) -> Services {
+/// The gRPC services a machine serves: [`Consensus::services`] and `UnitService` for machines,
+/// `JoinService`, whose one method is open to anyone, and `OperatorService` for operators.
+fn services(consensus: &Arc<Consensus>, handover: Arc<Handover>) -> Services {
     let admissions = Arc::new(join::Admissions {
         consensus: Arc::clone(consensus),
     });
@@ -345,6 +364,7 @@ fn services(consensus: &Arc<Consensus>) -> Services {
     });
     consensus
         .services()
+        .add(handover, &unit_service::METHODS)
         .add(admissions, &[join::METHOD])
         .add(operations, &operator::METHODS)
 }
@@ -363,6 +383,7 @@ mod tests {
     use crate::ingress::Ingress;
     use crate::local::Local;
     use crate::transport::{Access, Peers};
+    use crate::unit_service::Handover;
 
     /// The security rule, on the real table: `JoinService/Join` is the only entry open to anyone,
     /// every `OperatorService` method is for operators, and every other entry, `/unit/` and the
@@ -394,6 +415,12 @@ mod tests {
         );
         let units = Arc::new(Units::start().expect("units"));
         let (local, _reconciler) = Local::new(1, Arc::clone(&units), consensus.state());
+        let handover = Arc::new(Handover::new(
+            1,
+            Arc::clone(&units),
+            consensus.state(),
+            local.clone(),
+        ));
         let ingress = Arc::new(Ingress::new(
             1,
             HeaderValue::from_static("one"),
@@ -409,8 +436,8 @@ mod tests {
             ("/unit/", Access::MachineOnly)
         );
 
-        let services = services(&consensus);
-        assert_eq!(services.methods.len(), 10);
+        let services = services(&consensus, handover);
+        assert_eq!(services.methods.len(), 13);
         for method in &services.methods {
             let path = method.path;
             let expected = if path == "/bigiron.v1.JoinService/Join" {
@@ -418,7 +445,11 @@ mod tests {
             } else if path.starts_with("/bigiron.v1.OperatorService/") {
                 Access::OperatorOnly
             } else {
-                assert!(path.starts_with("/bigiron.v1.ConsensusService/"), "{path}");
+                assert!(
+                    path.starts_with("/bigiron.v1.ConsensusService/")
+                        || path.starts_with("/bigiron.v1.UnitService/"),
+                    "{path}"
+                );
                 Access::MachineOnly
             };
             assert_eq!(method.access, expected, "{path}");
@@ -436,10 +467,16 @@ mod tests {
             limit("/bigiron.v1.OperatorService/Deploy"),
             Some(17 * 1024 * 1024)
         );
-        for method in ["GetStatus", "Commission", "Decommission"] {
+        for method in ["GetStatus", "Commission", "Decommission", "Move"] {
             let path = format!("/bigiron.v1.OperatorService/{method}");
             assert_eq!(limit(&path), Some(64 * 1024), "{path}");
         }
+
+        assert_eq!(limit("/bigiron.v1.UnitService/Prepare"), Some(64 * 1024));
+        assert_eq!(
+            limit("/bigiron.v1.UnitService/Receive"),
+            Some(96 * 1024 * 1024)
+        );
 
         consensus.stop().await;
     }

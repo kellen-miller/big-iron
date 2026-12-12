@@ -1,22 +1,28 @@
 //! Leader duties: one loop that, while this machine is the leader, carries out what the
 //! mainframe's policies decide. The policies live in `big_iron_mainframe`; this loop only acts on
-//! them. On each wake it detects failed machines, changes the membership, and places units, in
-//! that order. Later slices add their steps to the same loop.
+//! them. On each wake it detects failed machines, changes the membership, places units, and aborts
+//! moves that took too long, in that order. Later slices add their steps to the same loop.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_mainframe::{
-    Command, MembershipChange, NodeId, Outcome, State, next_change, placement, suspects,
+    Command, MembershipChange, MoveFailure, NodeId, Outcome, State, next_change, placement,
+    suspects,
 };
 
 use crate::consensus::{Consensus, ConsensusError};
+use crate::join::unix_now;
 
 /// The loop wakes at least this often, as well as whenever the replicated state changes.
 const WAKE_EVERY: Duration = Duration::from_secs(1);
 /// How long one membership call or proposal may take before the loop gives up on it.
 const CALL_LIMIT: Duration = Duration::from_secs(5);
+/// How long a move may be in progress, by the leader's clock, before the leader aborts it. A
+/// machine that carries a move out gives up long before, so this ends only a move whose machine
+/// is gone or cannot propose.
+const MOVE_LIMIT: Duration = Duration::from_secs(120);
 
 /// Runs the leader duties of machine `node` until the consensus stops. Every command goes through
 /// [`Consensus::propose`] or a membership call that works only on the leader, so a machine that
@@ -32,7 +38,13 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
                 .is_continue()
         {
             change_membership(&consensus, node, &state).await;
-            place_unplaced_apps(&consensus, &state).await;
+            propose_each(&consensus, "placed a unit", placement::decide(&state)).await;
+            propose_each(
+                &consensus,
+                "aborted a move that took too long",
+                overdue_moves(&state),
+            )
+            .await;
         }
 
         tokio::select! {
@@ -116,27 +128,46 @@ async fn change_membership(consensus: &Consensus, node: NodeId, state: &State) {
     }
 }
 
-/// Placement: one command per unplaced app, including the apps of a machine just marked down. The
-/// state may move on while they are proposed, so a rejection is expected now and then; the next
-/// wake decides again. A failure or a proposal that runs out of time ends the step.
-async fn place_unplaced_apps(consensus: &Consensus, state: &State) {
-    for command in placement::decide(state) {
+/// Time limit of moves: an `AbortMove` for every move in progress for longer than [`MOVE_LIMIT`].
+fn overdue_moves(state: &State) -> Vec<Command> {
+    let now = unix_now();
+    state
+        .apps()
+        .filter_map(|(app, _)| {
+            let moving = state.moving(app)?;
+            (now.saturating_sub(moving.started_at) > MOVE_LIMIT.as_secs()).then(|| {
+                Command::AbortMove {
+                    app: app.clone(),
+                    id: moving.id,
+                    reason: MoveFailure::TimedOut,
+                    now,
+                }
+            })
+        })
+        .collect()
+}
+
+/// Proposes each of `commands`, which a policy decided on `what`, one at a time. The state may
+/// move on while they are proposed, so a rejection is expected now and then; the next wake decides
+/// again. A failure or a proposal that runs out of time ends the step.
+async fn propose_each(consensus: &Consensus, what: &str, commands: Vec<Command>) {
+    for command in commands {
         let description = command.to_string();
         match tokio::time::timeout(CALL_LIMIT, consensus.propose(command)).await {
-            Ok(Ok(Outcome::Applied)) => tracing::info!(%description, "placed a unit"),
+            Ok(Ok(Outcome::Applied)) => tracing::info!(%description, "{what}"),
             Ok(Ok(Outcome::Rejected { reason })) => {
-                tracing::debug!(%description, %reason, "placement rejected");
+                tracing::debug!(%description, %reason, "rejected: {what}");
             }
 
             Ok(Err(error)) => {
-                tracing::warn!(%description, %error, "placement failed; trying again");
+                tracing::warn!(%description, %error, "failed: {what}; trying again");
                 break;
             }
 
             Err(_) => {
                 tracing::warn!(
                     %description,
-                    "placement did not finish in {CALL_LIMIT:?}; trying again"
+                    "did not finish in {CALL_LIMIT:?}: {what}; trying again"
                 );
                 break;
             }

@@ -5,6 +5,7 @@ include!("bigiron.v1.state.rs");
 include!("bigiron.v1.consensus.rs");
 include!("bigiron.v1.join.rs");
 include!("bigiron.v1.operator.rs");
+include!("bigiron.v1.unit.rs");
 #[allow(
     non_camel_case_types,
     dead_code,
@@ -27,6 +28,7 @@ pub mod __buffa {
         include!("bigiron.v1.consensus.__view.rs");
         include!("bigiron.v1.join.__view.rs");
         include!("bigiron.v1.operator.__view.rs");
+        include!("bigiron.v1.unit.__view.rs");
         pub mod oneof {
             #[allow(unused_imports)]
             use super::*;
@@ -379,3 +381,27 @@ pub use self::__buffa::view::DecommissionRequestOwnedView;
 pub use self::__buffa::view::DecommissionResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::DecommissionResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveResponseOwnedView;

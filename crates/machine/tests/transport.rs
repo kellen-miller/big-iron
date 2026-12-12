@@ -18,7 +18,7 @@ use big_iron_identity::{Authority, Identity, PendingIdentity, Role, SERVER_NAME,
 use big_iron_proto::connect::bigiron::v1::OperatorService;
 use big_iron_proto::generated::bigiron::v1::{
     CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
-    DeployRequest, DeployResponse, GetStatusRequest, GetStatusResponse,
+    DeployRequest, DeployResponse, GetStatusRequest, GetStatusResponse, MoveRequest, MoveResponse,
 };
 use buffa::Message as _;
 use connectrpc::{Encodable, RequestContext, Response, ServiceRequest, ServiceResult};
@@ -363,6 +363,15 @@ impl OperatorService for Counting {
     ) -> ServiceResult<impl Encodable<DecommissionResponse> + Send + use<'a>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Response::ok(DecommissionResponse::default())
+    }
+
+    async fn r#move<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, MoveRequest>,
+    ) -> ServiceResult<impl Encodable<MoveResponse> + Send + use<'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Response::ok(MoveResponse::default())
     }
 }
 

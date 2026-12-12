@@ -90,6 +90,14 @@ impl OperatorService for StandInStatus {
     ) -> ServiceResult<impl Encodable<proto::DecommissionResponse> + Send + use<'a>> {
         Err::<Response<proto::DecommissionResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
     }
+
+    async fn r#move<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::MoveRequest>,
+    ) -> ServiceResult<impl Encodable<proto::MoveResponse> + Send + use<'a>> {
+        Err::<Response<proto::MoveResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
+    }
 }
 
 /// A stand-in for a machine of the mainframe of `authority`, on loopback: it answers

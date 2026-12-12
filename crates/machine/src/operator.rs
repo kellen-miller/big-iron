@@ -1,7 +1,8 @@
 //! The operator's gRPC `OperatorService`: the mainframe's status, commissioning a join code,
-//! deploying an app, and decommissioning a machine. Any machine answers it; a command goes to the
-//! leader through [`Consensus::propose_through_leader`], because the operator may not be able to
-//! reach the leader's own address. A command's outcome, applied or rejected, is the answer.
+//! deploying an app, decommissioning a machine, and beginning a move. Any machine answers it; a
+//! command goes to the leader through [`Consensus::propose_through_leader`], because the operator
+//! may not be able to reach the leader's own address. A command's outcome, applied or rejected,
+//! is the answer.
 //!
 //! A request converts with the `From` impls of `big_iron_mainframe` and is then checked here:
 //! one that does not convert or breaks a rule is refused with `InvalidArgument`, a decommission of
@@ -10,6 +11,7 @@
 //! formatted or logged.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use big_iron_identity::{IdentityError, JoinCode};
 use big_iron_mainframe::api::{
@@ -17,10 +19,12 @@ use big_iron_mainframe::api::{
 };
 use big_iron_mainframe::{
     AppName, COMPONENT_LIMIT, Command, InvalidAppName, MachineStatus, NodeId, Outcome,
+    STALE_MOVE_ID, State,
 };
 use big_iron_proto::connect::bigiron::v1::{
     OPERATOR_SERVICE_COMMISSION_SPEC, OPERATOR_SERVICE_DECOMMISSION_SPEC,
-    OPERATOR_SERVICE_DEPLOY_SPEC, OPERATOR_SERVICE_GET_STATUS_SPEC, OperatorService,
+    OPERATOR_SERVICE_DEPLOY_SPEC, OPERATOR_SERVICE_GET_STATUS_SPEC, OPERATOR_SERVICE_MOVE_SPEC,
+    OperatorService,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
 use connectrpc::{
@@ -38,9 +42,14 @@ const DEPLOY_LIMIT: usize = 17 * 1024 * 1024;
 const COMPONENT_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
 /// How long a commission lasts: 15 minutes.
 const COMMISSION_LIFETIME: u64 = 15 * 60;
+/// How many times `Move` proposes a move that was rejected for an id that is not the next one.
+const MOVE_ATTEMPTS: usize = 5;
+/// How long `Move` waits for this machine's state to change, after a stale id, before it reads the
+/// state again.
+const STATE_WAIT: Duration = Duration::from_secs(2);
 
 /// The methods of `OperatorService`, all for operators only.
-pub(crate) const METHODS: [GrpcMethod; 4] = [
+pub(crate) const METHODS: [GrpcMethod; 5] = [
     GrpcMethod::new(
         OPERATOR_SERVICE_GET_STATUS_SPEC.procedure,
         Access::OperatorOnly,
@@ -58,6 +67,11 @@ pub(crate) const METHODS: [GrpcMethod; 4] = [
     ),
     GrpcMethod::new(
         OPERATOR_SERVICE_DECOMMISSION_SPEC.procedure,
+        Access::OperatorOnly,
+        DEFAULT_MESSAGE_LIMIT,
+    ),
+    GrpcMethod::new(
+        OPERATOR_SERVICE_MOVE_SPEC.procedure,
         Access::OperatorOnly,
         DEFAULT_MESSAGE_LIMIT,
     ),
@@ -214,5 +228,82 @@ impl OperatorService for Operations {
             },
         };
         Response::ok(proto::DecommissionResponse::from(outcome))
+    }
+
+    /// Begins moving an app's unit to the one machine that is up with the name given. The move
+    /// takes the id this machine's state says is next. When the leader's state is ahead, so the
+    /// id is stale, it waits for a newer state and tries again, at most [`MOVE_ATTEMPTS`] times
+    /// in all. The answer is the outcome and, when applied, the move's id: the unit moves after
+    /// the answer, by the machine that has it.
+    async fn r#move<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, proto::MoveRequest>,
+    ) -> ServiceResult<impl Encodable<proto::MoveResponse> + Send + use<'a>> {
+        let app: AppName = request
+            .app
+            .parse()
+            .map_err(|error: InvalidAppName| ConnectError::invalid_argument(error.to_string()))?;
+        let mut states = self.consensus.state();
+        let to = up_machine(&states.borrow(), request.machine)?;
+        let mut outcome = Outcome::Rejected {
+            reason: STALE_MOVE_ID.to_owned(),
+        };
+        for _ in 0..MOVE_ATTEMPTS {
+            let id = states.borrow_and_update().next_move_id();
+            let begin = Command::BeginMove {
+                id,
+                app: app.clone(),
+                to,
+                now: unix_now(),
+            };
+            outcome = self
+                .consensus
+                .propose_through_leader(begin)
+                .await
+                .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+            match &outcome {
+                Outcome::Applied => {
+                    return Response::ok(proto::MoveResponse {
+                        outcome: proto::Outcome::from(outcome).into(),
+                        move_id: Some(id),
+                        ..Default::default()
+                    });
+                }
+
+                Outcome::Rejected { reason } if reason.starts_with(STALE_MOVE_ID) => {
+                    // The proposal was applied somewhere ahead of this machine's copy of the state.
+                    if let Ok(Err(_)) = tokio::time::timeout(STATE_WAIT, states.changed()).await {
+                        return Err(ConnectError::unavailable("this machine is stopping"));
+                    }
+                }
+
+                Outcome::Rejected { .. } => break,
+            }
+        }
+
+        Response::ok(proto::MoveResponse {
+            outcome: proto::Outcome::from(outcome).into(),
+            ..Default::default()
+        })
+    }
+}
+
+/// The node of the one machine named `name` that is up. A machine started again joins under a new
+/// node id, so a name can belong to machines that are down as well as to the one that is up.
+fn up_machine(state: &State, name: &str) -> Result<NodeId, ConnectError> {
+    let up: Vec<NodeId> = state
+        .machines()
+        .filter(|(_, record)| record.info.name == name && record.status == MachineStatus::Up)
+        .map(|(node, _)| node)
+        .collect();
+    match up[..] {
+        [node] => Ok(node),
+        [] => Err(ConnectError::not_found(format!(
+            "there is no machine named {name} that is up"
+        ))),
+        _ => Err(ConnectError::failed_precondition(format!(
+            "more than one machine that is up is named {name}"
+        ))),
     }
 }

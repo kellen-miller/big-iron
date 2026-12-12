@@ -8,10 +8,9 @@ mod app_reply;
 mod app_requests;
 mod command_line;
 mod formation;
+mod guests;
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use app_requests::{get, wait_for, wait_ok};
@@ -19,7 +18,8 @@ use bi::Operator;
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{AppStatusLine, RestartReason, UnitRestart};
 use command_line::bi;
-use formation::{TestResult, build_component, form, free_port, hello_component, wait_status};
+use formation::{TestResult, form, free_port, hello_component, wait_status};
+use guests::guests;
 use hyper::StatusCode;
 use serde_json::Value;
 
@@ -28,34 +28,6 @@ const PLACED_WITHIN: Duration = Duration::from_secs(30);
 /// How long a restart may take to show in the status: the unit's machine tells the leader as soon
 /// as it sees the restart.
 const SHOWN_WITHIN: Duration = Duration::from_secs(10);
-/// The Rust target of components that keep state: WASI 0.3.
-const STATEFUL_TARGET: &str = "wasm32-wasip3";
-
-/// The components of the guests that keep state, built once per test run.
-struct Guests {
-    /// The demo app that counts across requests.
-    counter: PathBuf,
-    /// The guest of the units tests that counts, and crashes on request.
-    stateful: PathBuf,
-}
-
-fn guests() -> TestResult<&'static Guests> {
-    static BUILT: OnceLock<Result<Guests, String>> = OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            Ok(Guests {
-                counter: build_component("apps/counter", "counter", STATEFUL_TARGET)?,
-                stateful: build_component(
-                    "crates/units/tests/guests/stateful",
-                    "stateful",
-                    STATEFUL_TARGET,
-                )?,
-            })
-        })
-        .as_ref()
-        .map_err(|error| error.clone().into())
-}
-
 /// The address of an app's port on the first machine's computer.
 fn entrance(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
