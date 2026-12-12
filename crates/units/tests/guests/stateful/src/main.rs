@@ -32,7 +32,8 @@ static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
 /// - `/after?ms=N` answers at once, and counts N ms later, after its body has ended.
 /// - `/linger` answers at once, and its task never ends.
 /// - `/big?mib=N` answers at once with a body of N MiB, written in chunks as its reader takes them.
-/// - `/grow?mib=N` or `/grow?kib=N` holds N more MiB or KiB.
+/// - `/grow?mib=N` or `/grow?kib=N` holds N more MiB or KiB, every byte nonzero, or with
+///   `&every=E` only every E-th byte, which leaves the memory in many small pieces.
 /// - `/pages` answers with the size of the guest's linear memory in 64 KiB pages.
 /// - `/pin` holds a `wasi:http` `Fields` handle in a static; `/usepin` uses it later.
 #[wstd::http_server]
@@ -104,7 +105,8 @@ fn holding(uri: &Uri) -> Result<String, Error> {
             let mut held = lock(&HELD);
             let bytes = usize::try_from(number(uri, "mib"))? * MIB
                 + usize::try_from(number(uri, "kib"))? * 1024;
-            held.push(vec![1; bytes]);
+            let every = usize::try_from(number(uri, "every"))?.max(1);
+            held.push((0..bytes).map(|at| u8::from(at % every == 0)).collect());
             format!("held={}\n", held.iter().map(Vec::len).sum::<usize>() / MIB)
         }
 

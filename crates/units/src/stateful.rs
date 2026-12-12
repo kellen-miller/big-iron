@@ -61,8 +61,9 @@ pub(crate) type Feed = Arc<Mutex<mpsc::UnboundedSender<(String, Restart)>>>;
 /// A stateful component compiled and linked, from which instances start.
 pub(crate) struct Build {
     pub(crate) pre: ServicePre<UnitState>,
-    /// The bytes Wizer instrumented the component from, when it did, or why it could not. A unit
-    /// whose component Wizer refused runs the original and cannot be captured.
+    /// The component a capture of an instance rewrites, which is the deployed one, when Wizer
+    /// instrumented what the instance runs, or why it could not. A unit whose component Wizer
+    /// refused runs it as it is and cannot be captured.
     pub(crate) movable: Result<Arc<[u8]>, String>,
 }
 
@@ -99,6 +100,10 @@ struct CaptureOrder {
     instance: u64,
     /// When the caller's patience runs out, which bounds the wait for an idle store.
     deadline: Instant,
+    /// The machine's one capture at a time, held until the order is dropped: a caller that gives
+    /// up while Wizer runs does not let a second one run beside it.
+    _alone: OwnedSemaphorePermit,
+    /// Closed when the caller gives up.
     reply: oneshot::Sender<Result<Vec<u8>, CaptureError>>,
 }
 
@@ -256,14 +261,19 @@ impl Unit {
 
     /// Captures the instance, which the driver does once its store is idle, waiting for that
     /// until `deadline`. The caller holds every turn, so no request is in flight and nothing new
-    /// starts.
-    pub(crate) async fn capture(&self, deadline: Instant) -> Result<Vec<u8>, CaptureError> {
+    /// starts, and `alone`, the machine's permit to run Wizer.
+    pub(crate) async fn capture(
+        &self,
+        deadline: Instant,
+        alone: OwnedSemaphorePermit,
+    ) -> Result<Vec<u8>, CaptureError> {
         self.refuse_if_dead()
             .map_err(|error| CaptureError::Host(error.to_string()))?;
         let (reply, captured) = oneshot::channel();
         let order = CaptureOrder {
             instance: self.started.load(Ordering::SeqCst),
             deadline,
+            _alone: alone,
             reply,
         };
         // The queue is closed only when the unit cannot start again.

@@ -71,6 +71,8 @@ wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features =
 # Freezes a running component into a new component with its memory and globals baked in, which is
 # how a stateful unit moves between machines.
 wasmtime-wizer = { version = "=51.0.1", features = ["wasmtime", "component-model"] }
+# The version Wizer parses with; the units tests read snapshots with it.
+wasmparser = { version = "0.263", default-features = false }
 x509-parser = "0.18"
 
 # Mirrors research/experiments/ci-policy/lints.toml so plain `cargo clippy`

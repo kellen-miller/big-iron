@@ -7,8 +7,10 @@
 //! [`ADMIT_LIMIT`](crate::ADMIT_LIMIT) and fail with [`UnitError::Gone`] when the unit is
 //! unloaded. A stateless unit has no state, so its snapshot is the header alone. A stateful unit's
 //! snapshot holds a new component with the memory and mutable globals of its instance baked in as
-//! data, made by Wizer from the instrumented component the unit runs. That component can be
-//! instrumented and captured again.
+//! data, made by Wizer. A restored unit runs that component, instrumented again, and can be captured
+//! again. Every capture rewrites the component the unit was deployed from, never an earlier
+//! snapshot: a rewrite keeps the data segments of its input and adds more, and a module may hold
+//! only so many, so rewriting snapshots would in time make a unit that moved often unloadable.
 //!
 //! What a snapshot cannot hold is a handle to a resource of the host: a guest that keeps one in a
 //! static would trap using it after a restore. The host's resource table has an entry for each
@@ -24,7 +26,8 @@ use wasmtime::Store;
 use wasmtime::component::Instance;
 use wasmtime_wizer::{WasmtimeWizerComponent, Wizer};
 
-use crate::{Kind, UnitError, UnitKind, UnitState, Units};
+use crate::runs::{BoundedReads, MAX_RUNS};
+use crate::{Compiled, Kind, UnitError, UnitKind, UnitState, Units};
 
 /// What every snapshot starts with.
 const MAGIC: [u8; 8] = *b"BIGIRSNP";
@@ -38,14 +41,14 @@ const WASMTIME_VERSION: &str = "51.0.1";
 
 /// Bytes in one WebAssembly page.
 const PAGE: usize = 64 * 1024;
-/// How many times Wizer calls the accessor of each memory in one capture, with a margin.
+/// How many times Wizer calls the accessor of each memory in one capture, at most.
 ///
-/// In 51.0.1 it is once: `snapshot_component` visits every instantiated module once
-/// (`component/snapshot.rs`) and reads each of its defined memories once (`snapshot_memories` in
-/// `snapshot.rs`). Each call grows the memory by one page of its own size, which is 64 KiB, or 8
-/// bytes for a memory of one-byte pages (`component/instrument.rs`), and traps if the growth fails;
-/// the adapter then panics (`component/wasmtime.rs`). Counting two calls of a whole page each
-/// leaves a margin of one call and a page, in case a later Wizer reads a memory again.
+/// In 51.0.1 it is twice (`snapshot_memories` in `snapshot.rs`): once to find the runs of nonzero
+/// bytes and, when the module has any, once more to copy them. Each call grows the memory by one
+/// page of its own size, which is 64 KiB, or 8 bytes for a memory of one-byte pages
+/// (`component/instrument.rs`), and traps if the growth fails; the adapter then panics
+/// (`component/wasmtime.rs`). So this is exactly what a capture takes, with nothing to spare: a
+/// later Wizer that reads a memory once more has to raise it.
 const ACCESSOR_CALLS: usize = 2;
 
 /// Why a snapshot could not be read from bytes.
@@ -69,14 +72,24 @@ pub enum SnapshotError {
     /// The Wasmtime version in the header is not text.
     #[error("the snapshot's Wasmtime version is not text")]
     BadVersion,
+    /// The snapshot is of a stateless unit and carries a component, which it has no use for.
+    #[error("the snapshot of a stateless unit carries a component")]
+    StatelessWithComponent,
+    /// The snapshot is of a stateful unit and carries no component to restore it from.
+    #[error("the snapshot of a stateful unit carries no component")]
+    StatefulWithoutComponent,
 }
 
 /// Why a unit could not be captured.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CaptureError {
-    /// A request was still in flight when the patience ran out. The unit serves again.
-    #[error("a request was still in flight when the patience ran out")]
+    /// The patience ran out while a request or a guest task was still in flight, or another
+    /// capture was still running.
+    #[error("the unit or the machine was still busy when the patience ran out")]
     Busy,
+    /// The unit is frozen already, by an earlier capture or a restore. It stays frozen.
+    #[error("the unit is already frozen")]
+    Frozen,
     /// The guest holds a handle to a resource of the host, which a snapshot cannot carry.
     #[error("the guest holds a handle to a resource of the host, which a snapshot cannot carry")]
     HoldsHandles,
@@ -196,8 +209,7 @@ impl Snapshot {
         let digest = take_array(&mut input)?;
         let version_len = usize::from(u16::from_be_bytes(take_array(&mut input)?));
         let wasmtime = std::str::from_utf8(take(&mut input, version_len)?)
-            .map_err(|_| SnapshotError::BadVersion)?
-            .to_owned();
+            .map_err(|_| SnapshotError::BadVersion)?;
         let kind = match take_array::<1>(&mut input)?[0] {
             0 => UnitKind::Stateless,
             1 => UnitKind::Stateful,
@@ -205,6 +217,12 @@ impl Snapshot {
         };
         let component_len = u64::from_be_bytes(take_array(&mut input)?);
         let component_len = usize::try_from(component_len).map_err(|_| SnapshotError::Truncated)?;
+        match (kind, component_len) {
+            (UnitKind::Stateless, 1..) => return Err(SnapshotError::StatelessWithComponent),
+            (UnitKind::Stateful, 0) => return Err(SnapshotError::StatefulWithoutComponent),
+            _ => {}
+        }
+
         let component = take(&mut input, component_len)?;
         if !input.is_empty() {
             return Err(SnapshotError::Trailing);
@@ -212,7 +230,7 @@ impl Snapshot {
 
         Ok(Snapshot {
             digest,
-            wasmtime,
+            wasmtime: wasmtime.to_owned(),
             kind,
             component: Arc::from(component),
         })
@@ -241,62 +259,69 @@ impl Units {
     /// Freezes the unit loaded under `app` and captures it. The requests that have a turn finish,
     /// [`Units::admit`] waits, and once nothing is in flight, that is, the guest's work on every
     /// request has ended, including what a guest does after it has answered, and its store has no
-    /// guest task left, the unit is checked and captured. Waits at most `patience` for all that.
+    /// guest task left, the unit is checked and captured.
+    ///
+    /// `patience` counts from this call and bounds all the waiting together: for another capture
+    /// of this unit, for the requests in flight, for another capture on this machine (capturing
+    /// takes the host many times the memory it reads, so one runs at a time) and for the store to
+    /// be idle. The capture itself takes what it takes.
     ///
     /// The unit stays frozen when this succeeds: [`Units::resume`] lets it serve again, and
-    /// [`Units::unload`] fails the requests that wait. Any failure leaves the unit as it was,
-    /// serving, with its state intact, except that a unit that was already frozen stays frozen.
-    /// A caller that drops this future leaves the unit frozen; resume it.
+    /// [`Units::unload`] fails the requests that wait. Any failure, and dropping this future,
+    /// leaves the unit as it was: serving, with its state intact, or frozen if it was frozen
+    /// already. A capture that Wizer has begun when the future is dropped still runs to its end,
+    /// and a stateful unit answers again after it.
     ///
-    /// A stateful unit is captured only if it is movable (Wizer accepted its component), its
-    /// guest holds no handle to a resource of the host, and every memory has room for what
-    /// capturing it takes: Wizer grows each memory by a page, and a growth that fails kills the
-    /// instance. Those pages stay, so every capture of an instance that goes on serving leaves
-    /// each of its memories a page larger.
+    /// A stateful unit is captured only if it is movable (Wizer accepted its component, and its
+    /// memory is not in too many small pieces), its guest holds no handle to a resource of the
+    /// host, and every memory has room for what capturing it takes: Wizer reads each memory
+    /// twice, each read grows it by a page, and a growth that fails kills the instance. So each
+    /// memory needs room for two pages, within its own maximum and, all together, within the
+    /// unit's limit. The pages stay: every capture of an instance that goes on serving leaves
+    /// each of its memories two pages larger. A snapshot does not carry them.
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureError::NotLoaded`] if nothing is loaded under `app`,
-    /// [`CaptureError::Busy`] if a request or a guest task outlasts `patience`,
-    /// [`CaptureError::NotMovable`], [`CaptureError::HoldsHandles`] or [`CaptureError::Full`] if
-    /// a check refuses, and [`CaptureError::Host`] if the capture itself fails or the unit could
-    /// not start again after a restart; if the capture takes the instance down, the unit's
-    /// supervisor starts a fresh one.
+    /// Returns [`CaptureError::NotLoaded`] if nothing is loaded under `app` or the unit leaves
+    /// while this waits, [`CaptureError::Frozen`] if the unit is frozen already,
+    /// [`CaptureError::Busy`] if a wait outlasts `patience`, [`CaptureError::NotMovable`],
+    /// [`CaptureError::HoldsHandles`] or [`CaptureError::Full`] if a check refuses, and
+    /// [`CaptureError::Host`] if the capture itself fails or the unit could not start again after
+    /// a restart; if the capture takes the instance down, the unit's supervisor starts a fresh
+    /// one.
     pub async fn capture(&self, app: &str, patience: Duration) -> Result<Snapshot, CaptureError> {
         let deadline = Instant::now() + patience;
         let loaded = self.find(app).ok_or(CaptureError::NotLoaded)?;
-        let mut frozen = loaded.frozen.lock().await;
-        let was_frozen = frozen.is_some();
-        if !was_frozen {
-            let (turns, count) = loaded.kind.turns();
-            let every_turn =
-                tokio::time::timeout_at(deadline, Arc::clone(turns).acquire_many_owned(count))
-                    .await
-                    .map_err(|_| CaptureError::Busy)?
-                    .map_err(|error| CaptureError::Host(error.to_string()))?;
-            *frozen = Some(every_turn);
+        let mut frozen = loaded.within(deadline, loaded.frozen.lock()).await?;
+        if frozen.is_some() {
+            return Err(CaptureError::Frozen);
         }
 
+        // The turns are this future's until the capture has succeeded, so that an error or a
+        // caller that gives up hands them back.
+        let (turns, count) = loaded.kind.turns();
+        let every_turn = loaded
+            .within(deadline, Arc::clone(turns).acquire_many_owned(count))
+            .await?
+            .map_err(|error| CaptureError::Host(error.to_string()))?;
         let component = match &loaded.kind {
-            Kind::Stateless(_) => Ok(Vec::new()),
-            Kind::Stateful(unit) => unit.capture(deadline).await,
-        };
-        match component {
-            Ok(component) => Ok(Snapshot {
-                digest: loaded.digest,
-                wasmtime: WASMTIME_VERSION.to_owned(),
-                kind: loaded.kind.unit_kind(),
-                component: component.into(),
-            }),
-
-            Err(error) => {
-                if !was_frozen {
-                    *frozen = None;
-                }
-
-                Err(error)
+            Kind::Stateless(_) => Vec::new(),
+            Kind::Stateful(unit) => {
+                let alone = loaded
+                    .within(deadline, Arc::clone(&self.capturing).acquire_owned())
+                    .await?
+                    .map_err(|error| CaptureError::Host(error.to_string()))?;
+                unit.capture(deadline, alone).await?
             }
-        }
+        };
+        *frozen = Some(every_turn);
+
+        Ok(Snapshot {
+            digest: loaded.digest,
+            wasmtime: WASMTIME_VERSION.to_owned(),
+            kind: loaded.kind.unit_kind(),
+            component: component.into(),
+        })
     }
 
     /// Lets a frozen unit serve again: the requests that wait for a turn get one. Does nothing
@@ -332,6 +357,10 @@ impl Units {
         snapshot: &Snapshot,
         component: &[u8],
     ) -> Result<UnitKind, RestoreError> {
+        // This establishes which deployment the snapshot says it is of, not that its component was
+        // made from that deployment: the header is the sender's word. The code is trusted because
+        // only the machine the app is placed on can send a snapshot, and that machine already
+        // runs the app and answers for it.
         let digest: [u8; 32] = Sha256::digest(component).into();
         if digest != snapshot.digest {
             return Err(RestoreError::WrongComponent);
@@ -352,9 +381,18 @@ impl Units {
             UnitKind::Stateless => &deployed,
             UnitKind::Stateful => &snapshot.component,
         };
-        let compiled = crate::compile_blocking(&self.engine, &self.linker, compiling).await?;
+        let mut compiled = crate::compile_blocking(&self.engine, &self.linker, compiling).await?;
         if compiled.kind() != snapshot.kind {
             return Err(RestoreError::WrongComponent);
+        }
+
+        // The next capture rewrites the deployed component, not this snapshot of it. The two
+        // differ only in the data and the initial values of their modules, so the instance that
+        // runs has the accessors Wizer expects of the deployed component.
+        if let Compiled::Stateful(build) = &mut compiled
+            && let Ok(basis) = &mut build.movable
+        {
+            *basis = Arc::clone(&deployed);
         }
 
         let (loaded, kind) = self
@@ -383,15 +421,15 @@ impl Units {
 ///
 /// The store must be idle: Wizer reads the state through calls into the guest, which would run
 /// any guest task left in it, so a capture beside one could miss its change or tear it. The
-/// driver calls this only once Wasmtime reports no guest task left. `movable` holds the bytes the
-/// instance's component was instrumented from, or why it was not.
+/// driver calls this only once Wasmtime reports no guest task left. `movable` holds the component
+/// the capture rewrites, or why the instance cannot be captured.
 pub(crate) async fn capture_instance(
     store: &mut Store<UnitState>,
     instance: Instance,
     movable: &Result<Arc<[u8]>, String>,
     handles: usize,
 ) -> Result<Vec<u8>, CaptureError> {
-    let instrumented_from = movable
+    let basis = movable
         .as_ref()
         .map_err(|reason| CaptureError::NotMovable(reason.clone()))?;
     if store.data().table.len() != handles {
@@ -406,12 +444,21 @@ pub(crate) async fn capture_instance(
     // instance runs; it borrows the bytes, which is why it is made again rather than kept.
     let wizer = Wizer::new();
     let (context, _) = wizer
-        .instrument_component(instrumented_from)
+        .instrument_component(basis)
         .map_err(|error| CaptureError::Host(format!("{error:#}")))?;
-    wizer
-        .snapshot_component(&context, &mut WasmtimeWizerComponent { store, instance })
+    let mut reads = BoundedReads::new(WasmtimeWizerComponent { store, instance });
+    let component = wizer
+        .snapshot_component(&context, &mut reads)
         .await
-        .map_err(|error| CaptureError::Host(format!("{error:#}")))
+        .map_err(|error| CaptureError::Host(format!("{error:#}")))?;
+    if reads.refused() {
+        return Err(CaptureError::NotMovable(format!(
+            "its memory holds more than {MAX_RUNS} separate runs of nonzero bytes, which would \
+             take too much of the machine's memory to capture"
+        )));
+    }
+
+    Ok(component)
 }
 
 #[cfg(test)]

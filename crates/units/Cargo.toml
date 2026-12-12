@@ -21,6 +21,7 @@ wasmtime-wizer.workspace = true
 
 [dev-dependencies]
 http-body-util = { workspace = true, features = ["channel"] }
+wasmparser.workspace = true
 
 [lints]
 workspace = true
