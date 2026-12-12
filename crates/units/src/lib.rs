@@ -10,8 +10,9 @@
 //!   [`UNIT_MEMORY`] bytes of linear memory.
 //! - A WASI 0.3 component (`wasi:http/handler@0.3`) is stateful. It is one instance that lives
 //!   across requests and serves up to [`STATEFUL_TURNS`] of them at once, with [`STATEFUL_MEMORY`]
-//!   bytes for its state and everything in flight together. A supervisor starts a fresh instance
-//!   when it traps, runs out of memory or gets stuck; its state is lost.
+//!   bytes for its state and everything in flight together. A request keeps its turn until the
+//!   guest's task for it has exited, which can be after the guest has answered. A supervisor
+//!   starts a fresh instance when it traps, runs out of memory or gets stuck; its state is lost.
 //!
 //! A request is served in two steps. [`Units::admit`] waits at most [`ADMIT_LIMIT`] for a turn and
 //! [`Turn::handle`] runs the request, which has [`UNIT_DEADLINE`] from the turn to be answered. The
@@ -67,7 +68,8 @@ pub const ADMIT_LIMIT: Duration = Duration::from_secs(25);
 /// cannot cancel a guest task.
 pub const UNIT_DEADLINE: Duration = Duration::from_secs(30);
 /// How long a stateful unit may go on with a request after its [`UNIT_DEADLINE`] before the unit
-/// is restarted.
+/// is restarted, whether its guest has not answered yet or has answered and is still working on
+/// it.
 pub const STUCK_GRACE: Duration = Duration::from_secs(30);
 /// How often the ticker thread bumps the engine's epoch. A running guest yields on every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
@@ -136,8 +138,9 @@ pub enum RestartReason {
     /// The guest was refused memory beyond [`STATEFUL_MEMORY`], which kills it. The requests in
     /// flight failed with [`UnitError::Trapped`].
     OutOfMemory,
-    /// A request was still in flight [`STUCK_GRACE`] after its deadline. The requests in flight
-    /// failed with [`UnitError::Restarted`].
+    /// A request was still in flight [`STUCK_GRACE`] after its deadline: its guest had not
+    /// answered, or had answered and not finished. The requests in flight failed with
+    /// [`UnitError::Restarted`].
     Stuck,
 }
 

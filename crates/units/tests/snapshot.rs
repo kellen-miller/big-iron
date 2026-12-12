@@ -210,7 +210,7 @@ async fn unloading_a_frozen_unit_fails_the_requests_waiting_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn capture_waits_for_work_that_outlives_its_caller() {
+async fn capture_waits_for_work_that_outlives_its_caller_or_its_answer() {
     let units = started(STATEFUL).await;
     // The caller gives up after 100 ms, while the guest takes 600 ms to count.
     let call = send(&units, STATEFUL, get("/late?ms=600"));
@@ -219,6 +219,8 @@ async fn capture_waits_for_work_that_outlives_its_caller() {
             .await
             .is_err()
     );
+    // The answer and its body come at once; the count changes 600 ms later.
+    assert_eq!(ask(&units, STATEFUL, "/after?ms=600").await, "answered\n");
 
     let capturing = Instant::now();
     let copy = moved(&units, STATEFUL).await;
@@ -227,7 +229,61 @@ async fn capture_waits_for_work_that_outlives_its_caller() {
         waited > Duration::from_millis(300),
         "captured after {waited:?}"
     );
-    assert_eq!(ask(&copy, STATEFUL, "/peek").await, "counter=1\n");
+    assert_eq!(ask(&copy, STATEFUL, "/peek").await, "counter=2\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_after_an_answer_that_outlasts_the_patience_makes_the_capture_busy() {
+    let units = started(STATEFUL).await;
+    assert_eq!(ask(&units, STATEFUL, "/after?ms=1000").await, "answered\n");
+
+    let refused = units.capture(STATEFUL, Duration::from_millis(200)).await;
+    assert_eq!(refused.unwrap_err(), CaptureError::Busy);
+
+    // The unit serves on, and the work finishes with the state it had.
+    assert_eq!(ask(&units, STATEFUL, "/peek").await, "counter=0\n");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(ask(&units, STATEFUL, "/peek").await, "counter=1\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_that_cannot_start_again_fails_a_capture_waiting_for_it_and_later_ones() {
+    // A snapshot of the stateful guest whose header names the stateless demo app as the deployed
+    // component. It restores and serves, but cannot restart: the deployed component is not
+    // stateful.
+    let source = started(STATEFUL).await;
+    let mut bytes = source.capture(STATEFUL, PATIENCE).await.unwrap().to_bytes();
+    let hello: [u8; 32] = Sha256::digest(component(HELLO)).into();
+    bytes[12..44].copy_from_slice(&hello);
+    let snapshot = Snapshot::from_bytes(&bytes).unwrap();
+    let units = Arc::new(Units::start().unwrap());
+    units
+        .restore(STATEFUL, &snapshot, &component(HELLO))
+        .await
+        .unwrap();
+    units.resume(STATEFUL).await.unwrap();
+
+    // The capture waits for the request, which traps the instance; the restart then fails.
+    let trapping = tokio::spawn({
+        let units = Arc::clone(&units);
+        async move {
+            send(&units, STATEFUL, get("/trap?ms=300"))
+                .await
+                .map(|_| ())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let waiting = units.capture(STATEFUL, PATIENCE).await;
+    assert!(matches!(waiting, Err(CaptureError::Host(_))), "{waiting:?}");
+    assert!(matches!(
+        trapping.await.unwrap(),
+        Err(UnitError::Trapped(_))
+    ));
+
+    let later = units.capture(STATEFUL, PATIENCE).await;
+    assert!(matches!(later, Err(CaptureError::Host(_))), "{later:?}");
+    let resumed = tokio::time::timeout(Duration::from_secs(1), units.resume(STATEFUL)).await;
+    assert_eq!(resumed.unwrap(), Ok(()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

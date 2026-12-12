@@ -1,6 +1,7 @@
-//! A stateful unit with a request that waits forever, or computes forever, cannot cancel it. The
-//! caller is failed at the deadline, and the unit is restarted a grace period later. A response
-//! body nobody reads is not such a request: the unit ends it itself at the deadline. These tests
+//! A stateful unit with a request that waits forever, or computes forever, cannot cancel it, nor
+//! work its guest goes on with after answering. The caller is failed at the deadline, and the
+//! unit is restarted a grace period later. A response body nobody reads is not such a request:
+//! the unit ends it itself at the deadline. These tests
 //! wait for real: the timers they exercise are the ones a paused test clock would fake.
 
 mod guests;
@@ -8,7 +9,7 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{RestartReason, STUCK_GRACE, UNIT_DEADLINE, UnitError, Units};
+use big_iron_units::{RestartReason, STATEFUL_TURNS, STUCK_GRACE, UNIT_DEADLINE, UnitError, Units};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use tokio::time::Instant;
@@ -18,6 +19,8 @@ use guests::{component, get, send, text};
 const HANGS: &str = "hangs";
 const SPINS: &str = "spins";
 const BIG: &str = "big";
+const LINGERS: &str = "lingers";
+const LATE: &str = "late";
 const MIB: usize = 1024 * 1024;
 
 /// Sends `path` to `app`, which never answers, and returns how it ended and when.
@@ -81,6 +84,62 @@ async fn requests_that_wait_forever_or_compute_forever_get_their_unit_restarted(
     // The new instances count from the start.
     assert_eq!(ask(&units, HANGS).await, "counter=1\n");
     assert_eq!(ask(&units, SPINS).await, "counter=1\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_restarted() {
+    let units = Units::start().unwrap();
+    units.load(LINGERS, &component("stateful")).await.unwrap();
+    let mut restarts = units.restarts();
+
+    // Every turn goes to a request that is answered, with its whole body, and goes on forever.
+    let started = Instant::now();
+    for _ in 0..STATEFUL_TURNS {
+        let response = send(&units, LINGERS, get("/linger")).await.unwrap();
+        assert_eq!(text(response.into_body()).await, "answered\n");
+    }
+
+    let next = tokio::time::timeout(Duration::from_millis(500), units.admit(LINGERS)).await;
+    assert!(next.is_err(), "a request got a turn beside the work");
+
+    let (app, restart) = restarts.recv().await.unwrap();
+    assert_eq!(
+        (app.as_str(), restart.reason),
+        (LINGERS, RestartReason::Stuck)
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        (59..=75).contains(&elapsed.as_secs()),
+        "the unit was restarted after {elapsed:?}"
+    );
+    assert_eq!(ask(&units, LINGERS).await, "counter=1\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_that_answers_after_the_deadline_has_no_body_attached() {
+    let units = Units::start().unwrap();
+    units.load(LATE, &component("stateful")).await.unwrap();
+    let late = format!(
+        "/late?ms={}",
+        (UNIT_DEADLINE + Duration::from_secs(1)).as_millis()
+    );
+
+    // The request reaches the guest, and then its caller looks away until the guest has
+    // answered, after the deadline.
+    let handling = units.admit(LATE).await.unwrap().handle(get(&late));
+    tokio::pin!(handling);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut handling)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(UNIT_DEADLINE + Duration::from_secs(3)).await;
+
+    // While the caller still looks away, no body keeps the request in flight: every turn is free
+    // well before the grace period ends.
+    units.capture(LATE, Duration::from_secs(1)).await.unwrap();
+    units.resume(LATE).await.unwrap();
+    assert_eq!(handling.await.map(|_| ()), Err(UnitError::DeadlineExceeded));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
