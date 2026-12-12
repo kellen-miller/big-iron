@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod app_move;
+
 use bi::Operator;
 use big_iron_identity::{JoinAddress, JoinCode, is_operator_name};
 use big_iron_mainframe::api::MainframeStatus;
@@ -50,6 +52,9 @@ enum Command {
     /// One machine.
     #[command(subcommand)]
     Machine(MachineCommand),
+    /// One app.
+    #[command(subcommand)]
+    App(AppCommand),
     /// Deploy a WebAssembly component as an app, or replace the component of an app.
     Deploy {
         /// The app's name: lowercase letters, digits and `-`, starting with a letter.
@@ -73,6 +78,17 @@ enum MainframeCommand {
     },
     /// Print the join address a new machine is given as bi.join=.
     Address,
+}
+
+#[derive(Subcommand)]
+enum AppCommand {
+    /// Move an app's unit, with its state, to another machine, and say how that move ended.
+    Move {
+        /// The app's name.
+        app: String,
+        /// The machine to move it to.
+        machine: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -143,6 +159,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
         Command::Mainframe(command) => run_mainframe(command, &path, cli.endpoints).await?,
         Command::Machine(command) => run_machine(command, &path, cli.endpoints).await?,
+        Command::App(AppCommand::Move { app, machine }) => {
+            app_move::move_app(&load(&path, cli.endpoints)?, &app, &machine).await?;
+        }
+
         Command::Deploy { name, file, port } => {
             let component = std::fs::read(&file)
                 .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
