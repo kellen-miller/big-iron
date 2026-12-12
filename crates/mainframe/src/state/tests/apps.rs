@@ -370,3 +370,28 @@ fn a_restart_does_not_outlive_the_placement_it_belongs_to() {
     assert_eq!(state.apply(&place("a", FOUNDER)), Outcome::Applied);
     assert_eq!(state.status().apps[0].last_restart, None);
 }
+
+#[test]
+fn a_restart_note_older_than_the_one_kept_is_ignored() {
+    let mut state = mainframe();
+    assert_eq!(state.apply(&deploy("a", 8080, b"wasm")), Outcome::Applied);
+    assert_eq!(state.apply(&place("a", 20)), Outcome::Applied);
+    let running = incarnation_of(&state, "a");
+    let newer = note_restart("a", running, RestartReason::Stuck, 200);
+    assert_eq!(state.apply(&newer), Outcome::Applied);
+
+    let older = note_restart("a", running, RestartReason::Trapped, 199);
+    assert_rejected_without_change(&mut state, &older);
+
+    // Of two notes with the same time, the later arrival is kept.
+    let same_time = note_restart("a", running, RestartReason::OutOfMemory, 200);
+    assert_eq!(state.apply(&same_time), Outcome::Applied);
+    assert_eq!(
+        state.status().apps[0].last_restart,
+        Some(UnitRestart {
+            incarnation: running,
+            reason: RestartReason::OutOfMemory,
+            at: 200,
+        })
+    );
+}
