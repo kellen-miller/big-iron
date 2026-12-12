@@ -1,14 +1,17 @@
 //! The acceptance scenario, `cargo xtask acceptance`: three machines of two CPU types, attached to
 //! one hub, form one mainframe; an app is deployed and answers through every machine; a second app
 //! that keeps a count is deployed and counts through every machine, and starts again from 1 when
-//! deployed again; the machine running the first app is killed, and the first app answers again
-//! from another machine. The rig plays the
+//! deployed again; the counter is moved with its state between CPU types and back while callers
+//! keep requests in flight; the machine running the first app, with the counter moved onto it, is
+//! killed, the first app answers again from another machine and the counter starts from 1. The
+//! rig plays the
 //! operator: it runs the `bi` binary the way a person would and reads each new machine's join
 //! code off that machine's console. No secret is passed to any machine.
 
 mod bi;
 mod formation;
 mod http;
+mod movement;
 
 use std::fs;
 use std::net::SocketAddr;
@@ -43,6 +46,20 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 /// when none is.
 const RECOVERY_LIMIT_EMULATED: Duration = Duration::from_secs(180);
 const RECOVERY_LIMIT: Duration = Duration::from_secs(90);
+/// How long the callers may take to finish their next calls, which on a move includes the time the
+/// unit is frozen and moved, and the move command itself: when any machine is emulated, and when
+/// none is.
+const CALLS_LIMIT_EMULATED: Duration = Duration::from_secs(240);
+const CALLS_LIMIT: Duration = Duration::from_secs(120);
+/// How many callers keep a request in flight while the counter moves.
+const CALLERS: usize = 4;
+/// How long the counter waits, in milliseconds, before answering each caller's request.
+const CALL_MS: u64 = 200;
+/// How many calls each caller finishes before the move starts, and after it ends.
+const CALLS_BEFORE_MOVE: usize = 2;
+const CALLS_AFTER_MOVE: usize = 2;
+/// How many MiB the counter holds, which the moves must carry.
+const HELD_MIB: u64 = 16;
 /// How often the rig asks an app again while it waits for an answer.
 const ANSWER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -142,9 +159,10 @@ fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) ->
     let mut formed = form_mainframe(root, run_dir, progress)?;
     deploy_app(root, &formed, progress)?;
     counter_steps(root, &formed, progress)?;
+    movement::move_steps(&formed, progress)?;
     let killed = fail_over(&mut formed, progress)?;
 
-    // 14. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
+    // 17. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
     //     socket. With `keep`, the pass is reported first and both stay until a signal.
     if keep {
         println!("acceptance: passed");
@@ -152,7 +170,7 @@ fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) ->
     }
 
     // Not printed, so `acceptance: passed` follows the recovery time directly.
-    "14. stop the machines and the hub".clone_into(&mut progress.current);
+    "17. stop the machines and the hub".clone_into(&mut progress.current);
     drop(formed.machines);
     let socket = formed.hub.socket().to_owned();
     drop(formed.hub);
@@ -230,6 +248,7 @@ fn deploy(
     progress: &mut Progress,
 ) -> Result<String> {
     progress.step(format!("{step}. bi deploy {name}"));
+    let incarnation_before = formed.bi.status(&formed.endpoints)?.incarnation(name);
     let port = port.to_string();
     let endpoint_args: Vec<String> = formed.endpoints.iter().map(ToString::to_string).collect();
     let mut args = vec!["deploy", name, component, "--port", &port];
@@ -239,17 +258,22 @@ fn deploy(
     formed.bi.run(&args)?;
 
     progress.step(format!("{step}. wait for {name} to be placed"));
-    let status = formed.bi.poll_status(
-        &formed.endpoints,
-        &format!("placement of {name}"),
-        Instant::now(),
-        JOIN_LIMIT,
-        |status| status.placement(name).is_some(),
-    )?;
-    let placed_on = status
-        .placement(name)
-        .context("the placement vanished from the status")?
-        .to_owned();
+    // Each machine is asked by itself, so none still answers for the old unit.
+    let mut placed_on = None;
+    for endpoint in &formed.endpoints {
+        let status = formed.bi.poll_status(
+            &[*endpoint],
+            &format!("placement of {name} under a new incarnation at {endpoint}"),
+            Instant::now(),
+            JOIN_LIMIT,
+            |status| {
+                status.placement(name).is_some() && status.incarnation(name) > incarnation_before
+            },
+        )?;
+        placed_on = status.placement(name).map(str::to_owned);
+    }
+
+    let placed_on = placed_on.context("there is no machine to ask for the placement")?;
     println!("acceptance: app {name} placed on {placed_on}");
     Ok(placed_on)
 }
@@ -292,12 +316,11 @@ fn counter_steps(root: &Path, formed: &Formed, progress: &mut Progress) -> Resul
     Ok(())
 }
 
-/// Step 13, after the kill: calls the counter through the first survivor. When the counter ran on
-/// the killed machine it starts again from 1, otherwise it goes on from the count it had.
+/// Step 16, after the kill: calls the counter, which ran on the killed machine, through the first
+/// survivor and requires it to start again from 1.
 fn counter_after_kill(
     formed: &Formed,
     killed_index: usize,
-    was_on_killed: bool,
     killed_at: Instant,
     limit: Duration,
     progress: &mut Progress,
@@ -310,15 +333,11 @@ fn counter_after_kill(
         .map(|(_, app_endpoint)| app_endpoint)
         .context("no machine survived")?;
     progress.step(format!(
-        "13. call {COUNTER_NAME} through {} after the kill",
+        "16. call {COUNTER_NAME} through {} after the kill",
         survivor.machine
     ));
-    if was_on_killed {
-        expect_count(survivor, 1, killed_at, limit)?;
-        println!("acceptance: {COUNTER_NAME} restarted from 1 after its machine was killed");
-    } else {
-        expect_count(survivor, 2, killed_at, limit)?;
-    }
+    expect_count(survivor, 1, killed_at, limit)?;
+    println!("acceptance: {COUNTER_NAME} restarted from 1 after its machine was killed");
 
     Ok(())
 }
@@ -341,17 +360,18 @@ fn expect_count(
     Ok(())
 }
 
-/// Steps 12 and 13: kills the machine that runs the app, like pulling its power, and waits until
-/// the mainframe marks it down, places the app on another machine, and the app answers from there
-/// through every surviving machine. Returns the index of the killed machine.
+/// Steps 15 and 16: moves the counter onto the machine that runs the app, kills that machine, like
+/// pulling its power, and waits until the mainframe marks it down, places the apps on another
+/// machine, and the app answers from there through every surviving machine, while the counter
+/// starts again from 1. Returns the index of the killed machine.
 fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
-    progress.step(format!("12. find the machine that runs {APP_NAME}"));
+    progress.step(format!("15. find the machine that runs {APP_NAME}"));
     let status = formed.bi.status(&formed.endpoints)?;
     let killed = status
         .placement(APP_NAME)
         .with_context(|| format!("{APP_NAME} is not placed: {status:?}"))?
         .to_owned();
-    let counter_was_on_killed = status.placement(COUNTER_NAME) == Some(killed.as_str());
+    movement::move_counter_onto(formed, &killed, progress)?;
     let killed_index = formed
         .app_endpoints
         .iter()
@@ -360,7 +380,7 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
             format!("{APP_NAME} is placed on {killed}, which the rig did not start")
         })?;
 
-    progress.step(format!("12. kill {killed}"));
+    progress.step(format!("15. kill {killed}"));
     formed.machines[killed_index].kill()?;
     let killed_at = Instant::now();
     println!("acceptance: killed {killed}");
@@ -380,7 +400,7 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
     };
 
     progress.step(format!(
-        "13. wait for {killed} to be down and the apps placed elsewhere"
+        "16. wait for {killed} to be down and the apps placed elsewhere"
     ));
     let status = formed.bi.poll_status(
         &survivor_endpoints,
@@ -430,21 +450,14 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
     for index in &survivors {
         let app_endpoint = &formed.app_endpoints[*index];
         progress.step(format!(
-            "13. reach {APP_NAME} through {} again",
+            "16. reach {APP_NAME} through {} again",
             app_endpoint.machine
         ));
         wait_for_answer(app_endpoint, &placed_on, killed_at, recovery_limit)?;
         names.push(app_endpoint.machine.as_str());
     }
 
-    counter_after_kill(
-        formed,
-        killed_index,
-        counter_was_on_killed,
-        killed_at,
-        recovery_limit,
-        progress,
-    )?;
+    counter_after_kill(formed, killed_index, killed_at, recovery_limit, progress)?;
 
     let recovered = killed_at.elapsed();
     println!(
@@ -559,6 +572,15 @@ fn keep_until_signalled(formed: &Formed, killed: usize) -> Result<()> {
 }
 
 impl Formed {
+    /// How long the callers may take to finish their next calls.
+    fn calls_limit(&self) -> Duration {
+        if self.emulated {
+            CALLS_LIMIT_EMULATED
+        } else {
+            CALLS_LIMIT
+        }
+    }
+
     /// How long each machine may take to answer for a newly placed app.
     fn answer_limit(&self) -> Duration {
         if self.emulated {
