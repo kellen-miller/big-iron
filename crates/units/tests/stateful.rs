@@ -4,15 +4,15 @@
 mod guests;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use big_iron_units::{RestartReason, STATEFUL_TURNS, UnitError, UnitKind, Units};
+use big_iron_units::{RestartReason, STATEFUL_TURNS, UnitError, UnitId, UnitKind, Units};
 use bytes::Bytes;
 use http_body_util::Empty;
 use hyper::header::HOST;
 use tokio::time::Instant;
 
-use guests::{component, get, send, text};
+use guests::{component, get, install, send, text};
 
 const HELLO: &str = "hello";
 const COUNTER: &str = "counter";
@@ -26,24 +26,28 @@ async fn ask(units: &Units, app: &str, path: &str) -> String {
     text(response.into_body()).await
 }
 
-/// Starts a unit of the stateful guest under `STATEFUL`.
-async fn stateful_units() -> Units {
+/// Starts a unit of the stateful guest under `STATEFUL`, and says which unit it is.
+async fn stateful_units() -> (Units, UnitId) {
     let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
-    let kind = units
-        .load(STATEFUL, &component("stateful"))
+    let unit = units
+        .load(&component("stateful"))
         .await
         .unwrap_or_else(|error| panic!("loading the stateful guest: {error}"));
-    assert_eq!(kind, UnitKind::Stateful);
-    units
+    assert_eq!(unit.kind(), UnitKind::Stateful);
+    let id = unit.id();
+    units.install(STATEFUL, unit);
+    (units, id)
 }
 
 #[tokio::test]
 async fn a_stateful_unit_counts_across_requests_and_a_stateless_one_does_not() {
     let units = Units::start().unwrap();
-    let kind = units.load(HELLO, &component("hello")).await.unwrap();
-    assert_eq!(kind, UnitKind::Stateless);
-    let kind = units.load(COUNTER, &component("counter")).await.unwrap();
-    assert_eq!(kind, UnitKind::Stateful);
+    let hello = units.load(&component("hello")).await.unwrap();
+    assert_eq!(hello.kind(), UnitKind::Stateless);
+    units.install(HELLO, hello);
+    let counter = units.load(&component("counter")).await.unwrap();
+    assert_eq!(counter.kind(), UnitKind::Stateful);
+    units.install(COUNTER, counter);
 
     for count in 1..=3 {
         assert_eq!(
@@ -57,7 +61,9 @@ async fn a_stateful_unit_counts_across_requests_and_a_stateless_one_does_not() {
 #[tokio::test(flavor = "multi_thread")]
 async fn overlapping_requests_share_one_instance() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(COUNTER, &component("counter")).await.unwrap();
+    install(&units, COUNTER, &component("counter"))
+        .await
+        .unwrap();
 
     let started = Instant::now();
     let requests: Vec<_> = (0..8)
@@ -84,7 +90,8 @@ async fn overlapping_requests_share_one_instance() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trap_fails_the_requests_in_flight_and_the_next_request_finds_a_fresh_unit() {
-    let units = Arc::new(stateful_units().await);
+    let (units, unit) = stateful_units().await;
+    let units = Arc::new(units);
     let mut restarts = units.restarts();
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=2\n");
@@ -109,15 +116,17 @@ async fn a_trap_fails_the_requests_in_flight_and_the_next_request_finds_a_fresh_
         assert!(matches!(failed, Err(UnitError::Trapped(_))), "{failed:?}");
     }
 
-    let (app, restart) = restarts.recv().await.unwrap();
-    assert_eq!(app, STATEFUL);
+    let asked = SystemTime::now();
+    let (restarted, restart) = restarts.recv().await.unwrap();
+    assert_eq!(restarted, unit);
     assert_eq!(restart.reason, RestartReason::Trapped);
+    assert!(restart.at <= asked, "{restart:?}");
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
 }
 
 #[tokio::test]
 async fn growing_past_the_memory_limit_restarts_the_unit() {
-    let units = stateful_units().await;
+    let (units, unit) = stateful_units().await;
     let mut restarts = units.restarts();
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
 
@@ -128,15 +137,15 @@ async fn growing_past_the_memory_limit_restarts_the_unit() {
         .map(|_| ());
     assert!(matches!(past, Err(UnitError::Trapped(_))), "{past:?}");
 
-    let (app, restart) = restarts.recv().await.unwrap();
-    assert_eq!(app, STATEFUL);
+    let (restarted, restart) = restarts.recv().await.unwrap();
+    assert_eq!(restarted, unit);
     assert_eq!(restart.reason, RestartReason::OutOfMemory);
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
 }
 
 #[tokio::test]
 async fn a_handle_held_in_a_static_still_works_on_a_later_request() {
-    let units = stateful_units().await;
+    let (units, _) = stateful_units().await;
 
     assert_eq!(ask(&units, STATEFUL, "/pin").await, "pinned\n");
     assert_eq!(ask(&units, STATEFUL, "/usepin").await, "pinned, 1 value\n");
@@ -144,7 +153,7 @@ async fn a_handle_held_in_a_static_still_works_on_a_later_request() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn work_that_outlives_its_caller_keeps_its_turn_and_changes_the_count() {
-    let units = Arc::new(stateful_units().await);
+    let units = Arc::new(stateful_units().await.0);
 
     // Every turn goes to a caller that gives up after 100 ms, while the guest takes 500 ms.
     let callers: Vec<_> = (0..STATEFUL_TURNS)
@@ -181,7 +190,7 @@ async fn work_that_outlives_its_caller_keeps_its_turn_and_changes_the_count() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invalid_request_gets_its_own_error_every_time() {
-    let units = stateful_units().await;
+    let (units, _) = stateful_units().await;
     for attempt in 0..200 {
         // Two `Host` headers: the request is refused before it reaches the guest.
         let request = hyper::Request::get("http://unit.test/")
@@ -202,7 +211,9 @@ async fn an_invalid_request_gets_its_own_error_every_time() {
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_for_a_unit_unloaded_while_waiting_is_gone() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(COUNTER, &component("counter")).await.unwrap();
+    let counter = install(&units, COUNTER, &component("counter"))
+        .await
+        .unwrap();
     let slow = hold_every_turn(&units, "/slow?ms=1500");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -211,7 +222,7 @@ async fn admit_for_a_unit_unloaded_while_waiting_is_gone() {
         async move { units.admit(COUNTER).await.map(|_| ()) }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    units.unload(COUNTER);
+    units.unload(counter);
 
     assert_eq!(waiting.await.unwrap(), Err(UnitError::Gone));
     // Requests in flight finish.
@@ -223,7 +234,9 @@ async fn admit_for_a_unit_unloaded_while_waiting_is_gone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_behind_a_full_unit_gets_its_turn_when_one_request_ends() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(COUNTER, &component("counter")).await.unwrap();
+    install(&units, COUNTER, &component("counter"))
+        .await
+        .unwrap();
     let slow = hold_every_turn(&units, "/slow?ms=500");
     tokio::time::sleep(Duration::from_millis(100)).await;
 

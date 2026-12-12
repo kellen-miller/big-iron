@@ -10,7 +10,7 @@ use std::time::Duration;
 use big_iron_units::{UNIT_CONCURRENCY, UnitError, Units};
 use tokio::time::Instant;
 
-use guests::{component, get, send, text};
+use guests::{component, get, install, send, text};
 
 const HELLO: &str = "hello";
 const MISBEHAVE: &str = "misbehave";
@@ -18,9 +18,8 @@ const MISBEHAVE: &str = "misbehave";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spinning_guests_leave_the_runtime_responsive() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(HELLO, &component("hello")).await.unwrap();
-    units
-        .load(MISBEHAVE, &component("misbehave"))
+    install(&units, HELLO, &component("hello")).await.unwrap();
+    install(&units, MISBEHAVE, &component("misbehave"))
         .await
         .unwrap();
 
@@ -70,9 +69,8 @@ async fn spinning_guests_leave_the_runtime_responsive() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_behind_spinning_guests_is_busy() {
     let units = Units::start().unwrap();
-    units.load(HELLO, &component("hello")).await.unwrap();
-    units
-        .load(MISBEHAVE, &component("misbehave"))
+    install(&units, HELLO, &component("hello")).await.unwrap();
+    install(&units, MISBEHAVE, &component("misbehave"))
         .await
         .unwrap();
 

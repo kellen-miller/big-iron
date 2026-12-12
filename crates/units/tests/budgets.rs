@@ -6,32 +6,34 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{Restart, RestartReason, Turn, UNIT_CONCURRENCY, UnitError, Units};
+use big_iron_units::{Restart, RestartReason, Turn, UNIT_CONCURRENCY, UnitError, UnitId, Units};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
-use guests::{component, get, send, text};
+use guests::{component, get, install, send, text};
 
 const APP: &str = "app";
 const HELLO: &str = "hello";
 const MISBEHAVE: &str = "misbehave";
 
-/// Units with each guest of `apps` loaded, given as the app's name and the guest's.
-async fn units_with(apps: &[(&str, &str)]) -> Units {
+/// Units with each guest of `apps` installed, given as the app's name and the guest's, and the
+/// ids of their units, in the same order.
+async fn units_with(apps: &[(&str, &str)]) -> (Units, Vec<UnitId>) {
     let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let mut ids = Vec::new();
     for (app, guest) in apps {
-        units
-            .load(app, &component(guest))
+        let id = install(&units, app, &component(guest))
             .await
             .unwrap_or_else(|error| panic!("loading {guest}: {error}"));
+        ids.push(id);
     }
 
-    units
+    (units, ids)
 }
 
 /// A unit of the guest called `name` under [`APP`], and its restarts.
-async fn unit_of(name: &str) -> (Units, UnboundedReceiver<(String, Restart)>) {
-    let units = units_with(&[(APP, name)]).await;
+async fn unit_of(name: &str) -> (Units, UnboundedReceiver<(UnitId, Restart)>) {
+    let (units, _) = units_with(&[(APP, name)]).await;
     let restarts = units.restarts();
     (units, restarts)
 }
@@ -45,7 +47,7 @@ async fn ask(units: &Units, path: &str) -> Result<String, UnitError> {
 /// Requires that `ended` was a trap, and that the unit restarted for `reason`.
 async fn assert_restarted(
     ended: Result<String, UnitError>,
-    restarts: &mut UnboundedReceiver<(String, Restart)>,
+    restarts: &mut UnboundedReceiver<(UnitId, Restart)>,
     reason: RestartReason,
 ) -> String {
     assert!(matches!(ended, Err(UnitError::Trapped(_))), "{ended:?}");
@@ -171,16 +173,18 @@ async fn a_trap_after_memory_pressure_is_a_trap() {
 /// The demo app and the misbehaving guest, each a stateless unit under its own name.
 const STATELESS: [(&str, &str); 2] = [(HELLO, "hello"), (MISBEHAVE, "misbehave")];
 
-/// Units of [`STATELESS`], and every place taken by turns at the misbehaving one.
-async fn every_place_taken() -> (Arc<Units>, Vec<Turn>) {
-    let units = Arc::new(units_with(&STATELESS).await);
+/// Units of [`STATELESS`], the id of the demo app's, and every place taken by turns at the
+/// misbehaving one.
+async fn every_place_taken() -> (Arc<Units>, UnitId, Vec<Turn>) {
+    let (units, ids) = units_with(&STATELESS).await;
+    let units = Arc::new(units);
     let mut places = Vec::new();
     for _ in 0..UNIT_CONCURRENCY {
         let turn = units.admit(MISBEHAVE).await;
         places.push(turn.unwrap_or_else(|error| panic!("taking a place: {error}")));
     }
 
-    (units, places)
+    (units, ids[0], places)
 }
 
 /// Sends `/` to `app` and reads the answer, after giving the request time to wait for what it
@@ -200,24 +204,25 @@ async fn waiting_at(units: &Arc<Units>, app: &'static str) -> JoinHandle<String>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_unit_whose_request_waits_for_a_place_is_captured() {
-    let (units, places) = every_place_taken().await;
+    let (units, hello, places) = every_place_taken().await;
     let waiting = waiting_at(&units, HELLO).await;
 
-    let captured = units.capture(HELLO, Duration::from_secs(2)).await;
+    let captured = units.capture(hello, Duration::from_secs(2)).await;
     assert!(captured.is_ok(), "{captured:?}");
 
     // The places come free, and the request waits for the frozen unit.
     drop(places);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!waiting.is_finished(), "a frozen unit answered");
-    units.resume(HELLO).await.unwrap();
+    units.resume(hello).await.unwrap();
     assert_eq!(waiting.await.unwrap(), "hello from big iron\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frozen_unit_with_requests_waiting_holds_no_place() {
-    let units = Arc::new(units_with(&STATELESS).await);
-    units.capture(HELLO, Duration::from_secs(2)).await.unwrap();
+    let (units, ids) = units_with(&STATELESS).await;
+    let (units, hello) = (Arc::new(units), ids[0]);
+    units.capture(hello, Duration::from_secs(2)).await.unwrap();
     // More requests than there are places.
     let mut waiting = Vec::new();
     for _ in 0..=UNIT_CONCURRENCY {
@@ -230,7 +235,7 @@ async fn a_frozen_unit_with_requests_waiting_holds_no_place() {
         .expect("an answer while another unit is frozen");
     assert_eq!(text(answered.unwrap().into_body()).await, "misbehave\n");
 
-    units.resume(HELLO).await.unwrap();
+    units.resume(hello).await.unwrap();
     for request in waiting {
         assert_eq!(request.await.unwrap(), "hello from big iron\n");
     }

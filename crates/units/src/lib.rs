@@ -1,5 +1,5 @@
-//! Running WebAssembly units with Wasmtime. This crate hides Wasmtime: callers load a component
-//! under an app name, ask for a turn, and hand the turn an HTTP request.
+//! Running WebAssembly units with Wasmtime. This crate hides Wasmtime: callers load a component,
+//! install the unit under an app name, ask for a turn, and hand the turn an HTTP request.
 //!
 //! A unit is one loaded component, and it is one of two kinds, which [`Units::load`] reads from
 //! what the component exports and reports as a [`UnitKind`]:
@@ -30,6 +30,13 @@
 //!
 //! A unit can move between machines: [`Units::capture`] freezes it and returns a [`Snapshot`], and
 //! [`Units::restore`] starts a unit from one, with its state.
+//!
+//! Every unit this crate starts, loaded or restored, has a [`UnitId`] of its own, never given to
+//! another. [`Units::load`] and [`Units::restore`] hand the caller a [`Unit`] that nothing can
+//! reach by name; [`Units::install`] puts it under an app's name, and dropping it uninstalled
+//! stops it. The calls that act on one unit, [`Units::capture`], [`Units::resume`] and
+//! [`Units::unload`], name it by its id, so a late call never acts on the unit that replaced the
+//! one it meant. [`Units::restarts`] names the unit that restarted too.
 
 mod limits;
 mod runs;
@@ -39,9 +46,10 @@ mod stateless;
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http_body::Body;
@@ -167,13 +175,64 @@ pub struct Restart {
     pub reason: RestartReason,
     /// What the guest or the supervisor reported, for people to read.
     pub detail: String,
+    /// When the old instance ended.
+    pub at: SystemTime,
 }
 
-/// The WebAssembly engine and the components loaded on this machine, by app name.
+/// Which unit a call means: one of its own for every unit [`Units`] starts, never given again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnitId(u64);
+
+impl std::fmt::Display for UnitId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unit {}", self.0)
+    }
+}
+
+/// A unit that is started and that nothing can reach by name yet: [`Units::install`] puts it under
+/// an app's name. Dropping it stops it, as unloading it would.
+pub struct Unit {
+    /// `None` once installed.
+    loaded: Option<Arc<Loaded>>,
+    id: UnitId,
+    kind: UnitKind,
+}
+
+impl Unit {
+    pub fn id(&self) -> UnitId {
+        self.id
+    }
+
+    pub fn kind(&self) -> UnitKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Debug for Unit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Unit")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Unit {
+    fn drop(&mut self) {
+        if let Some(loaded) = self.loaded.take() {
+            loaded.gone.close();
+        }
+    }
+}
+
+/// The WebAssembly engine and the units installed on this machine, by app name.
 pub struct Units {
     engine: Engine,
     linker: Linker<UnitState>,
     components: Mutex<HashMap<String, Arc<Loaded>>>,
+    /// The id the next unit gets.
+    next_id: AtomicU64,
     /// The places of stateless units.
     places: Arc<Semaphore>,
     /// One permit, which a capture of a stateful unit holds while Wizer runs for it.
@@ -182,7 +241,7 @@ pub struct Units {
     /// Where stateful units report their restarts.
     feed: stateful::Feed,
     /// The receiving end of the first feed, until [`Units::restarts`] takes it.
-    unclaimed: Mutex<Option<mpsc::UnboundedReceiver<(String, Restart)>>>,
+    unclaimed: Mutex<Option<mpsc::UnboundedReceiver<(UnitId, Restart)>>>,
 }
 
 /// Keeps the epoch ticker thread running. The units hold one and every store holds a clone, so the
@@ -193,6 +252,7 @@ struct EpochTicks;
 
 /// A loaded component.
 struct Loaded {
+    id: UnitId,
     digest: [u8; 32],
     /// Closed when the component is unloaded or replaced, which ends the wait of every request
     /// still waiting for a turn.
@@ -319,6 +379,7 @@ impl Units {
             engine,
             linker,
             components: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
             places: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
             capturing: Arc::new(Semaphore::new(1)),
             ticks,
@@ -327,13 +388,11 @@ impl Units {
         })
     }
 
-    /// Compiles `component` and loads it under `app`, replacing any component loaded under that
-    /// name; requests waiting for a turn on the old one fail with [`UnitError::Gone`], and
-    /// requests in flight finish on the component they started with. Returns the kind of unit
-    /// the component is.
+    /// Compiles `component` and starts a unit of it, which nothing can reach until
+    /// [`Units::install`] puts it under an app's name. The unit says which kind it is.
     ///
     /// A stateful unit starts its instance here, and its driver and supervisor tasks with it, so
-    /// a component that cannot start, or not within [`START_LIMIT`], is not loaded.
+    /// a component that cannot start, or not within [`START_LIMIT`], gives no unit.
     ///
     /// # Errors
     ///
@@ -341,14 +400,20 @@ impl Units {
     /// either `wasi:http/handler@0.3` or `wasi:http/incoming-handler@0.2` using only the
     /// interfaces a unit gets, or a stateful component cannot start, and [`UnitError::Host`] if
     /// the compiling thread fails.
-    pub async fn load(&self, app: &str, component: &[u8]) -> Result<UnitKind, UnitError> {
+    pub async fn load(&self, component: &[u8]) -> Result<Unit, UnitError> {
         let digest: [u8; 32] = Sha256::digest(component).into();
         let deployed: Arc<[u8]> = Arc::from(component);
         let compiled = compile_blocking(&self.engine, &self.linker, &deployed).await?;
-        let (loaded, kind) = self
-            .start_unit(app, digest, deployed, compiled, false)
-            .await?;
+        self.start_unit(digest, deployed, compiled, false).await
+    }
 
+    /// Puts `unit` under `app`, replacing the unit installed under that name, if any: requests
+    /// waiting for a turn on the old one fail with [`UnitError::Gone`], and requests in flight
+    /// finish on the unit they started with.
+    pub fn install(&self, app: &str, mut unit: Unit) {
+        let Some(loaded) = unit.loaded.take() else {
+            return;
+        };
         let replaced = self
             .components
             .lock()
@@ -357,8 +422,6 @@ impl Units {
         if let Some(replaced) = replaced {
             replaced.gone.close();
         }
-
-        Ok(kind)
     }
 
     /// Makes the unit for `compiled`, which is not under any app name yet. A stateful unit starts
@@ -367,12 +430,12 @@ impl Units {
     /// a snapshot instead, is frozen from the start: every turn is taken.
     async fn start_unit(
         &self,
-        app: &str,
         digest: [u8; 32],
         deployed: Arc<[u8]>,
         compiled: Compiled,
         restoring: bool,
-    ) -> Result<(Arc<Loaded>, UnitKind), UnitError> {
+    ) -> Result<Unit, UnitError> {
+        let id = UnitId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let gone = Arc::new(Semaphore::new(0));
         let (kind, started) = match compiled {
             Compiled::Stateless(pre) => {
@@ -391,7 +454,7 @@ impl Units {
                 // A restored unit compiles the deployed component only when it restarts.
                 let fresh = (!restoring).then(|| Arc::clone(&build));
                 let unit = Arc::new(stateful::Unit::new(
-                    app,
+                    id,
                     self.linker.clone(),
                     Arc::clone(&self.ticks),
                     deployed,
@@ -420,15 +483,20 @@ impl Units {
 
         let unit_kind = kind.unit_kind();
         let loaded = Loaded {
+            id,
             digest,
             gone,
             kind,
             frozen: tokio::sync::Mutex::new(frozen),
         };
-        Ok((Arc::new(loaded), unit_kind))
+        Ok(Unit {
+            loaded: Some(Arc::new(loaded)),
+            id,
+            kind: unit_kind,
+        })
     }
 
-    /// The unit loaded under `app`.
+    /// The unit installed under `app`.
     fn find(&self, app: &str) -> Option<Arc<Loaded>> {
         self.components
             .lock()
@@ -437,14 +505,30 @@ impl Units {
             .map(Arc::clone)
     }
 
-    /// Unloads the component loaded under `app`, if any. Requests waiting for a turn fail with
-    /// [`UnitError::Gone`]; requests in flight finish.
-    pub fn unload(&self, app: &str) {
-        let removed = self
-            .components
+    /// `unit`, while it is installed.
+    fn find_unit(&self, unit: UnitId) -> Option<Arc<Loaded>> {
+        self.components
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(app);
+            .values()
+            .find(|loaded| loaded.id == unit)
+            .map(Arc::clone)
+    }
+
+    /// Unloads `unit`, if it is installed. A unit that was replaced or unloaded already is left
+    /// alone, and so is whatever replaced it. Requests waiting for a turn fail with
+    /// [`UnitError::Gone`]; requests in flight finish.
+    pub fn unload(&self, unit: UnitId) {
+        let mut components = self
+            .components
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let app = components
+            .iter()
+            .find(|(_, loaded)| loaded.id == unit)
+            .map(|(app, _)| app.clone());
+        let removed = app.and_then(|app| components.remove(&app));
+        drop(components);
         if let Some(removed) = removed {
             removed.gone.close();
         }
@@ -485,11 +569,11 @@ impl Units {
         }
     }
 
-    /// The restarts of stateful units, as `(app, restart)`, each reported once and in order,
+    /// The restarts of stateful units, as `(unit, restart)`, each reported once and in order,
     /// without polling. Restarts from before the first call are kept for it. A later call starts a
     /// new feed: it gets the restarts from then on, and the earlier receiver ends. The machine
     /// reads this to tell the mainframe why a unit restarted.
-    pub fn restarts(&self) -> mpsc::UnboundedReceiver<(String, Restart)> {
+    pub fn restarts(&self) -> mpsc::UnboundedReceiver<(UnitId, Restart)> {
         if let Some(first) = self
             .unclaimed
             .lock()

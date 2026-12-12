@@ -47,7 +47,7 @@ use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 
 use crate::{
     CaptureError, Compiled, EpochTicks, Restart, START_LIMIT, STATEFUL_MEMORY, STATEFUL_TURNS,
-    STUCK_GRACE, UNIT_DEADLINE, UnitError, UnitState, compile_blocking, new_store,
+    STUCK_GRACE, UNIT_DEADLINE, UnitError, UnitId, UnitState, compile_blocking, new_store,
 };
 pub(crate) use caller::Turn;
 use caller::{Answer, BodyHold, BodySlot, Registered};
@@ -56,7 +56,7 @@ pub(crate) use driver::drive;
 pub(crate) use supervisor::supervise;
 
 /// The restart feed, shared with [`Units`](crate::Units). Whoever asked for the feed last gets it.
-pub(crate) type Feed = Arc<Mutex<mpsc::UnboundedSender<(String, Restart)>>>;
+pub(crate) type Feed = Arc<Mutex<mpsc::UnboundedSender<(UnitId, Restart)>>>;
 
 /// A stateful component compiled and linked, from which instances start.
 pub(crate) struct Build {
@@ -109,7 +109,8 @@ struct CaptureOrder {
 
 /// One WASI 0.3 component and the instance serving it.
 pub(crate) struct Unit {
-    app: String,
+    /// Which unit this is, as its restarts are reported.
+    id: UnitId,
     engine: Engine,
     linker: Linker<UnitState>,
     ticks: Arc<EpochTicks>,
@@ -180,7 +181,7 @@ struct Job {
 impl Unit {
     /// A unit with no instance yet. `fresh` is the deployed component compiled, if it is at hand.
     pub(crate) fn new(
-        app: &str,
+        id: UnitId,
         linker: Linker<UnitState>,
         ticks: Arc<EpochTicks>,
         deployed: Arc<[u8]>,
@@ -190,7 +191,7 @@ impl Unit {
     ) -> Unit {
         let (jobs, queue) = mpsc::unbounded_channel();
         Unit {
-            app: app.to_owned(),
+            id,
             engine: linker.engine().clone(),
             linker,
             ticks,
@@ -488,7 +489,7 @@ impl Unit {
             self.feed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .send((self.app.clone(), restart)),
+                .send((self.id, restart)),
         );
         // Starting can take up to [`START_LIMIT`], which an unload does not wait out. The
         // requests admitted meanwhile have not reached the unit.

@@ -28,7 +28,7 @@ use wasmtime_wizer::{WasmtimeWizerComponent, Wizer};
 
 use crate::limits::UNIT_CALL_BYTES;
 use crate::runs::{BoundedReads, MAX_RUNS};
-use crate::{Compiled, Kind, STATEFUL_MEMORY, UnitError, UnitKind, UnitState, Units};
+use crate::{Compiled, Kind, STATEFUL_MEMORY, Unit, UnitError, UnitId, UnitKind, UnitState, Units};
 
 /// What every snapshot starts with.
 const MAGIC: [u8; 8] = *b"BIGIRSNP";
@@ -100,8 +100,8 @@ pub enum CaptureError {
     /// The unit cannot be captured at all, for the reason given.
     #[error("the unit cannot be captured: {0}")]
     NotMovable(String),
-    /// No unit is loaded under the app name, or it left while it was captured.
-    #[error("no unit is loaded under this app name")]
+    /// The unit is not installed, or it left while it was captured.
+    #[error("the unit is not installed")]
     NotLoaded,
     /// The host failed, or the guest died while it was captured.
     #[error("capturing the unit failed: {0}")]
@@ -111,9 +111,6 @@ pub enum CaptureError {
 /// Why a unit could not be restored from a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RestoreError {
-    /// The app already has a unit. Unload it first.
-    #[error("the app already has a unit; unload it before restoring")]
-    Occupied,
     /// The snapshot is of another component than the one given.
     #[error("the snapshot is of another component")]
     WrongComponent,
@@ -257,7 +254,7 @@ fn take_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], SnapshotErro
 }
 
 impl Units {
-    /// Freezes the unit loaded under `app` and captures it. The requests that have a turn finish,
+    /// Freezes `unit`, which must be installed, and captures it. The requests that have a turn finish,
     /// [`Units::admit`] waits, and once nothing is in flight, that is, the guest's work on every
     /// request has ended, including what a guest does after it has answered, and its store has no
     /// guest task left, the unit is checked and captured.
@@ -283,16 +280,20 @@ impl Units {
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureError::NotLoaded`] if nothing is loaded under `app` or the unit leaves
-    /// while this waits, [`CaptureError::Frozen`] if the unit is frozen already,
+    /// Returns [`CaptureError::NotLoaded`] if `unit` is not installed or leaves while this
+    /// waits, [`CaptureError::Frozen`] if the unit is frozen already,
     /// [`CaptureError::Busy`] if a wait outlasts `patience`, [`CaptureError::NotMovable`],
     /// [`CaptureError::HoldsHandles`] or [`CaptureError::Full`] if a check refuses, and
     /// [`CaptureError::Host`] if the capture itself fails or the unit could not start again after
     /// a restart; if the capture takes the instance down, the unit's supervisor starts a fresh
     /// one.
-    pub async fn capture(&self, app: &str, patience: Duration) -> Result<Snapshot, CaptureError> {
+    pub async fn capture(
+        &self,
+        unit: UnitId,
+        patience: Duration,
+    ) -> Result<Snapshot, CaptureError> {
         let deadline = Instant::now() + patience;
-        let loaded = self.find(app).ok_or(CaptureError::NotLoaded)?;
+        let loaded = self.find_unit(unit).ok_or(CaptureError::NotLoaded)?;
         let mut frozen = loaded.within(deadline, loaded.frozen.lock()).await?;
         if frozen.is_some() {
             return Err(CaptureError::Frozen);
@@ -325,20 +326,21 @@ impl Units {
         })
     }
 
-    /// Lets a frozen unit serve again: the requests that wait for a turn get one. Does nothing
+    /// Lets `unit`, frozen, serve again: the requests that wait for a turn get one. Does nothing
     /// for a unit that is not frozen.
     ///
     /// # Errors
     ///
-    /// Returns [`UnitError::NotLoaded`] if nothing is loaded under `app`.
-    pub async fn resume(&self, app: &str) -> Result<(), UnitError> {
-        let loaded = self.find(app).ok_or(UnitError::NotLoaded)?;
+    /// Returns [`UnitError::NotLoaded`] if `unit` is not installed.
+    pub async fn resume(&self, unit: UnitId) -> Result<(), UnitError> {
+        let loaded = self.find_unit(unit).ok_or(UnitError::NotLoaded)?;
         *loaded.frozen.lock().await = None;
         Ok(())
     }
 
-    /// Starts a unit under `app` from `snapshot`. `component` is the component the unit was
-    /// deployed from. The unit starts frozen, so [`Units::admit`] waits until [`Units::resume`].
+    /// Starts a unit from `snapshot`, which nothing can reach until [`Units::install`] puts it
+    /// under an app's name. `component` is the component the unit was deployed from. The unit
+    /// starts frozen, so [`Units::admit`] waits until [`Units::resume`].
     ///
     /// A stateful unit starts from the snapshot's component, instrumented again so that it can
     /// be captured again; if Wizer refuses that, the unit still starts, not movable. When it
@@ -348,16 +350,14 @@ impl Units {
     ///
     /// # Errors
     ///
-    /// Returns [`RestoreError::Occupied`] if `app` already has a unit,
-    /// [`RestoreError::WrongComponent`] if the snapshot is of another component, or of another
-    /// kind of unit than `component` makes, [`RestoreError::WrongWasmtime`] if another Wasmtime
-    /// captured it, and [`RestoreError::Unit`] if the unit cannot be started.
+    /// Returns [`RestoreError::WrongComponent`] if the snapshot is of another component, or of
+    /// another kind of unit than `component` makes, [`RestoreError::WrongWasmtime`] if another
+    /// Wasmtime captured it, and [`RestoreError::Unit`] if the unit cannot be started.
     pub async fn restore(
         &self,
-        app: &str,
         snapshot: &Snapshot,
         component: &[u8],
-    ) -> Result<UnitKind, RestoreError> {
+    ) -> Result<Unit, RestoreError> {
         // This establishes which deployment the snapshot says it is of, not that its component was
         // made from that deployment: the header is the sender's word. The code is trusted because
         // only the machine the app is placed on can send a snapshot, and that machine already
@@ -371,10 +371,6 @@ impl Units {
             return Err(RestoreError::WrongWasmtime {
                 captured: snapshot.wasmtime.clone(),
             });
-        }
-
-        if self.find(app).is_some() {
-            return Err(RestoreError::Occupied);
         }
 
         let deployed: Arc<[u8]> = Arc::from(component);
@@ -396,21 +392,7 @@ impl Units {
             *basis = Arc::clone(&deployed);
         }
 
-        let (loaded, kind) = self
-            .start_unit(app, digest, deployed, compiled, true)
-            .await?;
-        let mut components = self
-            .components
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if components.contains_key(app) {
-            drop(components);
-            loaded.gone.close();
-            return Err(RestoreError::Occupied);
-        }
-
-        components.insert(app.to_owned(), loaded);
-        Ok(kind)
+        Ok(self.start_unit(digest, deployed, compiled, true).await?)
     }
 }
 

@@ -14,7 +14,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use tokio::time::Instant;
 
-use guests::{component, get, send, text};
+use guests::{component, get, install, send, text};
 
 const HANGS: &str = "hangs";
 const SPINS: &str = "spins";
@@ -41,8 +41,12 @@ async fn ask(units: &Units, app: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_that_wait_forever_or_compute_forever_get_their_unit_restarted() {
     let units = Arc::new(Units::start().unwrap());
-    units.load(HANGS, &component("stateful")).await.unwrap();
-    units.load(SPINS, &component("stateful")).await.unwrap();
+    let hangs = install(&units, HANGS, &component("stateful"))
+        .await
+        .unwrap();
+    let spins = install(&units, SPINS, &component("stateful"))
+        .await
+        .unwrap();
     let mut restarts = units.restarts();
     assert_eq!(ask(&units, HANGS).await, "counter=1\n");
     assert_eq!(ask(&units, SPINS).await, "counter=1\n");
@@ -68,9 +72,9 @@ async fn requests_that_wait_forever_or_compute_forever_get_their_unit_restarted(
     // Thirty seconds later, with the requests still running, each unit is replaced.
     let mut stuck = Vec::new();
     for _ in 0..2 {
-        let (app, restart) = restarts.recv().await.unwrap();
-        assert_eq!(restart.reason, RestartReason::Stuck, "{app}: {restart:?}");
-        stuck.push(app);
+        let (unit, restart) = restarts.recv().await.unwrap();
+        assert_eq!(restart.reason, RestartReason::Stuck, "{unit}: {restart:?}");
+        stuck.push(unit);
     }
 
     let elapsed = started.elapsed();
@@ -79,7 +83,9 @@ async fn requests_that_wait_forever_or_compute_forever_get_their_unit_restarted(
         "the units were restarted after {elapsed:?}"
     );
     stuck.sort();
-    assert_eq!(stuck, [HANGS, SPINS]);
+    let mut expected = [hangs, spins];
+    expected.sort();
+    assert_eq!(stuck, expected);
 
     // The new instances count from the start.
     assert_eq!(ask(&units, HANGS).await, "counter=1\n");
@@ -89,7 +95,9 @@ async fn requests_that_wait_forever_or_compute_forever_get_their_unit_restarted(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_restarted() {
     let units = Units::start().unwrap();
-    units.load(LINGERS, &component("stateful")).await.unwrap();
+    let lingers = install(&units, LINGERS, &component("stateful"))
+        .await
+        .unwrap();
     let mut restarts = units.restarts();
 
     // Every turn goes to a request that is answered, with its whole body, and goes on forever.
@@ -102,11 +110,8 @@ async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_res
     let next = tokio::time::timeout(Duration::from_millis(500), units.admit(LINGERS)).await;
     assert!(next.is_err(), "a request got a turn beside the work");
 
-    let (app, restart) = restarts.recv().await.unwrap();
-    assert_eq!(
-        (app.as_str(), restart.reason),
-        (LINGERS, RestartReason::Stuck)
-    );
+    let (unit, restart) = restarts.recv().await.unwrap();
+    assert_eq!((unit, restart.reason), (lingers, RestartReason::Stuck));
     let elapsed = started.elapsed();
     assert!(
         (59..=75).contains(&elapsed.as_secs()),
@@ -118,7 +123,7 @@ async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_that_answers_after_the_deadline_has_no_body_attached() {
     let units = Units::start().unwrap();
-    units.load(LATE, &component("stateful")).await.unwrap();
+    let late_unit = install(&units, LATE, &component("stateful")).await.unwrap();
     let late = format!(
         "/late?ms={}",
         (UNIT_DEADLINE + Duration::from_secs(1)).as_millis()
@@ -137,15 +142,18 @@ async fn a_guest_that_answers_after_the_deadline_has_no_body_attached() {
 
     // While the caller still looks away, no body keeps the request in flight: every turn is free
     // well before the grace period ends.
-    units.capture(LATE, Duration::from_secs(1)).await.unwrap();
-    units.resume(LATE).await.unwrap();
+    units
+        .capture(late_unit, Duration::from_secs(1))
+        .await
+        .unwrap();
+    units.resume(late_unit).await.unwrap();
     assert_eq!(handling.await.map(|_| ()), Err(UnitError::DeadlineExceeded));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_caller_that_stops_reading_a_big_body_cannot_get_its_unit_restarted() {
     let units = Units::start().unwrap();
-    units.load(BIG, &component("stateful")).await.unwrap();
+    install(&units, BIG, &component("stateful")).await.unwrap();
     let mut restarts = units.restarts();
     assert_eq!(ask(&units, BIG).await, "counter=1\n");
 

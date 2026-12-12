@@ -2,6 +2,7 @@
 //! and starts a fresh instance when the old one dies or is stuck.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -21,6 +22,7 @@ pub(crate) async fn supervise(unit: Arc<Unit>, mut driver: JoinHandle<Restart>) 
                 let restart = ended.unwrap_or_else(|panic| Restart {
                     reason: RestartReason::Trapped,
                     detail: panic.to_string(),
+                    at: SystemTime::now(),
                 });
                 let error = UnitError::Trapped(restart.detail.clone());
                 let Some(next) = unit.restart(restart, error).await else { return };
@@ -63,6 +65,7 @@ async fn replace_stuck(
         detail: format!(
             "a request was still in flight {STUCK_GRACE:?} after its deadline of {UNIT_DEADLINE:?}"
         ),
+        at: SystemTime::now(),
     };
     unit.restart(restart, UnitError::Restarted).await
 }

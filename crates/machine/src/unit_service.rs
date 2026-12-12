@@ -4,9 +4,10 @@
 //! on the caller. The state may be a moment behind the caller's, so a call waits up to
 //! [`STATE_WAIT`] for it, and ends early when the state shows that move id began and is over.
 //!
-//! This service never serves a unit. `Receive` restores one frozen and hands it to the reconciler
-//! with [`Local::hold`]; the reconciler adopts it when the state places the app here, and drops it
-//! when the state shows the move gone. A refusal is `FailedPrecondition`.
+//! This service never serves a unit. `Receive` restores one frozen, out of anyone's reach, and
+//! hands it to the reconciler with [`Local::hold`] before it answers; the reconciler adopts it
+//! when the state places the app here, and drops it when the state shows the move gone. A refusal
+//! is `FailedPrecondition`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use big_iron_proto::connect::bigiron::v1::{
     UNIT_SERVICE_PREPARE_SPEC, UNIT_SERVICE_RECEIVE_SPEC, UnitService,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
-use big_iron_units::{RestoreError, Snapshot, Units};
+use big_iron_units::{Snapshot, Units};
 use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
@@ -52,8 +53,8 @@ pub(crate) struct Handover {
     units: Arc<Units>,
     state: watch::Receiver<Arc<State>>,
     local: Local,
-    /// The move of each app whose snapshot this service restored last. Held for the whole of a
-    /// `Receive`, so a second copy of a snapshot finds the first one done.
+    /// The move of each app whose snapshot this service handed to the reconciler last. Held for
+    /// the whole of a `Receive`, so a second copy of a snapshot finds the first one done.
     received: Mutex<BTreeMap<AppName, u64>>,
 }
 
@@ -130,9 +131,9 @@ fn shows(state: &State, node: NodeId, app: &AppName, move_id: u64) -> bool {
 }
 
 impl UnitService for Handover {
-    /// Compiles and starts the app's deployed component under a name no app has, and unloads it
-    /// again: proof that this machine can run it, found before the source pauses anything. The
-    /// units have no way to compile without starting, and nothing serves the scratch name.
+    /// Compiles and starts a unit of the app's deployed component, which nothing reaches, and
+    /// drops it again, which stops it: proof that this machine can run it, found before the
+    /// source pauses anything. The units have no way to compile without starting.
     async fn prepare<'a>(
         &'a self,
         ctx: RequestContext,
@@ -142,18 +143,18 @@ impl UnitService for Handover {
         let record = state.app(&app).ok_or_else(|| {
             ConnectError::internal("a move is in progress for an app with no record")
         })?;
-        let scratch = format!("{app}/prepare");
-        let loaded = self.units.load(&scratch, record.component.bytes()).await;
-        self.units.unload(&scratch);
-        loaded.map_err(|error| {
+        let loaded = self.units.load(record.component.bytes()).await;
+        loaded.map(drop).map_err(|error| {
             ConnectError::failed_precondition(format!("this machine cannot run {app}: {error}"))
         })?;
         Response::ok(proto::PrepareResponse::default())
     }
 
-    /// Restores the snapshot frozen and holds it for the reconciler. A snapshot of a move it
-    /// already holds is answered with success and nothing else. The state is looked at again
-    /// after the restore, which takes seconds: a move that ended meanwhile leaves nothing here.
+    /// Restores the snapshot frozen and hands the unit to the reconciler, before it answers: the
+    /// source proposes the move's completion only once it has the answer, so the reconciler has
+    /// the unit before any state that places the app here. A snapshot of a move already handed
+    /// over is answered with success and nothing else. The state is looked at again after the
+    /// restore, which takes seconds: a move that ended meanwhile leaves nothing here.
     async fn receive<'a>(
         &'a self,
         ctx: RequestContext,
@@ -162,6 +163,10 @@ impl UnitService for Handover {
         let move_id = request.move_id;
         let mut received = self.received.lock().await;
         let (app, state) = self.expect(&ctx, request.app, move_id).await?;
+        if received.get(&app) == Some(&move_id) {
+            return Response::ok(proto::ReceiveResponse::default());
+        }
+
         let record = state.app(&app).ok_or_else(|| {
             ConnectError::internal("a move is in progress for an app with no record")
         })?;
@@ -170,32 +175,26 @@ impl UnitService for Handover {
             ConnectError::invalid_argument(format!("the snapshot is unreadable: {error}"))
         })?;
 
-        let restored = self
+        let unit = self
             .units
-            .restore(app.as_str(), &snapshot, record.component.bytes())
-            .await;
-        match restored {
-            Ok(kind) => tracing::info!(%app, move_id, ?kind, "restored the unit a move carries"),
-            Err(RestoreError::Occupied) if received.get(&app) == Some(&move_id) => {
-                return Response::ok(proto::ReceiveResponse::default());
-            }
-
-            Err(error) => {
-                return Err(ConnectError::failed_precondition(format!(
+            .restore(&snapshot, record.component.bytes())
+            .await
+            .map_err(|error| {
+                ConnectError::failed_precondition(format!(
                     "this machine cannot restore {app}: {error}"
-                )));
-            }
-        }
+                ))
+            })?;
+        tracing::info!(%app, move_id, kind = ?unit.kind(), unit = %unit.id(), "restored the unit a move carries");
 
+        // Returning drops the unit, which stops it.
         if !shows(&self.state.borrow(), self.node, &app, move_id) {
-            self.units.unload(app.as_str());
             return Err(ConnectError::failed_precondition(format!(
                 "move {move_id} of {app} ended while its unit was restored"
             )));
         }
 
         received.insert(app.clone(), move_id);
-        self.local.hold(&app, move_id);
+        self.local.hold(&app, move_id, unit);
         Response::ok(proto::ReceiveResponse::default())
     }
 }
