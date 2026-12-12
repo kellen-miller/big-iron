@@ -5,9 +5,10 @@ use buffa::{EnumValue, Message as _};
 
 use super::restart_reason;
 use crate::app::{AppName, Component};
+use crate::state::tests::info;
 use crate::state::{
-    AppCommand, AppStatusLine, Command, Placement, RestartReason, State, Status, StorageStatus,
-    UnitRestart,
+    AppCommand, AppRecord, AppStatusLine, Command, MachineRecord, MachineStatus, Placement,
+    RestartReason, State, Status, StorageStatus, UnitRestart,
 };
 use crate::wire::WireFault;
 use crate::wire::tests::refused;
@@ -50,6 +51,21 @@ fn a_noted_restart_round_trips_with_every_reason() {
 #[test]
 fn placements_the_counter_and_restarts_survive_a_snapshot() {
     let mut state = State::default();
+    state.apps.insert(
+        app("web"),
+        AppRecord {
+            port: 8080,
+            component: Component::new(b"wasm".to_vec()),
+        },
+    );
+    state.machines.insert(
+        3,
+        MachineRecord {
+            info: info("alpha"),
+            status: MachineStatus::Up,
+        },
+    );
+    state.last_move_id = 5;
     state.placements.insert(
         app("web"),
         Placement {

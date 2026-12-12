@@ -6,6 +6,7 @@ use std::fmt;
 
 use serde::Serialize;
 
+use super::apps::NO_INCARNATION_LEFT;
 use super::{MachineStatus, NodeId, Outcome, Placement, State};
 use crate::app::AppName;
 
@@ -156,11 +157,15 @@ impl State {
         }
     }
 
-    /// Starts the move `id` of `app` to `to`. The id must be the next one, so a machine that read
-    /// an older state is told to read again; the app must be placed on another machine, `to` must
-    /// be `Up`, and no move may be in progress for the app or, within [`MOVES_AT_ONCE`], anywhere.
+    /// Starts the move `id` of `app` to `to`. An id must be left, and `id` must be the next one,
+    /// so a machine that read an older state is told to read again; the app must be placed on
+    /// another machine, `to` must be `Up`, and no move may be in progress for the app or, within
+    /// [`MOVES_AT_ONCE`], anywhere.
     fn begin_move(&mut self, id: u64, app: &AppName, to: NodeId, now: u64) -> Outcome {
-        if id != self.next_move_id() {
+        let Some(next) = self.last_move_id.checked_add(1) else {
+            return Outcome::rejected("no move id is left");
+        };
+        if id != next {
             return Outcome::rejected(STALE_MOVE_ID);
         }
 
@@ -218,10 +223,13 @@ impl State {
             end,
         };
         if matches!(end, MoveEnd::Completed { .. }) {
-            self.last_incarnation += 1;
+            let Some(incarnation) = self.last_incarnation.checked_add(1) else {
+                return Outcome::rejected(NO_INCARNATION_LEFT);
+            };
+            self.last_incarnation = incarnation;
             *placement = Placement {
                 node: moving.to,
-                incarnation: self.last_incarnation,
+                incarnation,
                 carried: Some(id),
             };
             self.restarts.remove(app);
@@ -268,10 +276,11 @@ impl State {
     }
 
     /// The id the next [`MoveCommand::Begin`] must carry: one more than the last begun, so the
-    /// first is 1.
+    /// first is 1. Once the largest id has been begun none is left: this stays at it, and every
+    /// `Begin` is rejected.
     #[must_use]
     pub fn next_move_id(&self) -> u64 {
-        self.last_move_id + 1
+        self.last_move_id.saturating_add(1)
     }
 
     /// The move in progress of `app`.

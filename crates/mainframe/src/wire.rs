@@ -9,7 +9,9 @@
 //! 16 bytes, an app name, identity types that `big_iron_identity` converts, and map and set
 //! entries in strictly ascending order, which is how they are written, so equal states encode to
 //! equal bytes. No rule of [`State::apply`] is applied: a command it would reject converts both
-//! ways unchanged. The status and the requests and answers of [`crate::api`] are in `api`.
+//! ways unchanged. A state is also refused when its parts contradict each other, which no state
+//! made by applying commands does. The status and the requests and answers of [`crate::api`] are
+//! in `api`.
 //!
 //! The generated messages print their bytes in full with `{:?}`, and the `Found` command and the
 //! state hold the authority's private key, so nothing here formats a message, and [`WireError`]
@@ -65,6 +67,8 @@ pub enum WireFault {
     NotAppName,
     #[error("is not in strictly ascending order")]
     NotAscending,
+    #[error("contradicts the rest of the state")]
+    Inconsistent,
     /// A membership's configuration names a node its node list does not hold.
     #[error("names node {node}, which is not among the membership's nodes")]
     NodeNotFound { node: NodeId },
@@ -530,7 +534,7 @@ impl From<State> for proto::State {
 }
 
 /// Rebuilds exactly the state that was written: an absent `replaced_voters` is `None`, a present
-/// one is `Some`, even when it is empty.
+/// one is `Some`, even when it is empty. A state whose parts contradict each other is refused.
 impl TryFrom<proto::State> for State {
     type Error = WireError;
 
@@ -611,7 +615,7 @@ impl TryFrom<proto::State> for State {
             .map(|voters| node_set("State.replaced_voters", voters.nodes))
             .transpose()?;
 
-        Ok(State {
+        let state = State {
             authority,
             commissions: ascending("State.commissions", commissions)?,
             admissions: ascending("State.admissions", admissions)?,
@@ -626,7 +630,12 @@ impl TryFrom<proto::State> for State {
             moves: ascending("State.moves", read_moves(message.moves)?)?,
             last_moves: ascending("State.last_moves", read_last_moves(message.last_moves)?)?,
             last_move_id: message.last_move_id,
-        })
+        };
+        state.check_consistency().map_err(|field| WireError {
+            field,
+            fault: WireFault::Inconsistent,
+        })?;
+        Ok(state)
     }
 }
 

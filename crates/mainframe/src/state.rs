@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::app::{AppName, Component};
 
 mod apps;
+mod consistency;
 mod machines;
 mod moves;
 
@@ -213,7 +214,8 @@ pub enum RestartReason {
     Stuck,
 }
 
-/// The last time a machine restarted an app's unit under its current placement.
+/// The last time a machine restarted an app's unit under its current placement, by the times the
+/// machine reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct UnitRestart {
     /// The incarnation the unit ran under.
