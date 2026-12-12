@@ -15,11 +15,12 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 use wasmtime::AsContextMut;
-use wasmtime::component::{Accessor, TaskGroupHook, TaskGroupId};
+use wasmtime::component::{Accessor, ResourceTableError, TaskGroupHook, TaskGroupId};
 use wasmtime_wasi_http::WasiHttpView;
 use wasmtime_wasi_http::handler::{Prepared, Proxy};
 
 use super::{CaptureOrder, Job, Started, Unit, Work};
+use crate::limits::OverMemory;
 use crate::snapshot::capture_instance;
 use crate::{CaptureError, Restart, RestartReason, UnitError, UnitState};
 
@@ -94,9 +95,10 @@ pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
             .await;
 
         let order = match ended {
-            Ok(Some(order)) => order,
-            Ok(None) => break Ok(()),
-            Err(error) => break Err(error),
+            Ok(Ok(Some(order))) => order,
+            Ok(Ok(None)) => break Ok(()),
+            // The guest trapped, or can serve no more.
+            Ok(Err(error)) | Err(error) => break Err(error),
         };
         let captured = if order.instance == number {
             capture_instance(&mut store, instance, &movable, handles).await
@@ -109,14 +111,19 @@ pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
         drop(order.reply.send(captured));
     };
 
-    let detail = match ended {
-        Ok(()) => "the instance stopped serving".to_owned(),
-        Err(error) => format!("{error:#}"),
-    };
-    let reason = if store.data().limits.refused() {
-        RestartReason::OutOfMemory
-    } else {
-        RestartReason::Trapped
+    let (reason, detail) = match ended {
+        Ok(()) => (
+            RestartReason::Trapped,
+            "the instance stopped serving".to_owned(),
+        ),
+        Err(error) => {
+            let reason = if error.is::<OverMemory>() {
+                RestartReason::OutOfMemory
+            } else {
+                RestartReason::Trapped
+            };
+            (reason, format!("{error:#}"))
+        }
     };
     Restart { reason, detail }
 }
@@ -124,7 +131,7 @@ pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
 /// Runs the requests of `queue` in the store, and marks a request's guest task over when the
 /// store's hook reports its exit, until an order to capture finds the store idle; returns that
 /// order. An order whose deadline passes first is answered [`CaptureError::Busy`], and serving
-/// goes on.
+/// goes on. Fails when the instance can take no further request.
 async fn serve_until_idle_capture(
     accessor: &Accessor<UnitState>,
     proxy: &Proxy,
@@ -132,7 +139,7 @@ async fn serve_until_idle_capture(
     queue: &mut mpsc::UnboundedReceiver<Work>,
     starting: &Mutex<Option<u64>>,
     exits: &mut mpsc::UnboundedReceiver<u64>,
-) -> Option<CaptureOrder> {
+) -> wasmtime::Result<Option<CaptureOrder>> {
     let mut serving = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -155,7 +162,7 @@ async fn serve_until_idle_capture(
                         waited = tokio::time::timeout_at(order.deadline, idle) => waited,
                     };
                     if waited.is_ok() {
-                        return Some(order);
+                        return Ok(Some(order));
                     }
 
                     drop(order.reply.send(Err(CaptureError::Busy)));
@@ -164,20 +171,22 @@ async fn serve_until_idle_capture(
             Some(request) = exits.recv() => {
                 unit.update(request, |request| request.guest_task = false);
             }
-            Some(()) = serving.next(), if !serving.is_empty() => {}
-            else => return None,
+            Some(served) = serving.next(), if !serving.is_empty() => served?,
+            else => return Ok(None),
         }
     }
 }
 
 /// Runs one request in the store and hands its answer to the caller, if the caller is still there.
+/// Fails when the guest holds so many resources of the host that the request does not fit beside
+/// them: it could not be handed any later one either.
 async fn serve(
     accessor: &Accessor<UnitState>,
     proxy: &Proxy,
     unit: &Arc<Unit>,
     starting: &Mutex<Option<u64>>,
     job: Job,
-) {
+) -> wasmtime::Result<()> {
     let Job {
         id,
         request,
@@ -203,20 +212,21 @@ async fn serve(
     });
     let answer = match prepared {
         Ok(prepared) => match prepared.run(accessor, std::future::pending()).await {
-            Ok(_) => receiver.await.map_err(|_| UnitError::Abandoned),
+            Ok(_) => receiver
+                .await
+                .map_err(|_| UnitError::Abandoned)
+                .and_then(|reply| reply.map_err(|error| UnitError::Failed(format!("{error:#}"))))
+                .and_then(|response| unit.attach(id, response)),
             Err(error) => Err(UnitError::Host(format!("{error:#}"))),
         },
+        Err(error) if matches!(error.downcast_ref(), Some(ResourceTableError::Full)) => {
+            return Err(error.context("the unit holds as many host resources as it may"));
+        }
         // The request never reached the guest. Its fault, if it is the request's, went to `receiver`.
         Err(error) => Err(match receiver.await {
             Ok(Err(cause)) => UnitError::InvalidRequest(format!("{cause:#}")),
             _ => UnitError::Host(format!("{error:#}")),
         }),
-    };
-
-    let answer = match answer {
-        Ok(Ok(response)) => unit.attach(id, response),
-        Ok(Err(error)) => Err(UnitError::Failed(format!("{error:#}"))),
-        Err(error) => Err(error),
     };
     // A caller that has gone drops the answer, and with it the body's hold.
     drop(respond.send(answer));
@@ -225,4 +235,5 @@ async fn serve(
         // A request whose task never started has none to wait for.
         request.guest_task &= started;
     });
+    Ok(())
 }

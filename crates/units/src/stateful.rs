@@ -46,8 +46,8 @@ use wasmtime_wasi_http::WasiBody;
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 
 use crate::{
-    CaptureError, Compiled, EpochTicks, Restart, STATEFUL_MEMORY, STATEFUL_TURNS, STUCK_GRACE,
-    UNIT_DEADLINE, UnitError, UnitState, compile_blocking, new_store,
+    CaptureError, Compiled, EpochTicks, Restart, START_LIMIT, STATEFUL_MEMORY, STATEFUL_TURNS,
+    STUCK_GRACE, UNIT_DEADLINE, UnitError, UnitState, compile_blocking, new_store,
 };
 pub(crate) use caller::Turn;
 use caller::{Answer, BodyHold, BodySlot, Registered};
@@ -220,11 +220,14 @@ impl Unit {
             running: HashMap::new(),
             exited,
         });
-        let instance = build
-            .pre
-            .instance_pre()
-            .instantiate_async(&mut store)
+        // Instantiating runs the guest's start code, which may never return. The guest yields on
+        // every epoch tick, so dropping the future ends it.
+        let instantiating = build.pre.instance_pre().instantiate_async(&mut store);
+        let instance = tokio::time::timeout(START_LIMIT, instantiating)
             .await
+            .map_err(|_| {
+                UnitError::InvalidComponent(format!("it did not start within {START_LIMIT:?}"))
+            })?
             .map_err(invalid)?;
         let service = Service::new(&mut store, &instance).map_err(invalid)?;
         store.data_mut().limits.started();
@@ -466,7 +469,7 @@ impl Unit {
     }
 
     /// Fails everything in flight, reports the restart and starts a fresh instance. Returns its
-    /// driver, or `None` when the unit is gone or could not start again. A unit that could not
+    /// driver, or `None` when the unit is gone, also while it starts, or could not start again. A unit that could not
     /// start again is dead with the reason: its queue is closed, and the orders to capture in it
     /// are answered with the reason.
     async fn restart(
@@ -487,7 +490,18 @@ impl Unit {
                 .unwrap_or_else(PoisonError::into_inner)
                 .send((self.app.clone(), restart)),
         );
-        let error = match self.start_fresh().await {
+        // Starting can take up to [`START_LIMIT`], which an unload does not wait out. The
+        // requests admitted meanwhile have not reached the unit.
+        let started = tokio::select! {
+            biased;
+            // `gone` has no permits, so waiting for one ends only when it is closed.
+            _ = self.gone.acquire() => {
+                self.fail_all(&UnitError::Gone);
+                return None;
+            }
+            started = self.start_fresh() => started,
+        };
+        let error = match started {
             Ok(started) => return Some(tokio::spawn(drive(Arc::clone(self), started))),
             Err(error) => error,
         };

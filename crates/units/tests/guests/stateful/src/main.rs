@@ -20,6 +20,8 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static HELD: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// What `/pin` holds on to: a handle to a resource of the host.
 static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
+/// What `/hoard` holds on to.
+static HOARD: Mutex<Vec<Fields>> = Mutex::new(Vec::new());
 
 /// Answers `/` by counting; every other route misbehaves:
 ///
@@ -36,6 +38,11 @@ static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
 ///   `&every=E` only every E-th byte, which leaves the memory in many small pieces.
 /// - `/pages` answers with the size of the guest's linear memory in 64 KiB pages.
 /// - `/pin` holds a `wasi:http` `Fields` handle in a static; `/usepin` uses it later.
+/// - `/pad?kib=N` appends a value of N KiB to the header map `/pin` holds.
+/// - `/hoard?fields=N` creates N more header maps and keeps them; with `&later=MS` it answers at
+///   once and creates them MS ms later.
+/// - `/streams?n=N` creates N streams and never drops them.
+/// - `/try-grow?pages=N` asks for N more pages of memory and carries on if it is refused.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
     let uri = request.uri();
@@ -57,6 +64,7 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
         "/trap" | "/hang" | "/late" => waiting(uri).await,
         "/after" | "/linger" => working_on(uri),
         "/grow" | "/pin" | "/usepin" => holding(uri)?,
+        "/pad" | "/hoard" | "/streams" | "/try-grow" => taking(uri)?,
         _ => count(),
     };
     Ok(Response::new(Body::from(content)))
@@ -124,6 +132,62 @@ fn holding(uri: &Uri) -> Result<String, Error> {
         },
     };
     Ok(answer)
+}
+
+/// The routes that take as much as they can of what the host holds for the guest.
+fn taking(uri: &Uri) -> Result<String, Error> {
+    let answer = match uri.path() {
+        "/pad" => {
+            let value = vec![b'x'; usize::try_from(number(uri, "kib"))? * 1024];
+            match lock(&PINNED).as_ref() {
+                Some(fields) => match fields.append("x-pad", &value) {
+                    Ok(()) => "padded\n".to_owned(),
+                    Err(error) => format!("refused: {error:?}\n"),
+                },
+                None => "nothing pinned\n".to_owned(),
+            }
+        }
+
+        "/hoard" => hoard(number(uri, "fields"), number(uri, "later")),
+        "/streams" => {
+            for _ in 0..number(uri, "n") {
+                std::mem::forget(wasip3::wit_stream::new::<u8>());
+            }
+
+            "opened\n".to_owned()
+        }
+
+        _ => {
+            let pages = usize::try_from(number(uri, "pages"))?;
+            match core::arch::wasm32::memory_grow::<0>(pages) {
+                usize::MAX => "refused\n".to_owned(),
+                _ => "grew\n".to_owned(),
+            }
+        }
+    };
+    Ok(answer)
+}
+
+/// Keeps `count` more header maps: now, or `later` ms after the answer.
+fn hoard(count: u64, later: u64) -> String {
+    let take = move || {
+        let mut held = lock(&HOARD);
+        for _ in 0..count {
+            held.push(Fields::new());
+        }
+
+        format!("held={}\n", held.len())
+    };
+    if later == 0 {
+        return take();
+    }
+
+    // Dropping the handle leaves the work running.
+    drop(wasip3::spawn_local(async move {
+        task::sleep(Duration::from_millis(later)).await;
+        take();
+    }));
+    "hoarding\n".to_owned()
 }
 
 /// Adds one to the count and answers with it.

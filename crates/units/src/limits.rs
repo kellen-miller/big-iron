@@ -1,6 +1,44 @@
-//! What one store may hold: linear memory up to a cap, and a few instances, memories and tables.
+//! What one store may hold: linear memory up to a cap, a few instances, memories and tables, and,
+//! in the host, a bounded number of resources of a bounded size.
+//!
+//! # What a unit can hold in the host
+//!
+//! A guest pays for none of this out of its linear memory, so each part has a limit of its own.
+//! The largest thing one entry of the host's resource table can be is a request the guest built:
+//!
+//! | part | bytes | limit |
+//! |---|---|---|
+//! | method name | 128 KiB | [`UNIT_CALL_BYTES`], as `http` sets none |
+//! | path and query | 64 KiB | `http` |
+//! | authority | 64 KiB | `http` |
+//! | header map | 128 KiB | [`UNIT_FIELD_BYTES`], times the map's own overhead |
+//!
+//! That is 384 KiB, and [`UNIT_HANDLES`] of them are 96 MiB. Streams, futures, waitable sets and
+//! tasks add [`UNIT_ASYNC_HANDLES`] entries of under 1 KiB, 16 MiB, and the tables of the guest's
+//! modules, 16 of 100,000 pointers, 12 MiB. Together some 128 MiB at the very most: twice what a
+//! stateful unit may hold of linear memory
+//! ([`STATEFUL_MEMORY`](crate::STATEFUL_MEMORY)) and four times what a request of a stateless one
+//! may ([`UNIT_MEMORY`](crate::UNIT_MEMORY)).
 
 use wasmtime::ResourceLimiter;
+
+/// Entries the host's resource table of one store holds: every request, response, header map and
+/// WASI 0.2 stream or pollable the guest has and has not dropped. A full stateful unit has 16
+/// requests in flight, so this leaves 16 entries for each. A guest that needs one more traps.
+pub(crate) const UNIT_HANDLES: usize = 256;
+/// Entries of the table Wasmtime keeps for the component model's concurrency: tasks, streams,
+/// futures and waitable sets. A guest that needs one more traps.
+pub(crate) const UNIT_ASYNC_HANDLES: usize = 16 * 1024;
+/// Bytes of names and values one header map the guest writes to may hold. A write past it is
+/// refused with an error the guest can handle.
+pub(crate) const UNIT_FIELD_BYTES: usize = 32 * 1024;
+/// Bytes the guest may hand the host in one call, which is what bounds the strings the host keeps
+/// that have no limit of their own. A call that passes more traps. Bytes of a WASI 0.3 body do
+/// not count, and a WASI 0.2 body is written in [`UNIT_BODY_CHUNK`] pieces at most.
+pub(crate) const UNIT_CALL_BYTES: usize = 128 * 1024;
+/// Bytes a WASI 0.2 guest may write to a body in one call, which the host buffers until the body
+/// is read. A guest may start bodies that nobody will read, so each holds up to two of these.
+pub(crate) const UNIT_BODY_CHUNK: usize = 64 * 1024;
 
 /// Core instances one component may create.
 const UNIT_INSTANCES: usize = 16;
@@ -15,6 +53,14 @@ const UNIT_TABLES: usize = 16;
 /// Elements one table may grow to; each costs the host a pointer.
 const UNIT_TABLE_ELEMENTS: usize = 100_000;
 
+/// The guest asked for more linear memory than its store may hold. It ends the guest where it
+/// asked, as a trap does.
+#[derive(Debug, thiserror::Error)]
+#[error("out of memory: the guest needs more than the {cap} bytes it may hold")]
+pub(crate) struct OverMemory {
+    cap: usize,
+}
+
 /// Caps one store at a number of bytes across all of its linear memories, which Wasmtime's
 /// `StoreLimits` counts one by one, and at a few instances and tables.
 pub(crate) struct UnitLimits {
@@ -23,8 +69,6 @@ pub(crate) struct UnitLimits {
     /// Bytes of linear memory granted so far. A growth that was granted but then failed stays
     /// counted, which only makes the limit stricter.
     memory: usize,
-    /// Set once a growth was refused for lack of room under the cap.
-    refused: bool,
     /// Every linear memory the store holds. The limiter is not told which memory it is asked
     /// about. All memories are created while the instance starts, and a new memory starts from
     /// nothing, so a request from nothing before [`UnitLimits::started`] is for a new memory, and
@@ -47,16 +91,9 @@ impl UnitLimits {
         UnitLimits {
             cap,
             memory: 0,
-            refused: false,
             memories: Vec::new(),
             started: false,
         }
-    }
-
-    /// Whether a growth was ever refused for lack of room under the cap. A guest that is refused
-    /// memory it needs usually crashes, so this is how a crash is told from running out of memory.
-    pub(crate) fn refused(&self) -> bool {
-        self.refused
     }
 
     /// Marks the instance as started: every memory it has exists now.
@@ -91,8 +128,7 @@ impl ResourceLimiter for UnitLimits {
 
         let memory = self.memory.saturating_sub(current).saturating_add(desired);
         if memory > self.cap {
-            self.refused = true;
-            return Ok(false);
+            return Err(OverMemory { cap: self.cap }.into());
         }
 
         self.memory = memory;
