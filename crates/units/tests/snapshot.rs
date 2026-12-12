@@ -2,6 +2,7 @@
 //! `Units`, as a process on another machine would.
 
 mod guests;
+mod moving;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,38 +12,15 @@ use big_iron_units::{
 };
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use wasmparser::{DataKind, Instance, Parser, Payload};
 
-use guests::{component, get, send, text};
+use guests::{component, get, send};
+use moving::{BOUNDED, BOUNDED_PAGES, CAP_PAGES, PATIENCE, STATEFUL, ask, fill, started};
 
 const HELLO: &str = "hello";
 const COUNTER: &str = "counter";
-const STATEFUL: &str = "stateful";
-/// A guest like [`STATEFUL`] whose memory declares a 16 MiB maximum.
-const BOUNDED: &str = "bounded";
-/// How long the tests let a capture wait for requests to end.
-const PATIENCE: Duration = Duration::from_secs(10);
-/// Pages the cap of 64 MiB lets a stateful unit's memory grow to.
-const CAP_PAGES: usize = 1024;
-/// Pages the memory of [`BOUNDED`] declares as its largest size.
-const BOUNDED_PAGES: usize = 256;
-
-/// Sends a `GET` for `path` to `app` and reads the answer.
-async fn ask(units: &Units, app: &str, path: &str) -> String {
-    let response = send(units, app, get(path))
-        .await
-        .unwrap_or_else(|error| panic!("{path} was not answered: {error}"));
-    text(response.into_body()).await
-}
-
-/// Starts units with the guest `app` loaded under its own name.
-async fn started(app: &str) -> Units {
-    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
-    units
-        .load(app, &component(app))
-        .await
-        .unwrap_or_else(|error| panic!("loading {app}: {error}"));
-    units
-}
+/// Core instances one component may create.
+const INSTANCES: u8 = 16;
 
 /// Captures `app`, passes the snapshot through its bytes, and restores it into new units, which
 /// serve at once.
@@ -63,29 +41,82 @@ async fn moved(from: &Units, app: &str) -> Units {
     to
 }
 
-/// The size of the memory of the guest of `app`, in pages.
-async fn pages(units: &Units, app: &str) -> usize {
-    let answer = ask(units, app, "/pages").await;
-    answer
-        .trim()
-        .strip_prefix("pages=")
-        .and_then(|pages| pages.parse().ok())
-        .unwrap_or_else(|| panic!("/pages answered {answer:?}"))
+/// The data segments of the modules in the component a snapshot carries.
+#[derive(Debug, Default)]
+struct Segments {
+    total: usize,
+    /// Those that are not copied into memory at the start: what a rewrite leaves of the active
+    /// segments of its input.
+    passive: usize,
 }
 
-/// Grows the memory of the guest of `app` until at most one page of the `limit` pages is left.
-async fn fill(units: &Units, app: &str, limit: usize) {
-    loop {
-        let room = limit - pages(units, app).await;
-        if room <= 1 {
-            return;
-        }
+/// The component a snapshot carries, which follows the header: the magic, the format version, the
+/// digest, the Wasmtime version with its length, the kind and the component's length.
+fn carried(snapshot: &Snapshot) -> Vec<u8> {
+    let header = 8 + 4 + 32 + 2 + snapshot.wasmtime().len() + 1 + 8;
+    snapshot.to_bytes().split_off(header)
+}
 
-        // Far from the limit, take most of the room; near it, a little at a time, so that a
-        // growth never overshoots.
-        let kib = if room > 4 { (room - 3) * 64 - 16 } else { 16 };
-        ask(units, app, &format!("/grow?kib={kib}")).await;
+/// Every section and module of a component, those of the modules in it too.
+fn payloads(component: &[u8]) -> Vec<Payload<'_>> {
+    Parser::new(0)
+        .parse_all(component)
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|error| panic!("reading a component: {error}"))
+}
+
+fn segments(snapshot: &Snapshot) -> Segments {
+    let component = carried(snapshot);
+    let mut segments = Segments::default();
+    for payload in payloads(&component) {
+        let Payload::DataSection(reader) = payload else {
+            continue;
+        };
+
+        for data in reader {
+            let data = data.unwrap_or_else(|error| panic!("reading a data segment: {error}"));
+            let passive = matches!(data.kind, DataKind::Passive);
+            segments.total += 1;
+            segments.passive += usize::from(passive);
+        }
     }
+
+    segments
+}
+
+/// `component` with empty modules added and instantiated until it creates `instances` core
+/// instances.
+fn with_instances(component: &[u8], instances: u8) -> Vec<u8> {
+    let mut modules = 0;
+    let mut created = 0;
+    for payload in payloads(component) {
+        match payload {
+            Payload::ModuleSection { .. } => modules += 1,
+            Payload::InstanceSection(reader) => {
+                created += reader
+                    .into_iter()
+                    .filter(|instance| matches!(instance, Ok(Instance::Instantiate { .. })))
+                    .count();
+            }
+
+            _ => {}
+        }
+    }
+
+    assert!(
+        created < usize::from(instances),
+        "the guest creates {created} already"
+    );
+    let created = u8::try_from(created).unwrap_or(instances);
+    let mut component = component.to_vec();
+    for module in (modules..).take(usize::from(instances - created)) {
+        // A core module section holding the empty module, then a core instance section with one
+        // instantiation of it, with no arguments.
+        component.extend_from_slice(b"\x01\x08\0asm\x01\0\0\0");
+        component.extend_from_slice(&[2, 4, 1, 0, module, 0]);
+    }
+
+    component
 }
 
 #[tokio::test]
@@ -136,18 +167,86 @@ async fn a_restored_unit_can_be_captured_and_restored_again_twice() {
     let second = moved(&first, COUNTER).await;
     assert_eq!(ask(&second, COUNTER, "/").await, "counter=3\n");
 
-    // A restored unit captured before it has served, still frozen, holds the same state.
-    let snapshot = second.capture(COUNTER, PATIENCE).await.unwrap();
-    let third = Units::start().unwrap();
-    third
-        .restore(COUNTER, &snapshot, &component(COUNTER))
-        .await
-        .unwrap();
-    third.resume(COUNTER).await.unwrap();
+    let third = moved(&second, COUNTER).await;
     assert_eq!(ask(&third, COUNTER, "/").await, "counter=4\n");
+}
 
-    let fourth = moved(&third, COUNTER).await;
-    assert_eq!(ask(&fourth, COUNTER, "/").await, "counter=5\n");
+#[tokio::test]
+async fn a_unit_moved_five_times_keeps_its_state_and_gathers_no_data_segments() {
+    let mut units = started(STATEFUL).await;
+    let mut carried = Vec::new();
+    for count in 1..=5 {
+        assert_eq!(
+            ask(&units, STATEFUL, "/").await,
+            format!("counter={count}\n")
+        );
+        let snapshot = units.capture(STATEFUL, PATIENCE).await.unwrap();
+        carried.push(segments(&snapshot));
+        let to = Units::start().unwrap();
+        to.restore(STATEFUL, &snapshot, &component(STATEFUL))
+            .await
+            .unwrap();
+        to.resume(STATEFUL).await.unwrap();
+        units = to;
+    }
+
+    // A unit that was never moved and served as many requests.
+    let loaded = started(STATEFUL).await;
+    for _ in 1..=5 {
+        ask(&loaded, STATEFUL, "/").await;
+    }
+
+    let never_moved = segments(&loaded.capture(STATEFUL, PATIENCE).await.unwrap());
+    // Every snapshot is a rewrite of the deployed component: the passive segments are those the
+    // deployed component's became, and the others are the memory's, which move after move are no
+    // more than a loaded unit's.
+    assert!(never_moved.passive > 0, "{never_moved:?}");
+    assert!(
+        carried.iter().all(|one| one.passive == never_moved.passive),
+        "{carried:?}, never moved: {never_moved:?}"
+    );
+    assert!(
+        carried.iter().all(|one| one.total <= never_moved.total),
+        "{carried:?}, never moved: {never_moved:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_component_that_uses_every_instance_it_may_is_movable() {
+    let component = with_instances(&component(STATEFUL), INSTANCES);
+    let units = Units::start().unwrap();
+    units.load(STATEFUL, &component).await.unwrap();
+    assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
+
+    let snapshot = units.capture(STATEFUL, PATIENCE).await.unwrap();
+    let to = Units::start().unwrap();
+    to.restore(STATEFUL, &snapshot, &component).await.unwrap();
+    to.resume(STATEFUL).await.unwrap();
+
+    assert_eq!(ask(&to, STATEFUL, "/").await, "counter=2\n");
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_component_does_not_fit_its_kind_is_refused() {
+    let units = started(HELLO).await;
+    // A stateless unit's snapshot ends with its kind and a component length of zero.
+    let bytes = units.capture(HELLO, PATIENCE).await.unwrap().to_bytes();
+    let length = bytes.len() - 8;
+
+    let mut stateless = bytes.clone();
+    // It is refused on the length it claims, before the component is read.
+    stateless[length..].copy_from_slice(&1_u64.to_be_bytes());
+    assert_eq!(
+        Snapshot::from_bytes(&stateless).unwrap_err(),
+        SnapshotError::StatelessWithComponent
+    );
+
+    let mut stateful = bytes;
+    stateful[length - 1] = 1;
+    assert_eq!(
+        Snapshot::from_bytes(&stateful).unwrap_err(),
+        SnapshotError::StatefulWithoutComponent
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -328,7 +427,7 @@ async fn a_guest_that_holds_a_handle_is_refused_and_keeps_working() {
 async fn a_guest_with_no_room_to_grow_is_refused_and_keeps_its_count() {
     let units = started(STATEFUL).await;
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
-    fill(&units, STATEFUL, CAP_PAGES).await;
+    fill(&units, STATEFUL, CAP_PAGES - 1).await;
 
     let refused = units.capture(STATEFUL, PATIENCE).await;
     assert_eq!(refused.unwrap_err(), CaptureError::Full);
@@ -345,7 +444,7 @@ async fn a_guest_whose_memory_is_at_its_declared_maximum_is_refused_and_keeps_it
     units.capture(BOUNDED, PATIENCE).await.unwrap();
     units.resume(BOUNDED).await.unwrap();
 
-    fill(&units, BOUNDED, BOUNDED_PAGES).await;
+    fill(&units, BOUNDED, BOUNDED_PAGES - 1).await;
     let refused = units.capture(BOUNDED, PATIENCE).await;
     assert_eq!(refused.unwrap_err(), CaptureError::Full);
 

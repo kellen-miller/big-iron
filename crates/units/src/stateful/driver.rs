@@ -145,10 +145,16 @@ async fn serve_until_idle_capture(
                 }
                 // The caller holds every turn, so every request has left flight: the `serving`
                 // futures have finished, and nothing a request started is left. A guest task
-                // the store still runs is waited for, within the caller's patience.
-                Work::Capture(order) => {
+                // the store still runs is waited for, within the caller's patience. A caller
+                // that gives up hands its turns back, so the wait ends then too, for the
+                // requests that take them.
+                Work::Capture(mut order) => {
                     let idle = std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx));
-                    if tokio::time::timeout_at(order.deadline, idle).await.is_ok() {
+                    let waited = tokio::select! {
+                        () = order.reply.closed() => continue,
+                        waited = tokio::time::timeout_at(order.deadline, idle) => waited,
+                    };
+                    if waited.is_ok() {
                         return Some(order);
                     }
 

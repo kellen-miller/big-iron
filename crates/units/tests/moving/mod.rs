@@ -1,0 +1,62 @@
+//! What the tests that capture units share: a unit of a guest, questions to it, and the size of
+//! its memory.
+
+use std::time::Duration;
+
+use big_iron_units::Units;
+
+use crate::guests::{component, get, send, text};
+
+/// A guest that counts, grows its memory and holds handles on request.
+pub(crate) const STATEFUL: &str = "stateful";
+/// A guest like [`STATEFUL`] whose memory declares a 16 MiB maximum.
+pub(crate) const BOUNDED: &str = "bounded";
+/// How long the tests let a capture wait.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+/// Pages the cap of 64 MiB lets a stateful unit's memory grow to.
+pub(crate) const CAP_PAGES: usize = 1024;
+/// Pages the memory of [`BOUNDED`] declares as its largest size.
+pub(crate) const BOUNDED_PAGES: usize = 256;
+
+/// Sends a `GET` for `path` to `app` and reads the answer.
+pub(crate) async fn ask(units: &Units, app: &str, path: &str) -> String {
+    let response = send(units, app, get(path))
+        .await
+        .unwrap_or_else(|error| panic!("{path} was not answered: {error}"));
+    text(response.into_body()).await
+}
+
+/// Starts units with the guest `app` loaded under its own name.
+pub(crate) async fn started(app: &str) -> Units {
+    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    units
+        .load(app, &component(app))
+        .await
+        .unwrap_or_else(|error| panic!("loading {app}: {error}"));
+    units
+}
+
+/// The size of the memory of the guest of `app`, in pages.
+pub(crate) async fn pages(units: &Units, app: &str) -> usize {
+    let answer = ask(units, app, "/pages").await;
+    answer
+        .trim()
+        .strip_prefix("pages=")
+        .and_then(|pages| pages.parse().ok())
+        .unwrap_or_else(|| panic!("/pages answered {answer:?}"))
+}
+
+/// Grows the memory of the guest of `app` until it has `target` pages.
+pub(crate) async fn fill(units: &Units, app: &str, target: usize) {
+    loop {
+        let room = target.saturating_sub(pages(units, app).await);
+        if room == 0 {
+            return;
+        }
+
+        // Far from the target, take most of the room; near it, a little at a time, so that a
+        // growth never overshoots.
+        let kib = if room > 4 { (room - 3) * 64 - 16 } else { 16 };
+        ask(units, app, &format!("/grow?kib={kib}")).await;
+    }
+}

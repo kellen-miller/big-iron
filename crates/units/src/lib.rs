@@ -22,6 +22,7 @@
 //! [`Units::restore`] starts a unit from one, with its state.
 
 mod limits;
+mod runs;
 mod snapshot;
 mod stateful;
 mod stateless;
@@ -159,6 +160,8 @@ pub struct Units {
     components: Mutex<HashMap<String, Arc<Loaded>>>,
     /// The places of stateless units.
     places: Arc<Semaphore>,
+    /// One permit, which a capture of a stateful unit holds while Wizer runs for it.
+    capturing: Arc<Semaphore>,
     ticks: Arc<EpochTicks>,
     /// Where stateful units report their restarts.
     feed: stateful::Feed,
@@ -180,8 +183,27 @@ struct Loaded {
     gone: Arc<Semaphore>,
     kind: Kind,
     /// Every turn of the unit, while it is frozen: nothing is in flight and [`Units::admit`]
-    /// waits. The lock is held while the unit is captured.
+    /// waits. A capture puts them here only once it has succeeded, and holds the lock while it
+    /// runs.
     frozen: tokio::sync::Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl Loaded {
+    /// What a capture waits for, until `deadline` or until the unit is unloaded or replaced.
+    async fn within<F: Future>(
+        &self,
+        deadline: Instant,
+        waiting: F,
+    ) -> Result<F::Output, CaptureError> {
+        // `gone` has no permits, so waiting for one ends only when it is closed.
+        tokio::select! {
+            biased;
+            _ = self.gone.acquire() => Err(CaptureError::NotLoaded),
+            waited = tokio::time::timeout_at(deadline, waiting) => {
+                waited.map_err(|_| CaptureError::Busy)
+            }
+        }
+    }
 }
 
 enum Kind {
@@ -282,6 +304,7 @@ impl Units {
             linker,
             components: Mutex::new(HashMap::new()),
             places: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
+            capturing: Arc::new(Semaphore::new(1)),
             ticks,
             feed: Arc::new(Mutex::new(sender)),
             unclaimed: Mutex::new(Some(receiver)),

@@ -4,6 +4,8 @@ use wasmtime::ResourceLimiter;
 
 /// Core instances one component may create.
 const UNIT_INSTANCES: usize = 16;
+/// Core instances Wizer adds to a component it instruments: the one that reads the others' state.
+const WIZER_INSTANCES: usize = 1;
 /// Linear memories one instance may create. Equal to the instance cap: empty memories cost
 /// nothing against the memory cap, but each reserves address space, so Wasmtime's default of
 /// 10,000 would let a guest use up the machine's address space.
@@ -122,7 +124,7 @@ impl ResourceLimiter for UnitLimits {
     }
 
     fn instances(&self) -> usize {
-        UNIT_INSTANCES
+        UNIT_INSTANCES + WIZER_INSTANCES
     }
 
     fn tables(&self) -> usize {
