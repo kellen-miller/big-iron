@@ -31,6 +31,14 @@ pub type OwnedDecommissionRequestView = ::buffa::view::OwnedView<
 pub type OwnedDecommissionResponseView = ::buffa::view::OwnedView<
     crate::generated::bigiron::v1::__buffa::view::DecommissionResponseView<'static>,
 >;
+///Shorthand for `OwnedView<MoveRequestView<'static>>`.
+pub type OwnedMoveRequestView = ::buffa::view::OwnedView<
+    crate::generated::bigiron::v1::__buffa::view::MoveRequestView<'static>,
+>;
+///Shorthand for `OwnedView<MoveResponseView<'static>>`.
+pub type OwnedMoveResponseView = ::buffa::view::OwnedView<
+    crate::generated::bigiron::v1::__buffa::view::MoveResponseView<'static>,
+>;
 impl ::connectrpc::Encodable<crate::generated::bigiron::v1::GetStatusResponse>
 for crate::generated::bigiron::v1::__buffa::view::GetStatusResponseView<'_> {
     fn encode(
@@ -167,6 +175,40 @@ for ::buffa::view::OwnedView<
         )
     }
 }
+impl ::connectrpc::Encodable<crate::generated::bigiron::v1::MoveResponse>
+for crate::generated::bigiron::v1::__buffa::view::MoveResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<crate::generated::bigiron::v1::MoveResponse>
+for ::buffa::view::OwnedView<
+    crate::generated::bigiron::v1::__buffa::view::MoveResponseView<'static>,
+> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
 /// Full service name for this service.
 pub const OPERATOR_SERVICE_SERVICE_NAME: &str = "bigiron.v1.OperatorService";
 /// Static [`Spec`](::connectrpc::Spec) for the `GetStatus` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
@@ -190,6 +232,12 @@ pub const OPERATOR_SERVICE_DEPLOY_SPEC: ::connectrpc::Spec = ::connectrpc::Spec:
 /// Static [`Spec`](::connectrpc::Spec) for the `Decommission` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
 pub const OPERATOR_SERVICE_DECOMMISSION_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
         "/bigiron.v1.OperatorService/Decommission",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `Move` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const OPERATOR_SERVICE_MOVE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/bigiron.v1.OperatorService/Move",
         ::connectrpc::StreamType::Unary,
     )
     .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
@@ -334,6 +382,29 @@ pub trait OperatorService: ::std::marker::Send + ::std::marker::Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 crate::generated::bigiron::v1::DecommissionResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
+    /// Handle the Move RPC.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn r#move<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<
+            '_,
+            crate::generated::bigiron::v1::MoveRequest,
+        >,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                crate::generated::bigiron::v1::MoveResponse,
             > + ::std::marker::Send + use<'a, Self>,
         >,
     > + ::std::marker::Send;
@@ -485,6 +556,35 @@ impl<S: OperatorService> OperatorServiceExt for S {
                 },
             )
             .with_spec(OPERATOR_SERVICE_DECOMMISSION_SPEC)
+            .route_view(
+                OPERATOR_SERVICE_SERVICE_NAME,
+                "Move",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            crate::generated::bigiron::v1::__buffa::view::MoveRequestView<
+                                'static,
+                            >,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                crate::generated::bigiron::v1::MoveRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.r#move(ctx, sreq)
+                                .await?
+                                .encode::<
+                                    crate::generated::bigiron::v1::MoveResponse,
+                                >(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(OPERATOR_SERVICE_MOVE_SPEC)
     }
 }
 /// Type-inference marker used by [`Router::add_service`](::connectrpc::Router::add_service).
@@ -561,6 +661,12 @@ impl<T: OperatorService> ::connectrpc::Dispatcher for OperatorServiceServer<T> {
                 ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(OPERATOR_SERVICE_DECOMMISSION_SPEC),
+                )
+            }
+            "Move" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(OPERATOR_SERVICE_MOVE_SPEC),
                 )
             }
             _ => ::std::option::Option::None,
@@ -663,6 +769,26 @@ impl<T: OperatorService> ::connectrpc::Dispatcher for OperatorServiceServer<T> {
                         .encode::<
                             crate::generated::bigiron::v1::DecommissionResponse,
                         >(format)
+                })
+            }
+            "Move" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        crate::generated::bigiron::v1::MoveRequest,
+                    >(request.encoded()?, format)?;
+                    let req: crate::generated::bigiron::v1::__buffa::view::MoveRequestView<
+                        '_,
+                    > = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        crate::generated::bigiron::v1::MoveRequest,
+                    >::from_parts(&req, &body);
+                    svc.r#move(ctx, req)
+                        .await?
+                        .encode::<crate::generated::bigiron::v1::MoveResponse>(format)
                 })
             }
             _ => ::connectrpc::dispatcher::codegen::unimplemented_unary(path),
@@ -972,6 +1098,43 @@ where
                 &self.config,
                 OPERATOR_SERVICE_DECOMMISSION_SPEC
                     .with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the Move RPC. Sends a request to /bigiron.v1.OperatorService/Move.
+    pub async fn r#move(
+        &self,
+        request: crate::generated::bigiron::v1::MoveRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<
+                crate::generated::bigiron::v1::__buffa::view::MoveResponseView<'static>,
+            >,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.move_with_options(request, ::connectrpc::client::CallOptions::default())
+            .await
+    }
+    /// Call the Move RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn move_with_options(
+        &self,
+        request: crate::generated::bigiron::v1::MoveRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<
+                crate::generated::bigiron::v1::__buffa::view::MoveResponseView<'static>,
+            >,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                OPERATOR_SERVICE_MOVE_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
                 request,
                 options,
             )

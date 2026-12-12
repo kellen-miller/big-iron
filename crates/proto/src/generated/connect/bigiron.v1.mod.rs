@@ -2,3 +2,4 @@
 include!("bigiron.v1.consensus.__connect.rs");
 include!("bigiron.v1.join.__connect.rs");
 include!("bigiron.v1.operator.__connect.rs");
+include!("bigiron.v1.unit.__connect.rs");

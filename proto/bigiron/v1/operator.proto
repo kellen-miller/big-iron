@@ -1,5 +1,5 @@
 // What an operator asks of any machine: the mainframe's status, commissioning a join code,
-// deploying an app and decommissioning a machine.
+// deploying an app, decommissioning a machine and moving an app's unit.
 edition = "2023";
 
 package bigiron.v1;
@@ -16,6 +16,7 @@ service OperatorService {
   rpc Commission(CommissionRequest) returns (CommissionResponse);
   rpc Deploy(DeployRequest) returns (DeployResponse);
   rpc Decommission(DecommissionRequest) returns (DecommissionResponse);
+  rpc Move(MoveRequest) returns (MoveResponse);
 }
 
 // One machine in the status.
@@ -126,4 +127,17 @@ message DecommissionRequest {
 
 message DecommissionResponse {
   Outcome outcome = 1;
+}
+
+message MoveRequest {
+  // The app whose unit moves.
+  string app = 1;
+  // The name of the machine it moves to.
+  string machine = 2;
+}
+
+message MoveResponse {
+  Outcome outcome = 1;
+  // The id of the move, when it began.
+  uint64 move_id = 2 [features.field_presence = EXPLICIT];
 }

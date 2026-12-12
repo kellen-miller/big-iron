@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use big_iron_identity::{Identity, IdentityError, Role, SERVER_NAME, peer_role};
 use big_iron_mainframe::NodeId;
-use big_iron_proto::connect::bigiron::v1::ConsensusServiceClient;
+use big_iron_proto::connect::bigiron::v1::{ConsensusServiceClient, UnitServiceClient};
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{ConnectRpcService, DeadlinePolicy, Limits, Protocol, Router, ServiceRegister};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -570,6 +570,9 @@ pub struct Peer {
 /// The client of another machine's `ConsensusService`, over a gRPC connection [`Peers`] opens.
 pub type ConsensusClient = ConsensusServiceClient<SharedHttp2Connection>;
 
+/// The client of another machine's `UnitService`, over the same kind of connection.
+pub type UnitClient = UnitServiceClient<SharedHttp2Connection>;
+
 /// An open connection to a machine whose certificate was checked to name its node id, for
 /// forwarding.
 struct Connection {
@@ -577,11 +580,13 @@ struct Connection {
     sender: SendRequest<OutgoingBody>,
 }
 
-/// A gRPC client of one machine at one address. Its connection opens on the first call and opens
-/// again after it breaks, each time through [`dial`].
+/// The gRPC clients of one machine at one address, which share one connection. It opens on the
+/// first call and opens again after it breaks, each time through [`dial`].
+#[derive(Clone)]
 struct GrpcClient {
     address: SocketAddr,
     consensus: ConsensusClient,
+    unit: UnitClient,
 }
 
 /// Calls other machines. Keeps per node id one HTTP/2 connection for forwarding and one gRPC
@@ -622,11 +627,22 @@ impl Peers {
     /// fails with a `ConnectError` whose source is that [`TransportError`], `Unreachable` or
     /// `WrongMachine`.
     pub fn consensus(&self, to: &Peer) -> ConsensusClient {
+        self.grpc(to).consensus
+    }
+
+    /// The gRPC client of `to`'s `UnitService`, over the connection [`Peers::consensus`] uses,
+    /// and failing the same ways.
+    pub fn unit(&self, to: &Peer) -> UnitClient {
+        self.grpc(to).unit
+    }
+
+    /// The gRPC clients of `to`, made once per node id and address.
+    fn grpc(&self, to: &Peer) -> GrpcClient {
         let mut clients = lock(&self.clients);
         if let Some(open) = clients.get(&to.node)
             && open.address == to.address
         {
-            return open.consensus.clone();
+            return open.clone();
         }
 
         let connector = self.connector.clone();
@@ -640,18 +656,14 @@ impl Peers {
             .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
             .lazy_with_connector(opener, self.authority.clone())
             .shared(CALLS_WAITING);
-        let consensus = ConsensusServiceClient::new(
-            connection,
-            ClientConfig::new(self.authority.clone()).with_protocol(Protocol::Grpc),
-        );
-        clients.insert(
-            to.node,
-            GrpcClient {
-                address: to.address,
-                consensus: consensus.clone(),
-            },
-        );
-        consensus
+        let config = ClientConfig::new(self.authority.clone()).with_protocol(Protocol::Grpc);
+        let open = GrpcClient {
+            address: to.address,
+            consensus: ConsensusServiceClient::new(connection.clone(), config.clone()),
+            unit: UnitServiceClient::new(connection, config),
+        };
+        clients.insert(to.node, open.clone());
+        open
     }
 
     /// Passes `request` on to `path` on the machine `to`, with its method, headers and body, and

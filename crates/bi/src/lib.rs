@@ -433,6 +433,44 @@ impl Operator {
         applied(endpoint, Outcome::try_from(answer))
     }
 
+    /// Asks the mainframe to move the unit of `app` to the machine named `machine`, and returns
+    /// the move's id once the mainframe has recorded that the move begins. The machine that has
+    /// the unit carries it out after that; the status shows the move in progress and, later, how
+    /// it ended.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no machine answers, or the mainframe refuses: an invalid app name, no machine
+    /// of that name that is up, an app that is not deployed or placed, one already on that
+    /// machine, or another move in progress.
+    pub async fn move_app(&self, app: &str, machine: &str) -> Result<u64, OperatorError> {
+        let request = proto::MoveRequest {
+            app: app.to_owned(),
+            machine: machine.to_owned(),
+            ..Default::default()
+        };
+        let (endpoint, answer) = self
+            .command(|client, options| {
+                let request = request.clone();
+                async move {
+                    let answer = client.move_with_options(request, options).await?;
+                    Ok(answer.into_owned())
+                }
+            })
+            .await?;
+        let proto::MoveResponse {
+            outcome, move_id, ..
+        } = answer;
+        applied(
+            endpoint,
+            Outcome::try_from(outcome.into_option().unwrap_or_default()),
+        )?;
+        move_id.ok_or_else(|| OperatorError::Answer {
+            endpoint,
+            reason: "an applied move has no id".to_owned(),
+        })
+    }
+
     /// Makes one call with `call` at the first machine that answers, and returns that machine's
     /// endpoint and answer. Only a machine that cannot be reached, does not answer in time or
     /// answers `Unavailable` is passed over; a refusal is final.

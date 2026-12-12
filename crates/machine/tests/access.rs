@@ -27,18 +27,22 @@ use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 const JOIN: &str = "/bigiron.v1.JoinService/Join";
-const OPERATOR_METHODS: [&str; 4] = [
+const OPERATOR_METHODS: [&str; 5] = [
     "/bigiron.v1.OperatorService/GetStatus",
     "/bigiron.v1.OperatorService/Commission",
     "/bigiron.v1.OperatorService/Deploy",
     "/bigiron.v1.OperatorService/Decommission",
+    "/bigiron.v1.OperatorService/Move",
 ];
-const CONSENSUS_METHODS: [&str; 5] = [
+/// The methods for machines only: those of `ConsensusService` and of `UnitService`.
+const MACHINE_METHODS: [&str; 7] = [
     "/bigiron.v1.ConsensusService/AppendEntries",
     "/bigiron.v1.ConsensusService/Vote",
     "/bigiron.v1.ConsensusService/PreVote",
     "/bigiron.v1.ConsensusService/InstallSnapshot",
     "/bigiron.v1.ConsensusService/Propose",
+    "/bigiron.v1.UnitService/Prepare",
+    "/bigiron.v1.UnitService/Receive",
 ];
 
 /// One request on a fresh connection made with `tls`, shaped as a gRPC call with an empty
@@ -131,7 +135,7 @@ async fn only_the_founding_operator_and_anyone_on_join_get_in() -> TestResult {
     }
 
     // Every other entry is refused to an anonymous caller.
-    for path in OPERATOR_METHODS.into_iter().chain(CONSENSUS_METHODS) {
+    for path in OPERATOR_METHODS.into_iter().chain(MACHINE_METHODS) {
         let status = send(join_tls(&authority)?, at, Method::POST, path).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
@@ -153,7 +157,7 @@ struct Caller {
     tls: Arc<ClientConfig>,
     join: bool,
     operator: bool,
-    consensus: bool,
+    machine: bool,
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -175,28 +179,28 @@ async fn each_role_reaches_only_its_methods_and_the_json_routes_are_gone() -> Te
             tls: join_tls(&authority)?,
             join: true,
             operator: false,
-            consensus: false,
+            machine: false,
         },
         Caller {
             label: "machine",
             tls: member.client_tls()?,
             join: true,
             operator: false,
-            consensus: true,
+            machine: true,
         },
         Caller {
             label: "operator",
             tls: Arc::clone(&operator.tls),
             join: true,
             operator: true,
-            consensus: false,
+            machine: false,
         },
     ];
     for caller in &callers {
         let methods = [(JOIN, caller.join)]
             .into_iter()
             .chain(OPERATOR_METHODS.map(|path| (path, caller.operator)))
-            .chain(CONSENSUS_METHODS.map(|path| (path, caller.consensus)));
+            .chain(MACHINE_METHODS.map(|path| (path, caller.machine)));
         for (path, reached) in methods {
             let expected = if reached {
                 StatusCode::OK
@@ -239,13 +243,19 @@ async fn each_role_reaches_only_its_methods_and_the_json_routes_are_gone() -> Te
             .await
             .err()
             .map(|error| error.code),
+        client
+            .move_with_options(proto::MoveRequest::default(), options())
+            .await
+            .err()
+            .map(|error| error.code),
     ];
     assert_eq!(
         refusals,
         [
             Some(ErrorCode::InvalidArgument),
             Some(ErrorCode::InvalidArgument),
-            Some(ErrorCode::NotFound)
+            Some(ErrorCode::NotFound),
+            Some(ErrorCode::InvalidArgument)
         ]
     );
 

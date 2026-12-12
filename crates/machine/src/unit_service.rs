@@ -1,0 +1,201 @@
+//! The target's half of a move: the gRPC `UnitService`, which the machine that has an app's unit
+//! calls on the machine the unit is moving to. Both methods are for machines only, and answer only
+//! while this machine's own replicated state shows the move, by id, in progress towards it, placed
+//! on the caller. The state may be a moment behind the caller's, so a call waits up to
+//! [`STATE_WAIT`] for it, and ends early when the state shows that move id began and is over.
+//!
+//! This service never serves a unit. `Receive` restores one frozen and hands it to the reconciler
+//! with [`Local::hold`]; the reconciler adopts it when the state places the app here, and drops it
+//! when the state shows the move gone. A refusal is `FailedPrecondition`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use big_iron_mainframe::{AppName, InvalidAppName, NodeId, State};
+use big_iron_proto::connect::bigiron::v1::{
+    UNIT_SERVICE_PREPARE_SPEC, UNIT_SERVICE_RECEIVE_SPEC, UnitService,
+};
+use big_iron_proto::generated::bigiron::v1 as proto;
+use big_iron_units::{RestoreError, Snapshot, Units};
+use connectrpc::{
+    ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
+};
+use tokio::sync::{Mutex, watch};
+
+use crate::local::Local;
+use crate::transport::{Access, Caller, DEFAULT_MESSAGE_LIMIT, GrpcMethod};
+
+/// The largest `Receive` message: a unit at its cap of 64 MiB, its code and the header.
+pub(crate) const RECEIVE_LIMIT: usize = 96 * 1024 * 1024;
+/// How long a call waits for this machine's state to show the move: the caller may have read a
+/// newer state than this machine has.
+const STATE_WAIT: Duration = Duration::from_secs(2);
+
+/// The methods of `UnitService`, both for machines only.
+pub(crate) const METHODS: [GrpcMethod; 2] = [
+    GrpcMethod::new(
+        UNIT_SERVICE_PREPARE_SPEC.procedure,
+        Access::MachineOnly,
+        DEFAULT_MESSAGE_LIMIT,
+    ),
+    GrpcMethod::new(
+        UNIT_SERVICE_RECEIVE_SPEC.procedure,
+        Access::MachineOnly,
+        RECEIVE_LIMIT,
+    ),
+];
+
+/// The `UnitService` this machine serves.
+pub(crate) struct Handover {
+    node: NodeId,
+    units: Arc<Units>,
+    state: watch::Receiver<Arc<State>>,
+    local: Local,
+    /// The move of each app whose snapshot this service restored last. Held for the whole of a
+    /// `Receive`, so a second copy of a snapshot finds the first one done.
+    received: Mutex<BTreeMap<AppName, u64>>,
+}
+
+impl Handover {
+    pub(crate) fn new(
+        node: NodeId,
+        units: Arc<Units>,
+        state: watch::Receiver<Arc<State>>,
+        local: Local,
+    ) -> Handover {
+        Handover {
+            node,
+            units,
+            state,
+            local,
+            received: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Checks a call: the caller is a machine, the app's name is valid, and this machine's state
+    /// shows move `move_id` of the app in progress towards this machine, with the app placed on
+    /// the caller. Returns the app and that state.
+    async fn expect(
+        &self,
+        ctx: &RequestContext,
+        app: &str,
+        move_id: u64,
+    ) -> Result<(AppName, Arc<State>), ConnectError> {
+        let Some(Caller::Machine { node: caller }) = ctx.extensions().get::<Caller>() else {
+            return Err(ConnectError::permission_denied(
+                "only a machine may call UnitService",
+            ));
+        };
+        let caller = *caller;
+        let app: AppName = app
+            .parse()
+            .map_err(|error: InvalidAppName| ConnectError::invalid_argument(error.to_string()))?;
+
+        let node = self.node;
+        let mut states = self.state.clone();
+        let waited = tokio::time::timeout(
+            STATE_WAIT,
+            states.wait_for(|state| {
+                shows(state, node, &app, move_id) || state.next_move_id() > move_id
+            }),
+        )
+        .await;
+        let state = match waited {
+            Ok(Ok(state)) => Arc::clone(&state),
+            Ok(Err(_)) => return Err(ConnectError::unavailable("this machine is stopping")),
+            Err(_) => Arc::clone(&self.state.borrow()),
+        };
+        if !shows(&state, node, &app, move_id) {
+            return Err(ConnectError::failed_precondition(format!(
+                "this machine's state does not show move {move_id} of {app} in progress towards it"
+            )));
+        }
+
+        if state.placement(&app).map(|placement| placement.node) != Some(caller) {
+            return Err(ConnectError::permission_denied(
+                "the caller is not the machine the app is placed on",
+            ));
+        }
+
+        Ok((app, state))
+    }
+}
+
+/// Whether `state` shows move `move_id` of `app` in progress towards `node`.
+fn shows(state: &State, node: NodeId, app: &AppName, move_id: u64) -> bool {
+    state
+        .moving(app)
+        .is_some_and(|moving| moving.id == move_id && moving.to == node)
+}
+
+impl UnitService for Handover {
+    /// Compiles and starts the app's deployed component under a name no app has, and unloads it
+    /// again: proof that this machine can run it, found before the source pauses anything. The
+    /// units have no way to compile without starting, and nothing serves the scratch name.
+    async fn prepare<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::PrepareRequest>,
+    ) -> ServiceResult<impl Encodable<proto::PrepareResponse> + Send + use<'a>> {
+        let (app, state) = self.expect(&ctx, request.app, request.move_id).await?;
+        let record = state.app(&app).ok_or_else(|| {
+            ConnectError::internal("a move is in progress for an app with no record")
+        })?;
+        let scratch = format!("{app}/prepare");
+        let loaded = self.units.load(&scratch, record.component.bytes()).await;
+        self.units.unload(&scratch);
+        loaded.map_err(|error| {
+            ConnectError::failed_precondition(format!("this machine cannot run {app}: {error}"))
+        })?;
+        Response::ok(proto::PrepareResponse::default())
+    }
+
+    /// Restores the snapshot frozen and holds it for the reconciler. A snapshot of a move it
+    /// already holds is answered with success and nothing else. The state is looked at again
+    /// after the restore, which takes seconds: a move that ended meanwhile leaves nothing here.
+    async fn receive<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::ReceiveRequest>,
+    ) -> ServiceResult<impl Encodable<proto::ReceiveResponse> + Send + use<'a>> {
+        let move_id = request.move_id;
+        let mut received = self.received.lock().await;
+        let (app, state) = self.expect(&ctx, request.app, move_id).await?;
+        let record = state.app(&app).ok_or_else(|| {
+            ConnectError::internal("a move is in progress for an app with no record")
+        })?;
+        // The snapshot is read only for a move this machine's state shows.
+        let snapshot = Snapshot::from_bytes(request.snapshot).map_err(|error| {
+            ConnectError::invalid_argument(format!("the snapshot is unreadable: {error}"))
+        })?;
+
+        let restored = self
+            .units
+            .restore(app.as_str(), &snapshot, record.component.bytes())
+            .await;
+        match restored {
+            Ok(kind) => tracing::info!(%app, move_id, ?kind, "restored the unit a move carries"),
+            Err(RestoreError::Occupied) if received.get(&app) == Some(&move_id) => {
+                return Response::ok(proto::ReceiveResponse::default());
+            }
+
+            Err(error) => {
+                return Err(ConnectError::failed_precondition(format!(
+                    "this machine cannot restore {app}: {error}"
+                )));
+            }
+        }
+
+        if !shows(&self.state.borrow(), self.node, &app, move_id) {
+            self.units.unload(app.as_str());
+            return Err(ConnectError::failed_precondition(format!(
+                "move {move_id} of {app} ended while its unit was restored"
+            )));
+        }
+
+        received.insert(app.clone(), move_id);
+        self.local.hold(&app, move_id);
+        Response::ok(proto::ReceiveResponse::default())
+    }
+}

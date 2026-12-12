@@ -860,7 +860,7 @@ impl RaftNetworkV2<TypeConfig> for Client {
 
 /// The options of a call to another machine: `limit` for the whole call, which the other
 /// machine also stops at, and the largest answer the method's route accepts as a request.
-fn call_options(limit: Duration, answer_limit: usize) -> CallOptions {
+pub(crate) fn call_options(limit: Duration, answer_limit: usize) -> CallOptions {
     CallOptions::default()
         .with_timeout(limit)
         .with_max_message_size(answer_limit)
