@@ -28,7 +28,7 @@ When a check fails, TLC prints the shortest behaviour that breaks the property.
 
 | Specification | Protocol | Checked |
 | --- | --- | --- |
-| `Placement.tla` | Placing app units on machines, restarting them after a machine fails, moving a unit with its state, and changing the voters | Units placed only on machines not marked down, one move at a time, nothing running on a dead machine, down is forever, odd voters, replacing a voter never strands the mainframe, growing strands it only if both new voters die, no two machines answer from the same state (`NoFork`), a moved unit keeps its state (`Continuity`); while the mainframe stays healthy every deployed app is served again, a change of voters finishes and a move finishes |
+| `Placement.tla` | Placing app units on machines, restarting them after a machine fails, moving a unit with its state, and changing the voters | Units placed only on machines not marked down, one move at a time across all apps, nothing running on a dead machine, down is forever, odd voters, replacing a voter never strands the mainframe, growing strands it only if both new voters die, no two machines answer from the same state (`NoFork`), a unit that continues a placement never falls below a count a client was answered, across any number of moves (`Continuity`), a machine that serves as the code admits answers only for the incarnation its own view shows (`AnswersByView`); while the mainframe stays healthy every deployed app is served again, a change of voters finishes and a move finishes |
 
 `Placement` does not model consensus, networking or time. The replicated state
 is one record that changes atomically, and only while a majority of the voters
@@ -55,16 +55,30 @@ each time the placement is set (`Place`, deploying again, `CompleteMove`), and
 the move that set it, if one did. A unit's state is a small counter, `count`.
 Per machine and app, `unit[m][a]` is the running unit
 `[inc, frozenFor, count, lineage]` and `held[m][a]` a frozen copy
-`[moveId, count, lineage]` received for a move. `lineage` is the incarnation the
-unit was started fresh under: a move copies it, a fresh start renews it.
+`[moveId, count, lineage]` received for a move. `lineage` names the start the
+state descends from: `<<i, 0>>` for a fresh load under incarnation `i`,
+`<<i, r>>` for restart number `r` of a unit of incarnation `i`. A move copies
+it; a fresh load or a restart begins a new one.
 
 `Align(m, a)` is the local rule, read from the view and the machine's own units
 only. Placed here: keep a running unit of the placement's incarnation, and
 resume it if it is frozen for a move that is not in progress; else adopt a held
 copy whose move is the placement's `carried`; else drop both and start fresh.
 Not placed here: drop the running unit, and keep a held copy only while its move
-is in progress towards this machine. `Serve(m, a)` lets a running unit that is
-not frozen answer and increase its count.
+is in progress towards this machine.
+
+`Serve(m, a)` lets a running unit that is not frozen answer, and its count
+increases: the client is answered with the new count. By default it answers
+whatever its machine's view says, which only adds behaviours, so `NoFork` and
+`Continuity` hold for any stricter rule. With the constant `ServeByView` it
+answers only as the code admits a request (`Admitted(m, a)`): the machine's view
+places the app here under the incarnation of the unit that runs it.
+
+`Restart(m, a)` is a unit that dies on its machine, by a trap, a request stuck
+past its deadline or memory exhausted, and is started again from nothing under
+the same incarnation. It begins a new lineage. It is the one accepted way for a
+placement that continues to lose its state, and it is an action of its own so
+that `Continuity` does not have to allow a loss anywhere else.
 
 A move: `BeginMove(a, m)` (the app is placed elsewhere, `m` is not marked down,
 no move in progress anywhere); the source, seeing it, freezes its unit
@@ -82,20 +96,34 @@ machine is wrongly marked down, the app is placed elsewhere and starts fresh,
 while the old machine keeps answering from its own state until it stops itself.
 That loses the old machine's state, as any failure does, and is allowed. What is
 not allowed is two machines answering under the same incarnation, or from states
-that descend from the same fresh start.
+that descend from the same start (the same lineage).
 
 ### Properties of moves
 
+- `OneMoveAtATime`: at most one move is in progress in the whole mainframe, of
+  a placed app, to another machine that is not marked down.
+  `MCPlacement.moves-apps.cfg` has two apps, so a move of each can be wanted at
+  once.
 - `NoFork`: never two machines with a running, unfrozen unit of the same app
   with the same incarnation, or with the same lineage.
-- `Continuity`: a running, unfrozen unit of the current incarnation, when the
-  placement was set by a completed move, has a count at least `floor[id]`: the
-  highest count answered under the moved incarnation when the move was begun.
-  `answered[a]` is that history: the highest count answered under the app's
-  current incarnation. Answers from a machine still serving an incarnation the
-  record has replaced (one wrongly marked down) are not counted. Deploying again
-  or marking the target down changes the placement, after which the property no
-  longer applies. A fresh start after a completed move breaks it.
+- `Continuity`: a running, unfrozen unit of the record's current incarnation
+  runs the lineage the placement continues, `continued[a]`, and has a count at
+  least `answered[a]`, the highest count any client was answered from that
+  lineage. Both are history. A lineage begins where the placement is set afresh
+  (`Place`, deploying again; marking a machine down clears its placements, so the
+  next `Place` begins one) and at a `Restart` of the unit that runs the current
+  incarnation; nothing else begins one. A completed move continues it, and so
+  does any number of moves after it. Answers from a unit of another lineage, such
+  as a machine still answering after it was wrongly marked down, are not
+  counted. The floor is therefore the last answer before the source froze, not
+  the count when the move began: a source that sends an older count, or keeps
+  answering after its copy is taken, breaks it, as does a target that starts
+  fresh.
+- `AnswersByView`: with `ServeByView`, a step in which a unit answers (its
+  count rises, its incarnation and lineage stay) happens only while its machine's
+  view places the app there under the unit's incarnation. A property of steps,
+  so it is listed under `PROPERTIES`. `MCPlacement.moves-apps.cfg` checks it; the
+  other models keep the permissive `Serve`.
 - `MovesFinish`: while the mainframe stays healthy, a move in progress is
   eventually completed or aborted. It rests on weak fairness of `AbortMove`,
   the leader's time limit.
@@ -108,14 +136,16 @@ The specification was written before the code; the code follows it.
 
 | Action | Implementation |
 | --- | --- |
-| `Deploy(a)` | the `DeployApp` command; deploying a placed app again gives it a new incarnation |
-| `Place(a, m)` | `big_iron_mainframe::placement::decide` and the `PlaceUnit` command. The code picks the least loaded machine; the specification allows any machine that is not marked down. |
+| `Deploy(a)` | `AppCommand::Deploy` (`crates/mainframe/src/state/apps.rs`); deploying a placed app again gives it a new incarnation |
+| `Place(a, m)` | `big_iron_mainframe::placement::decide` and `AppCommand::Place`. The code picks the least loaded machine; the specification allows any machine that is not marked down. |
 | `Observe(m)` | the machine's stream of the replicated state |
-| `Align(m, a)` | each machine's loop that keeps its units in line with the replicated state; for moves, the planned pure local rule in `crates/machine/src/local.rs` |
-| `Serve(m, a)` | a request answered by the unit |
-| `BeginMove`, `CompleteMove`, `AbortMove` | the planned `BeginMove`, `CompleteMove` and `AbortMove` commands; `AbortMove` also stands for the leader's time limit |
-| `Freeze(m, a)`, `Send(m, a)`, `Accept(m, c)` | the planned `crates/machine/src/moves.rs`: capture on the source, and `UnitService.Receive` on the target |
-| `Detect(m)`, `Suspect(m)` | `big_iron_mainframe::failure::suspects` and the `MarkMachineDown` command. `Suspect` is a live machine that was silent longer than the grace period. |
+| `Align(m, a)` | `decide` in `crates/machine/src/local.rs`, the pure local rule, which `Reconciler` carries out: `Step::Keep`, `Resume`, `Adopt`, `Load` and `Retire` are the branches of `LocalRule` |
+| `Serve(m, a)` | `Ingress::answer` in `crates/machine/src/ingress.rs`. With `ServeByView` it is `Ingress::look`, which admits a request only when the machine's state places the app here and `Serving::readiness` shows the unit running under that placement's incarnation. A frozen unit's turns are all held by the capture, so it answers nothing. |
+| `Restart(m, a)` | the unit's supervisor (`supervise` and `Unit::restart` in `crates/units/src/stateful.rs`): a trap, a request stuck past its deadline or memory exhausted start a fresh instance under the same incarnation; `report_restarts` in `ingress.rs` tells the mainframe with `AppCommand::NoteRestart` |
+| `BeginMove`, `CompleteMove`, `AbortMove` | `MoveCommand::Begin`, `Complete` and `Abort`, applied in `crates/mainframe/src/state/moves.rs` (`MOVES_AT_ONCE` is the global guard). `AbortMove` also stands for the leader's time limit (`overdue_moves` in `crates/machine/src/leader.rs`) and for the source giving up. |
+| `Freeze(m, a)`, `Send(m, a)` | `Source::transfer` in `crates/machine/src/moves.rs`: the capture freezes the unit, `Local::mark_frozen` tells the reconciler, and `UnitService.Receive` carries the snapshot |
+| `Accept(m, c)` | `Handover::receive` in `crates/machine/src/unit_service.rs`, which restores the snapshot only while the machine's state shows that move in progress towards it, and `Local::hold` |
+| `Detect(m)`, `Suspect(m)` | `big_iron_mainframe::failure::suspects` and `MachineCommand::MarkDown`, which also ends the moves to and from the machine (`end_moves_broken_by`). `Suspect` is a live machine that was silent longer than the grace period. |
 | `SelfStop(m)` | the machine's serving lease, shorter than the grace period, and its reaction to seeing itself marked down |
 | `Replace(d, s)`, `Grow(s1, s2)`, `Finish` | `big_iron_mainframe::membership::next_change`. `Finish` is its first rule; the `replaced` variable is `State::replaced_voters`. |
 | `Crash(m)` | the environment |
@@ -124,45 +154,68 @@ The specification was written before the code; the code follows it.
 recently, and `Place` leaves out the least-loaded policy; both only remove
 behaviours. A voter that is marked down and has no replacement stays a voter.
 The move leaves out the target's `Prepare` call, the source's time limits and
-the routing of requests by incarnation; `Serve` lets any running unit that is
-not frozen answer, whatever its view says, which only adds behaviours.
-`CompleteMove` reads whether the target holds the copy, which stands for the
-target's acknowledgement to the source.
+the passing of requests between machines. The code's admission also checks
+that the machine is in contact with the mainframe, its serving lease, which the
+model leaves to `SelfStop`. `CompleteMove` reads whether the target holds the
+copy, which stands for the target's acknowledgement to the source.
 
 ## Models
 
-Run times are on a 14-core laptop with the pinned tools. All five together
-take about nine minutes; `MCPlacement.moves.cfg` is most of it.
+Run times are on a 14-core laptop with the pinned tools. All six together
+take about five and a half minutes (`specs/check`, 2026-12-12);
+`MCPlacement.moves.cfg` and `MCPlacement.safety.cfg` are most of it. Only
+`MCPlacement.moves-apps.cfg` sets `ServeByView`; none but the moves model
+restarts a unit.
 
 | Configuration | Instance | Symmetry | Distinct states | Time |
 | --- | --- | --- | --- | --- |
-| `MCPlacement.safety.cfg` | 4 machines, 3 voters, 2 apps, 2 crashes, 1 suspicion; no moves, counts 0 | apps, voters, non-voters | 4,085,985 (53,134,472 generated) | 1 min 40 s |
+| `MCPlacement.safety.cfg` | 4 machines, 3 voters, 2 apps, 2 crashes, 1 suspicion; no moves, counts 0 | apps, voters, non-voters | 4,085,985 (53,134,472 generated) | 1 min 46 s |
 | `MCPlacement.growth.cfg` | 3 machines, 1 voter, 1 app, 2 crashes, 1 suspicion; no moves, counts 0 | apps, voters, non-voters | 6,979 (44,701 generated) | under 1 s |
-| `MCPlacement.moves.cfg` | 3 machines, all voters, 1 app, 2 moves, counts to 2, 1 suspicion, 1 deploy again, no crash | apps, voters | 23,184,074 (234,254,926 generated) | 5 min 46 s |
-| `MCPlacement.liveness.cfg` | 4 machines, 3 voters, 1 app, 1 crash, 1 suspicion; no moves, counts 0 | none | 102,146 (812,161 generated) | 28 s |
-| `MCPlacement.moves-liveness.cfg` | 3 machines, all voters, 1 app, 1 move, counts 0, 1 crash, 1 suspicion | none | 124,109 (988,637 generated) | 34 s |
+| `MCPlacement.moves.cfg` | 3 machines, all voters, 1 app, 2 moves, counts to 1, 1 restart, 1 suspicion, 1 deploy again, no crash | apps, voters | 12,554,335 (128,969,383 generated) | 2 min 30 s |
+| `MCPlacement.moves-apps.cfg` | 2 machines, 1 voter, 2 apps, 2 moves, counts to 1, 1 suspicion, `ServeByView`; no crash, deploy again or restart | apps | 1,738,304 (14,115,452 generated) | 19 s |
+| `MCPlacement.liveness.cfg` | 4 machines, 3 voters, 1 app, 1 crash, 1 suspicion; no moves, counts 0 | none | 102,146 (812,161 generated) | 17 s |
+| `MCPlacement.moves-liveness.cfg` | 3 machines, all voters, 1 app, 1 move, counts 0, 1 crash, 1 suspicion | none | 124,139 (988,697 generated) | 22 s |
 
 The bounds are constants of the specification, each with an `ASSUME`, guarding
 the actions they count: `MaxCrashes` (`Crash`), `MaxSuspicions` (`Suspect`),
 `MaxRedeploys` (deploying a placed app again), `MaxMoves` (`BeginMove`; also
-the largest move id) and `MaxCount` (`Serve` stops at it). Incarnations and the
-log need no bound of their own: each value comes from a bounded step, from
-`Place` after a machine is marked down, or from the first `Place` of an app.
+the largest move id), `MaxCount` (`Serve` stops at it) and `MaxRestarts`
+(`Restart`; also the largest restart number in a lineage). `ServeByView` is not
+a bound: it chooses between the permissive `Serve` and the code's admission.
+Incarnations, lineages and the log need no bound of their own: each value comes
+from a bounded step, from `Place` after a machine is marked down, or from the
+first `Place` of an app.
 
 The safety model exercises `Replace`; with one non-voter `Grow` is never
 enabled there. The growth model exercises `Grow` from one voter to three. The
 moves model has no crash because a crash on top of everything else takes the
-run well past fifteen minutes (with counts to 1 instead of 2 and one crash it
-is 19,505,050 states in under 6 minutes); a false alarm already ends moves and
-leaves a machine answering from a replaced incarnation, and the
-moves-liveness model has a crash. Its counts stay at 0 because `Serve` is not
-a duty and `Serving` needs no answer; two moves there take over ten minutes.
+run well past fifteen minutes (before restarts were modelled, counts to 1 and
+one crash were 19,505,050 states in under 6 minutes); a false alarm already
+ends moves and leaves a machine answering from a replaced incarnation, and the
+moves-liveness model has a crash. The moves model counts to 1, not 2: the
+stronger `Continuity` and the restart took counts to 2 to 30,885,438 states and
+7 min 55 s, which passes but leaves too little of the twelve minutes `check` may
+take. One answer is all a wrong rule needs to lose (every mutation of
+`Continuity` below is caught at counts to 1). The moves-liveness model's counts
+stay at 0 because `Serve` is not a duty and `Serving` needs no answer; two
+moves there take over ten minutes.
+
+The moves-apps model is the smallest that challenges the global guard on
+`BeginMove`: two machines and two apps, so one app can be moving while the
+other is placed with somewhere to go. One voter and a non-voter, because the
+voters must be odd. It counts to 1 and has a false alarm only so that a machine
+can see itself replaced while its unit could still answer, which is what
+`ServeByView` must refuse; a move of each app is wanted at once with counts at
+0 and no false alarm. It has no crash, deploy again or restart; the moves model
+has those.
 
 ### Reachable states
 
 Each was confirmed by checking, on a scratch copy, a property that claims the
 state never happens and seeing TLC violate it, with one worker so that the
-behaviour is a shortest one. Lengths count states, including the initial one.
+behaviour is a shortest one, except where the row says otherwise. Lengths count
+states, including the initial one. The rows on the safety and growth instances
+were recorded before moves were added; the rest on the current model.
 
 | State | Model | Counterexample |
 | --- | --- | --- |
@@ -171,18 +224,23 @@ behaviour is a shortest one. Lengths count states, including the initial one.
 | A `Replace` has been finished | safety instance | 5 states: crash m1, detect, `Replace(m1, m4)`, `Finish` |
 | A machine crashed while a change of voters was half done | safety instance | 5 states: crash, detect, crash, `Replace` |
 | A `Grow` has been finished | growth instance | 3 states: `Grow`, `Finish` |
-| Two machines can answer for the same app at once | moves instance | 9 states: as the first row; the old machine answers under the replaced incarnation |
-| A moved unit answers from the state it carried, beyond the count at `BeginMove` | moves instance | 16 states: the source answers once, the move begins, the source answers again before it freezes, then freeze, send, accept, `CompleteMove`, the target adopts |
-| A source resumes and answers after its move was aborted, although it had sent a copy | moves instance | 12 states: begin, abort; the source's view skips from no placement to the move in progress, so it starts, freezes and sends; it then sees the abort, resumes and answers |
+| Two live machines can answer for the same app at once | moves instance | 9 states: as the first row; the old machine answers under the replaced incarnation |
+| A source resumes and answers, from the state it copied, after its move was aborted, although it had sent a copy | moves instance | 12 states: begin, abort; the source's view skips from no placement to the move in progress, so it starts, freezes and sends; it then sees the abort, resumes and answers |
+| A unit restarts after its move began, answers from its new lineage, and that count is carried by the move | moves instance | 15 states: begin, the source starts, `Restart`, answers 1, freezes, sends, the target accepts, `CompleteMove`, the target adopts at 1. The answer came after `BeginMove`, so a floor taken there would have been 0 |
+| A count answered before the first of two moves is still the floor after the second | moves instance | 22 states, with all workers (one worker had not reached it after ten minutes): m1 answers 1, move 1 to m2 completes, move 2 back to m1 begins before m2 has adopted; m2 adopts, freezes and sends, move 2 completes, and m1 adopts at 1 under incarnation 3 with `answered` still 1 |
+| A move of each app is wanted at once: one is moving, and `BeginMove` of the other is enabled but for the global guard | moves-apps instance | 6 states: deploy both, place both, begin a move of one |
+| A live machine runs a unit that could still answer, but its own view no longer admits it | moves-apps instance | 7 states: deploy, place on m1, m1 observes and starts, `Suspect(m1)`, m1 observes |
 
 ### Mutations
 
 Each error was introduced on its own in a scratch copy under
 `target/spec-mutations/` and checked with
 `java -cp ~/.cache/big-iron/tla-tools/v1.7.4/tla2tools.jar tlc2.TLC`. Rows 1
-to 6 were recorded on the model before views and moves were added. Rows 7 to
-11 use one worker, so a safety counterexample is a shortest one; a liveness
-counterexample need not be.
+to 6 were recorded on the model before views and moves were added; rows 7 to
+15 on the current model, with lineages and restarts. They use one worker, so a
+safety counterexample is a shortest one; a liveness counterexample need not
+be. Rows 9 and 11 were checked against the one property they break, as TLC
+does not name the property when several temporal ones are listed.
 
 | Mutation | Model | Caught by | Counterexample |
 | --- | --- | --- | --- |
@@ -193,10 +251,19 @@ counterexample need not be.
 | 5. No fairness on `Detect` | liveness | `AppsServed` | 8 states, then stuttering: the app's machine crashes and is never marked down |
 | 6. No fairness on `Finish` | liveness | `ChangesFinish` | 9 states, then stuttering: a `Replace` is never finished |
 | 7. The target unfreezes a copy as soon as it arrives (`Accept` also makes it the running unit) | moves | `NoFork` | 13 states: begin, abort; the source's view skips to the move in progress, it starts, freezes and sends; it sees the abort and resumes; the target, still seeing the move, accepts and runs the copy unfrozen under the same incarnation and lineage |
-| 8. The target starts fresh instead of adopting | moves | `Continuity` | 15 states: the source answers 1, the move completes, the target starts at 0 |
-| 9. The target never adopts; the copy stays held | moves-liveness | `AppsServed` | 15 states, then stuttering: after `CompleteMove` the target holds the copy and runs nothing |
-| 10. The target accepts a copy without checking that its view shows that move in progress | moves | `Continuity` | 15 states: the target accepts before its view shows the move, `CompleteMove` follows, the target's local rule, still seeing the move not begun, drops the copy, then sees the completed move and starts fresh. A late copy of an earlier attempt replacing a later one is another way to fail; TLC reports this shorter one |
-| 11. No fairness on `AbortMove` | moves-liveness | `MovesFinish` | 8 states, then stuttering: a move is begun and the source never freezes |
+| 8. The target starts fresh instead of adopting | moves | `Continuity` | 13 states: begin, the source starts, freezes and sends, the target accepts, `CompleteMove`, the target starts at 0 under a new lineage. No answer is needed: the target does not run the lineage the placement continues |
+| 9. The target never adopts; the copy stays held | moves-liveness | `AppsServed` | 15 states, then stuttering: the source freezes and sends and then crashes, `CompleteMove` places the app on the target, which holds the copy and runs nothing |
+| 10. The target accepts a copy without checking that its view shows that move in progress | moves | `Continuity` | 13 states: the target accepts before its view shows the move, `CompleteMove` follows, the target's local rule, still seeing the move not begun, drops the copy, then sees the completed move and starts fresh. A late copy of an earlier attempt replacing a later one is another way to fail; TLC reports this shorter one |
+| 11. No fairness on `AbortMove` | moves-liveness | `MovesFinish` | 12 states, then stuttering: a move is begun, the source freezes and sends, the target accepts, and the move is never completed or aborted |
+| 12. The source's copy is taken before its last answer: a frozen unit still answers (finding 6 of the slice 1 review; the same as sending the count from `BeginMove`) | moves | `Continuity` | 14 states: begin, the source starts, freezes at 0 and sends 0, answers 1, the target accepts, `CompleteMove`, the target adopts at 0 below `answered` 1. The same mutation on the model before this change, with the floor taken at `BeginMove`, is not caught: every state passes (see below) |
+| 13. A restart loses the state but keeps the lineage, so the loss is not declared | moves | `Continuity` | 7 states: deploy, place, the unit starts, answers 1, restarts at 0 |
+| 14. `Serve` does not look at the machine's view (finding 7) | moves-apps | `AnswersByView` | 8 states: deploy, place on m1, m1 starts, `Suspect(m1)`, m1 observes that it is marked down, m1 answers |
+| 15. `BeginMove` guards one move per app instead of one in the whole mainframe (finding 8) | moves-apps | `OneMoveAtATime` | 7 states: deploy both, place both, begin a move of each |
+
+Mutation 12 was also run on the model as it was before this change (floor at
+`BeginMove`, `answered` reset by `CompleteMove`), with its moves configuration
+of counts to 2: TLC reported no error after 81,811,004 distinct states
+(23 min 21 s). The old `Continuity` let a moved unit lose an acknowledged count.
 
 ## Layout
 
@@ -208,6 +275,7 @@ specs/
 ├── MCPlacement.safety.cfg          # invariants, 3 voters and a spare, with symmetry
 ├── MCPlacement.growth.cfg          # invariants, 1 voter growing to 3, with symmetry
 ├── MCPlacement.moves.cfg           # invariants of moves, 3 voters, with symmetry
+├── MCPlacement.moves-apps.cfg      # moves of two apps and the code's admission, with symmetry
 ├── MCPlacement.liveness.cfg        # temporal properties, 3 voters and a spare
 └── MCPlacement.moves-liveness.cfg  # temporal properties with a move, 3 voters
 ```
