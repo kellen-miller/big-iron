@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, Sleep};
 use wasmtime::Engine;
@@ -31,16 +31,60 @@ pub(crate) struct Unit {
     /// [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) turns, which capturing the unit takes all of
     /// to freeze it.
     pub(crate) turns: Arc<Semaphore>,
+    /// As many permits again, which a request holds from before it waits for a place until it is
+    /// done: however many requests a unit has, only these few stand in line for the machine's
+    /// places. A capture takes none of them.
+    pub(crate) line: Arc<Semaphore>,
 }
 
 /// One request's turn at its unit and place among the
-/// [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) places, taken when its turn came.
+/// [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) places, taken together.
 pub(crate) struct Turn {
-    pub(crate) unit: Arc<Unit>,
-    pub(crate) turn: OwnedSemaphorePermit,
-    pub(crate) place: OwnedSemaphorePermit,
+    unit: Arc<Unit>,
+    held: Held,
     /// When the turn came; the deadline counts from here.
-    pub(crate) started: Instant,
+    started: Instant,
+}
+
+impl Unit {
+    /// Waits for a turn at the unit and one of the machine's `places`, and gives both, with
+    /// [`UNIT_DEADLINE`] counting from now.
+    ///
+    /// A request never waits for one of the two while it holds the other: a capture does not find
+    /// a turn taken by a request that has started nothing, and a frozen unit's requests leave the
+    /// places to other units.
+    pub(crate) async fn admit(
+        self: &Arc<Self>,
+        places: &Arc<Semaphore>,
+    ) -> Result<Turn, UnitError> {
+        // The semaphores are never closed, so the only way not to get a permit is to wait for one.
+        let closed = |error: AcquireError| UnitError::Host(error.to_string());
+        let line = Arc::clone(&self.line)
+            .acquire_owned()
+            .await
+            .map_err(closed)?;
+        let (turn, place) = loop {
+            let place = Arc::clone(places).acquire_owned().await.map_err(closed)?;
+            if let Ok(turn) = Arc::clone(&self.turns).try_acquire_owned() {
+                break (turn, place);
+            }
+
+            // The unit is being captured or is frozen: give the place up, wait until the unit
+            // gives turns again and ask anew.
+            drop(place);
+            drop(self.turns.acquire().await.map_err(closed)?);
+        };
+
+        Ok(Turn {
+            unit: Arc::clone(self),
+            held: Held {
+                _line: line,
+                _turn: turn,
+                _place: place,
+            },
+            started: Instant::now(),
+        })
+    }
 }
 
 impl Turn {
@@ -73,10 +117,7 @@ impl Turn {
 
         // The task and the response body share the turn and the place, so they free only once the
         // guest has stopped and the body is complete or abandoned.
-        let place = Arc::new(Held {
-            _turn: self.turn,
-            _place: self.place,
-        });
+        let place = Arc::new(self.held);
         let task_place = Arc::clone(&place);
         let mut guest = Guest {
             task: tokio::spawn(async move {
@@ -125,8 +166,10 @@ struct Guest {
     _place: Arc<Held>,
 }
 
-/// What a request holds while its guest runs: its turn at the unit and its place.
+/// What a request holds while its guest runs: its turn at the unit, its place and its spot in the
+/// unit's line.
 struct Held {
+    _line: OwnedSemaphorePermit,
     _turn: OwnedSemaphorePermit,
     _place: OwnedSemaphorePermit,
 }

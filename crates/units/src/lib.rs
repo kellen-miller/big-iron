@@ -14,6 +14,16 @@
 //!   guest's task for it has exited, which can be after the guest has answered. A supervisor
 //!   starts a fresh instance when it traps, runs out of memory or gets stuck; its state is lost.
 //!
+//! What a unit may take of the machine is bounded. A guest that asks for more linear memory than
+//! it may hold ends where it asks. Starting an instance, which runs the guest's start code, has
+//! [`START_LIMIT`]. And what the host holds for a guest is limited, to some twice the memory cap
+//! of a stateful unit: 256 resources such as requests, responses and header maps, 16,384 streams,
+//! futures and waitable sets, 32 KiB in one header map and 128 KiB passed in one call. A header
+//! map refuses a write past its size with an error; every other of these limits traps the guest.
+//! A stateless unit's next request starts afresh. A stateful unit keeps what it holds across
+//! requests, so it is restarted as after any trap, with [`RestartReason::Trapped`], also when it
+//! holds so much that the next request no longer fits beside it.
+//!
 //! A request is served in two steps. [`Units::admit`] waits at most [`ADMIT_LIMIT`] for a turn and
 //! [`Turn::handle`] runs the request, which has [`UNIT_DEADLINE`] from the turn to be answered. The
 //! caller does not need to know which kind a unit is.
@@ -50,7 +60,10 @@ use wasmtime_wasi_http::{
 };
 use wasmtime_wizer::Wizer;
 
-use limits::UnitLimits;
+use limits::{
+    UNIT_ASYNC_HANDLES, UNIT_BODY_CHUNK, UNIT_CALL_BYTES, UNIT_FIELD_BYTES, UNIT_HANDLES,
+    UnitLimits,
+};
 pub use snapshot::{CaptureError, RestoreError, Snapshot, SnapshotError};
 
 /// Requests that may run in stateless units at once, across all of them.
@@ -72,6 +85,9 @@ pub const UNIT_DEADLINE: Duration = Duration::from_secs(30);
 /// is restarted, whether its guest has not answered yet or has answered and is still working on
 /// it.
 pub const STUCK_GRACE: Duration = Duration::from_secs(30);
+/// How long starting an instance may take, which runs the guest's start code. A unit that does not
+/// start in time is not a usable component.
+pub const START_LIMIT: Duration = UNIT_DEADLINE;
 /// How often the ticker thread bumps the engine's epoch. A running guest yields on every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
@@ -133,11 +149,11 @@ pub enum UnitKind {
 /// Why a stateful unit started a fresh instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartReason {
-    /// The guest crashed, or its task panicked. The requests in flight failed with
-    /// [`UnitError::Trapped`].
+    /// The guest crashed, reached a limit on what the host holds for it, or its task panicked. The
+    /// requests in flight failed with [`UnitError::Trapped`].
     Trapped,
-    /// The guest was refused memory beyond [`STATEFUL_MEMORY`], which kills it. The requests in
-    /// flight failed with [`UnitError::Trapped`].
+    /// The guest asked for memory beyond [`STATEFUL_MEMORY`], which ends it where it asked. The
+    /// requests in flight failed with [`UnitError::Trapped`].
     OutOfMemory,
     /// A request was still in flight [`STUCK_GRACE`] after its deadline: its guest had not
     /// answered, or had answered and not finished. The requests in flight failed with
@@ -317,7 +333,7 @@ impl Units {
     /// the component is.
     ///
     /// A stateful unit starts its instance here, and its driver and supervisor tasks with it, so
-    /// a component that cannot start is not loaded.
+    /// a component that cannot start, or not within [`START_LIMIT`], is not loaded.
     ///
     /// # Errors
     ///
@@ -365,6 +381,7 @@ impl Units {
                     ticks: Arc::clone(&self.ticks),
                     pre,
                     turns: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
+                    line: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
                 };
                 (Kind::Stateless(Arc::new(unit)), None)
             }
@@ -453,26 +470,7 @@ impl Units {
 
         let waiting = async {
             match &loaded.kind {
-                Kind::Stateless(unit) => {
-                    // The semaphores are never closed, so the only way not to get a turn or a
-                    // place is to wait for one. The unit's turn comes first, so that a frozen
-                    // unit's requests wait without holding a place other units could use.
-                    let turn = Arc::clone(&unit.turns)
-                        .acquire_owned()
-                        .await
-                        .map_err(|error| UnitError::Host(error.to_string()))?;
-                    let place = Arc::clone(&self.places)
-                        .acquire_owned()
-                        .await
-                        .map_err(|error| UnitError::Host(error.to_string()))?;
-                    Ok(TurnKind::Stateless(stateless::Turn {
-                        unit: Arc::clone(unit),
-                        turn,
-                        place,
-                        started: Instant::now(),
-                    }))
-                }
-
+                Kind::Stateless(unit) => unit.admit(&self.places).await.map(TurnKind::Stateless),
                 Kind::Stateful(unit) => unit.admit().await.map(TurnKind::Stateful),
             }
         };
@@ -618,21 +616,31 @@ fn compile(
 }
 
 /// A store for one instance with no files, environment, arguments or network, capped at
-/// `memory_cap` bytes of linear memory. On every epoch tick its guest yields to the async runtime
+/// `memory_cap` bytes of linear memory and at what [`limits`] lets the host hold for it. On every epoch tick its guest yields to the async runtime
 /// and then carries on.
 fn new_store(engine: &Engine, ticks: &Arc<EpochTicks>, memory_cap: usize) -> Store<UnitState> {
+    let mut table = ResourceTable::new();
+    table.set_max_capacity(UNIT_HANDLES);
+    let mut http = WasiHttpCtx::new();
+    http.set_field_size_limit(UNIT_FIELD_BYTES);
     let mut store = Store::new(
         engine,
         UnitState {
-            table: ResourceTable::new(),
+            table,
             wasi: WasiCtx::builder().build(),
-            http: WasiHttpCtx::new(),
+            http,
             hooks: NoOutbound,
             limits: UnitLimits::new(memory_cap),
             _ticks: Arc::clone(ticks),
         },
     );
     store.limiter(|state| &mut state.limits);
+    store.set_hostcall_fuel(UNIT_CALL_BYTES);
+    // `None` only without concurrency support, which this engine has.
+    if let Some(table) = store.concurrent_resource_table() {
+        table.set_max_capacity(UNIT_ASYNC_HANDLES);
+    }
+
     // The deadline is enforced from outside, by ending the task that drives the guest. The yield
     // is tokio's own: Wasmtime's built-in yield (`epoch_deadline_async_yield_and_update`)
     // wakes the task at once, and a worker that only ever finds spinning guests to run then
@@ -705,5 +713,9 @@ impl WasiHttpHooks for NoOutbound {
         _done: Completion,
     ) -> Sent {
         Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+    }
+
+    fn p2_outgoing_body_chunk_size(&mut self) -> usize {
+        UNIT_BODY_CHUNK
     }
 }

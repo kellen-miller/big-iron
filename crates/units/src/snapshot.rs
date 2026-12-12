@@ -26,8 +26,9 @@ use wasmtime::Store;
 use wasmtime::component::Instance;
 use wasmtime_wizer::{WasmtimeWizerComponent, Wizer};
 
+use crate::limits::UNIT_CALL_BYTES;
 use crate::runs::{BoundedReads, MAX_RUNS};
-use crate::{Compiled, Kind, UnitError, UnitKind, UnitState, Units};
+use crate::{Compiled, Kind, STATEFUL_MEMORY, UnitError, UnitKind, UnitState, Units};
 
 /// What every snapshot starts with.
 const MAGIC: [u8; 8] = *b"BIGIRSNP";
@@ -446,12 +447,17 @@ pub(crate) async fn capture_instance(
     let (context, _) = wizer
         .instrument_component(basis)
         .map_err(|error| CaptureError::Host(format!("{error:#}")))?;
-    let mut reads = BoundedReads::new(WasmtimeWizerComponent { store, instance });
-    let component = wizer
-        .snapshot_component(&context, &mut reads)
-        .await
-        .map_err(|error| CaptureError::Host(format!("{error:#}")))?;
-    if reads.refused() {
+    // Wizer reads each memory whole, as the result of one call into the guest.
+    store.set_hostcall_fuel(STATEFUL_MEMORY);
+    let mut reads = BoundedReads::new(WasmtimeWizerComponent {
+        store: &mut *store,
+        instance,
+    });
+    let snapshot = wizer.snapshot_component(&context, &mut reads).await;
+    let refused = reads.refused();
+    store.set_hostcall_fuel(UNIT_CALL_BYTES);
+    let component = snapshot.map_err(|error| CaptureError::Host(format!("{error:#}")))?;
+    if refused {
         return Err(CaptureError::NotMovable(format!(
             "its memory holds more than {MAX_RUNS} separate runs of nonzero bytes, which would \
              take too much of the machine's memory to capture"
