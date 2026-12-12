@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use big_iron_units::Units;
+use big_iron_units::{Snapshot, UnitId, Units};
 
-use crate::guests::{component, get, send, text};
+use crate::guests::{component, get, install, send, text};
 
 /// A guest that counts, grows its memory and holds handles on request.
 pub(crate) const STATEFUL: &str = "stateful";
@@ -26,14 +26,30 @@ pub(crate) async fn ask(units: &Units, app: &str, path: &str) -> String {
     text(response.into_body()).await
 }
 
-/// Starts units with the guest `app` loaded under its own name.
-pub(crate) async fn started(app: &str) -> Units {
+/// Starts units with the guest `app` installed under its own name, and says which unit it is.
+pub(crate) async fn started(app: &str) -> (Units, UnitId) {
     let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
-    units
-        .load(app, &component(app))
+    let unit = install(&units, app, &component(app))
         .await
         .unwrap_or_else(|error| panic!("loading {app}: {error}"));
-    units
+    (units, unit)
+}
+
+/// Restores `snapshot` of a unit deployed as `component` and installs the unit, frozen, under
+/// `app`, and says which unit it is.
+pub(crate) async fn restored(
+    units: &Units,
+    app: &str,
+    snapshot: &Snapshot,
+    component: &[u8],
+) -> UnitId {
+    let unit = units
+        .restore(snapshot, component)
+        .await
+        .unwrap_or_else(|error| panic!("restoring {app}: {error}"));
+    let id = unit.id();
+    units.install(app, unit);
+    id
 }
 
 /// The size of the memory of the guest of `app`, in pages.

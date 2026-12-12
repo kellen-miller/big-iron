@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -125,7 +126,11 @@ pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
             (reason, format!("{error:#}"))
         }
     };
-    Restart { reason, detail }
+    Restart {
+        reason,
+        detail,
+        at: SystemTime::now(),
+    }
 }
 
 /// Runs the requests of `queue` in the store, and marks a request's guest task over when the

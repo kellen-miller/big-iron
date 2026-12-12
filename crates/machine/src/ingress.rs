@@ -23,13 +23,14 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use big_iron_mainframe::{
     AppCommand, AppName, Command, NodeId, Outcome, Placement, RestartReason, State,
 };
 use big_iron_units::{
-    ADMIT_LIMIT, Restart, RestartReason as UnitRestartReason, Turn, UnitBody, UnitError, Units,
+    ADMIT_LIMIT, Restart, RestartReason as UnitRestartReason, Turn, UnitBody, UnitError, UnitId,
+    Units,
 };
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Incoming};
@@ -46,7 +47,6 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::consensus::Consensus;
-use crate::join::unix_now;
 use crate::local::{Local, Readiness, Serving};
 use crate::transport::{
     Access, BodyError, Peer, Peers, ResponseBody, Route, full_body, strip_hop_by_hop,
@@ -408,52 +408,84 @@ impl Ingress {
 }
 
 /// Logs every restart of a stateful unit and tells the mainframe about it, until the units are
-/// gone. Each restart is proposed through the leader as the incarnation the unit ran under and
-/// the time this machine saw it, one at a time. A restart the mainframe does not take, or cannot
-/// be asked about, is logged and dropped. A restart of a unit that is not running here any more
-/// is not told: it belongs to a unit the mainframe has already replaced.
+/// gone. A restart is told as the incarnation of the unit that restarted, which the reconciler's
+/// table gives for the unit's id, and the time the restart happened. A restart of a unit that is
+/// not the app's running unit any more is not told: it belongs to a unit already replaced.
+///
+/// One report is proposed through the leader at a time. While it is, the feed is still read, and
+/// only the latest report of each app waits: the status keeps only the latest restart. A report
+/// the mainframe does not take, or cannot be asked about, is logged and dropped.
 pub(crate) async fn report_restarts(
     ingress: Arc<Ingress>,
-    mut restarts: UnboundedReceiver<(String, Restart)>,
+    mut restarts: UnboundedReceiver<(UnitId, Restart)>,
 ) {
-    while let Some((app, restart)) = restarts.recv().await {
-        tracing::warn!(
-            %app,
-            reason = ?restart.reason,
-            detail = %restart.detail,
-            "a unit started a fresh instance"
-        );
-        let Ok(name) = app.parse::<AppName>() else {
-            continue;
-        };
-        // The unit may already be replaced by a deploy that this machine has not yet seen; the
-        // mainframe rejects the note when the incarnation is not the placement's.
-        let Some(incarnation) = ingress.local.incarnation(&name) else {
-            tracing::debug!(%app, "the unit that restarted is not running here any more");
-            continue;
-        };
-        let reason = match restart.reason {
-            UnitRestartReason::Trapped => RestartReason::Trapped,
-            UnitRestartReason::OutOfMemory => RestartReason::OutOfMemory,
-            UnitRestartReason::Stuck => RestartReason::Stuck,
-        };
-        let note = Command::App(AppCommand::NoteRestart {
-            app: name,
-            incarnation,
-            reason,
-            at: unix_now(),
-        });
-        match ingress.consensus.propose_through_leader(note).await {
-            Ok(Outcome::Applied) => {}
-            Ok(Outcome::Rejected { reason }) => {
-                tracing::debug!(%app, incarnation, %reason, "the mainframe did not note a restart");
+    let mut waiting: BTreeMap<AppName, Command> = BTreeMap::new();
+    let mut proposing = JoinSet::new();
+    loop {
+        tokio::select! {
+            restart = restarts.recv() => {
+                let Some((unit, restart)) = restart else {
+                    return;
+                };
+                if let Some((app, note)) = restart_note(&ingress.local, unit, &restart) {
+                    waiting.insert(app, note);
+                }
             }
+            Some(_proposed) = proposing.join_next(), if !proposing.is_empty() => {}
+        }
 
-            Err(error) => {
-                tracing::warn!(%app, incarnation, %error, "could not tell the mainframe about a restart");
-            }
+        if proposing.is_empty()
+            && let Some((app, note)) = waiting.pop_first()
+        {
+            let consensus = Arc::clone(&ingress.consensus);
+            proposing.spawn(async move {
+                match consensus.propose_through_leader(note).await {
+                    Ok(Outcome::Applied) => {}
+                    Ok(Outcome::Rejected { reason }) => {
+                        tracing::debug!(%app, %reason, "the mainframe did not note a restart");
+                    }
+
+                    Err(error) => {
+                        tracing::warn!(%app, %error, "could not tell the mainframe about a restart");
+                    }
+                }
+            });
         }
     }
+}
+
+/// Logs the restart of `unit` and makes the note that tells the mainframe about it: the app and
+/// incarnation the reconciler records for the unit, and when the restart happened. `None` when the
+/// unit is not the running unit of its app.
+fn restart_note(local: &Local, unit: UnitId, restart: &Restart) -> Option<(AppName, Command)> {
+    let Some((app, incarnation)) = local.running_unit(unit) else {
+        tracing::warn!(%unit, reason = ?restart.reason, detail = %restart.detail, "a unit that is not running here any more started a fresh instance");
+        return None;
+    };
+    tracing::warn!(
+        %app,
+        incarnation,
+        %unit,
+        reason = ?restart.reason,
+        detail = %restart.detail,
+        "a unit started a fresh instance"
+    );
+    let reason = match restart.reason {
+        UnitRestartReason::Trapped => RestartReason::Trapped,
+        UnitRestartReason::OutOfMemory => RestartReason::OutOfMemory,
+        UnitRestartReason::Stuck => RestartReason::Stuck,
+    };
+    let at = restart
+        .at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let note = Command::App(AppCommand::NoteRestart {
+        app: app.clone(),
+        incarnation,
+        reason,
+        at,
+    });
+    Some((app, note))
 }
 
 /// What [`run`] has open for the apps.

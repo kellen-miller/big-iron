@@ -7,13 +7,13 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{RestartReason, START_LIMIT, Snapshot, UnitError, UnitKind, Units};
+use big_iron_units::{RestartReason, START_LIMIT, Snapshot, UnitError, UnitId, UnitKind, Units};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use appended::with_modules;
-use guests::{component, get, send, text};
+use guests::{component, get, install, send, text};
 
 const APP: &str = "app";
 /// A core module whose start function is a loop without an end: one type, `() -> ()`; one
@@ -44,15 +44,15 @@ fn asking(units: &Arc<Units>) -> JoinHandle<Result<String, UnitError>> {
 ///
 /// A unit runs the same code when it restarts as when it was loaded, unless it was restored: then
 /// it runs the snapshot's code first and the deployed component's when it restarts. So this
-/// restores a snapshot of the good guest, relabelled as one of the guest that never starts.
-async fn restarting_forever() -> Arc<Units> {
+/// restores a snapshot of the good guest, relabelled as one of the guest that never starts. Says
+/// which unit it is.
+async fn restarting_forever() -> (Arc<Units>, UnitId) {
     let source = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
-    source
-        .load(APP, &component("stateful"))
+    let good = install(&source, APP, &component("stateful"))
         .await
         .unwrap_or_else(|error| panic!("loading the stateful guest: {error}"));
     let mut bytes = source
-        .capture(APP, Duration::from_secs(10))
+        .capture(good, Duration::from_secs(10))
         .await
         .unwrap_or_else(|error| panic!("capturing the stateful guest: {error}"))
         .to_bytes();
@@ -63,12 +63,14 @@ async fn restarting_forever() -> Arc<Units> {
     let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
     let snapshot = Snapshot::from_bytes(&bytes)
         .unwrap_or_else(|error| panic!("reading the snapshot: {error}"));
-    units
-        .restore(APP, &snapshot, &deployed)
+    let restored = units
+        .restore(&snapshot, &deployed)
         .await
         .unwrap_or_else(|error| panic!("restoring the snapshot: {error}"));
+    let unit = restored.id();
+    units.install(APP, restored);
     units
-        .resume(APP)
+        .resume(unit)
         .await
         .unwrap_or_else(|error| panic!("resuming: {error}"));
     let mut restarts = units.restarts();
@@ -77,7 +79,7 @@ async fn restarting_forever() -> Arc<Units> {
     let restart = restarts.recv().await.map(|(_, restart)| restart.reason);
     assert_eq!(restart, Some(RestartReason::Trapped));
 
-    Arc::new(units)
+    (Arc::new(units), unit)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -85,7 +87,7 @@ async fn a_stateful_unit_that_does_not_start_is_not_loaded() {
     let units = Units::start().unwrap();
 
     let started = Instant::now();
-    let loaded = units.load(APP, &endless("stateful")).await;
+    let loaded = units.load(&endless("stateful")).await;
     let elapsed = started.elapsed();
 
     assert!(
@@ -101,8 +103,9 @@ async fn a_stateful_unit_that_does_not_start_is_not_loaded() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_to_a_stateless_unit_that_does_not_start_misses_its_deadline() {
     let units = Arc::new(Units::start().unwrap());
-    let kind = units.load(APP, &endless("hello")).await.unwrap();
-    assert_eq!(kind, UnitKind::Stateless);
+    let unit = units.load(&endless("hello")).await.unwrap();
+    assert_eq!(unit.kind(), UnitKind::Stateless);
+    units.install(APP, unit);
 
     let started = Instant::now();
     let ended = asking(&units).await.unwrap();
@@ -114,7 +117,7 @@ async fn a_request_to_a_stateless_unit_that_does_not_start_misses_its_deadline()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_behind_a_restart_that_does_not_start_fail_within_the_limit() {
-    let units = restarting_forever().await;
+    let (units, _) = restarting_forever().await;
 
     let started = Instant::now();
     let ended = asking(&units).await.unwrap();
@@ -129,14 +132,14 @@ async fn requests_behind_a_restart_that_does_not_start_fail_within_the_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unload_ends_a_restart_that_is_starting() {
-    let units = restarting_forever().await;
+    let (units, unit) = restarting_forever().await;
     let waiting = asking(&units);
     // Long enough to compile the deployed component, so that the new instance is starting.
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(!waiting.is_finished(), "answered before the unload");
 
     let unloading = Instant::now();
-    units.unload(APP);
+    units.unload(unit);
     let ended = waiting.await.unwrap();
     let waited = unloading.elapsed();
 

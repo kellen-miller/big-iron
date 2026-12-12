@@ -5,18 +5,21 @@
 //!
 //! [`Reconciler`] is the one task that loads, adopts, resumes and unloads units. It applies the
 //! rule to every app on every state change and on every change of its own (a load ended, a unit
-//! was frozen for a move, a snapshot was restored) and tells the request router, through
-//! [`Local::serving`], which incarnation of each app is running.
+//! was frozen for a move, a snapshot was restored) and tells the request router and the moves,
+//! through [`Local::serving`], which unit of each app is running, under which incarnation.
 //!
-//! The engine keeps one unit per app name, so an app has either a running unit or a held one in
-//! it, never both. A held unit is the one restored from a snapshot; [`Step::Adopt`] turns it into
-//! the running unit without touching the engine's slot.
+//! The reconciler's table and the engine agree: a unit can be reached by its app's name exactly
+//! while the table records it as running. A load and a restore give the reconciler a unit that
+//! nothing can reach. It installs a loaded unit in the same step in which it records it as
+//! running; a restored unit it keeps, held, out of reach until [`Step::Adopt`] installs it and
+//! records it as running, in one step. It unloads a unit by its id, so a step that comes late
+//! never removes a newer unit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use big_iron_mainframe::{AppName, Move, NodeId, Placement, State};
-use big_iron_units::{UnitError, UnitKind, Units};
+use big_iron_units::{Unit, UnitError, UnitId, Units};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -98,6 +101,13 @@ fn placed_here(
     }
 }
 
+/// A unit the reconciler records as running: which unit it is, and how it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    pub(crate) unit: UnitId,
+    pub(crate) running: Running,
+}
+
 /// Why a component could not be loaded, for as long as the placement has the same incarnation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FailedLoad {
@@ -115,16 +125,21 @@ pub(crate) enum Readiness {
     Pending,
 }
 
-/// What the reconciler has made of the apps, as the request router reads it.
+/// What the reconciler has made of the apps, as the request router and the moves read it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Serving {
-    running: BTreeMap<AppName, u64>,
+    running: BTreeMap<AppName, Recorded>,
     failed: BTreeMap<AppName, FailedLoad>,
 }
 
 impl Serving {
     pub(crate) fn readiness(&self, app: &AppName, incarnation: u64) -> Readiness {
-        if self.running.get(app) == Some(&incarnation) {
+        if self
+            .running
+            .get(app)
+            .map(|recorded| recorded.running.incarnation)
+            == Some(incarnation)
+        {
             return Readiness::Running;
         }
 
@@ -138,12 +153,23 @@ impl Serving {
     }
 }
 
+/// A unit frozen for a move, as the move's source tells the reconciler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Freeze {
+    unit: UnitId,
+    move_id: u64,
+}
+
 /// What the machine's other tasks tell the reconciler.
 enum Change {
-    /// The running unit of the app was captured for the move: it is frozen.
-    Frozen { app: AppName, move_id: u64 },
-    /// A snapshot received for the move was restored under the app: a frozen unit is held.
-    Held { app: AppName, move_id: u64 },
+    /// A unit of the app was captured for a move: it is frozen.
+    Frozen { app: AppName, freeze: Freeze },
+    /// A snapshot received for the move was restored: the unit, frozen, is held for the app.
+    Held {
+        app: AppName,
+        move_id: u64,
+        unit: Unit,
+    },
 }
 
 /// The reconciler as the rest of the machine uses it.
@@ -170,6 +196,7 @@ impl Local {
             shown,
             running: BTreeMap::new(),
             held: BTreeMap::new(),
+            early: BTreeMap::new(),
             loads: BTreeMap::new(),
             loading: JoinSet::new(),
             failed: BTreeMap::new(),
@@ -178,37 +205,50 @@ impl Local {
         (Local { changes, serving }, reconciler)
     }
 
-    /// Which incarnation of each app is running, or has failed to load.
+    /// Which unit of each app is running, under which incarnation, and which failed to load.
     pub(crate) fn serving(&self) -> watch::Receiver<Arc<Serving>> {
         self.serving.clone()
     }
 
-    /// The incarnation `app`'s running unit has, if one is running.
-    pub(crate) fn incarnation(&self, app: &AppName) -> Option<u64> {
+    /// The unit of `app` that is running, if one is.
+    pub(crate) fn running(&self, app: &AppName) -> Option<Recorded> {
         self.serving.borrow().running.get(app).copied()
     }
 
-    /// Records that the running unit of `app` was captured, and so is frozen, for move
-    /// `move_id`, of which this machine is the source. The unit serves again, or goes, when the
-    /// state shows the move over.
-    pub fn mark_frozen(&self, app: &AppName, move_id: u64) {
+    /// The app and the incarnation of `unit`, while it is the running unit of its app.
+    pub(crate) fn running_unit(&self, unit: UnitId) -> Option<(AppName, u64)> {
+        self.serving
+            .borrow()
+            .running
+            .iter()
+            .find(|(_, recorded)| recorded.unit == unit)
+            .map(|(app, recorded)| (app.clone(), recorded.running.incarnation))
+    }
+
+    /// Records that `unit`, of `app`, was captured, and so is frozen, for move `move_id`, of
+    /// which this machine is the source. The unit serves again, or goes, when the state shows
+    /// the move over. Call it before anything that depends on the freeze is sent.
+    pub fn mark_frozen(&self, app: &AppName, unit: UnitId, move_id: u64) {
         let change = Change::Frozen {
             app: app.clone(),
-            move_id,
+            freeze: Freeze { unit, move_id },
         };
         if self.changes.send(change).is_err() {
             tracing::debug!(%app, move_id, "the reconciler has stopped");
         }
     }
 
-    /// Records that a snapshot received for move `move_id` was restored under `app`, and the
-    /// unit is frozen. It is adopted when the placement arrives carrying that move, and dropped
-    /// when no move in progress is bringing it here.
-    pub fn hold(&self, app: &AppName, move_id: u64) {
+    /// Hands the reconciler `unit`, restored, frozen, from a snapshot received for move
+    /// `move_id` of `app`. It is adopted when the placement arrives carrying that move, and
+    /// dropped, which stops it, when no move in progress is bringing it here. Call it before
+    /// acknowledging the snapshot.
+    pub fn hold(&self, app: &AppName, move_id: u64, unit: Unit) {
         let change = Change::Held {
             app: app.clone(),
             move_id,
+            unit,
         };
+        // A reconciler that has stopped drops the unit with the change.
         if self.changes.send(change).is_err() {
             tracing::debug!(%app, move_id, "the reconciler has stopped");
         }
@@ -229,6 +269,12 @@ struct Load {
     task: AbortHandle,
 }
 
+/// A unit restored here, held for the move that carried it, and out of anyone's reach.
+struct Holding {
+    held: Held,
+    unit: Unit,
+}
+
 /// The task that owns the table of this machine's units. See the module's documentation.
 pub(crate) struct Reconciler {
     node: NodeId,
@@ -237,12 +283,15 @@ pub(crate) struct Reconciler {
     changes: mpsc::UnboundedReceiver<Change>,
     /// What [`Local::serving`] shows.
     shown: watch::Sender<Arc<Serving>>,
-    running: BTreeMap<AppName, Running>,
-    held: BTreeMap<AppName, Held>,
+    running: BTreeMap<AppName, Recorded>,
+    held: BTreeMap<AppName, Holding>,
+    /// A freeze noted for a unit the table does not record yet, by app, kept while a load of the
+    /// app is under way: applied if that load gives the unit, dropped otherwise.
+    early: BTreeMap<AppName, Freeze>,
     loads: BTreeMap<AppName, Load>,
     /// Aborts every load when dropped. Each ends with the app, the incarnation it loaded under
-    /// and how.
-    loading: JoinSet<(AppName, u64, Result<UnitKind, UnitError>)>,
+    /// and the unit, which nothing can reach yet.
+    loading: JoinSet<(AppName, u64, Result<Unit, UnitError>)>,
     /// The load that failed, by app, kept while the placement has the same incarnation.
     failed: BTreeMap<AppName, FailedLoad>,
     /// Set when a step found the table out of line with the engine: reconcile again at once.
@@ -255,7 +304,16 @@ impl Reconciler {
     /// app and publishes what is running.
     pub(crate) async fn run(mut self) {
         loop {
+            // The state first, then every note waiting for the reconciler, and only then the
+            // rule. A note is always queued before any state that depends on it can be
+            // published: `Receive` holds its unit before it answers, and the source proposes the
+            // move's completion only after that answer; the source notes a freeze before it
+            // sends the snapshot. So the rule never sees such a state without its note.
             let state = Arc::clone(&self.state.borrow_and_update());
+            while let Ok(change) = self.changes.try_recv() {
+                self.note(change);
+            }
+
             self.reconcile(&state).await;
             self.publish();
             if self.again {
@@ -287,14 +345,24 @@ impl Reconciler {
 
     fn note(&mut self, change: Change) {
         match change {
-            Change::Frozen { app, move_id } => {
-                if let Some(running) = self.running.get_mut(&app) {
-                    running.frozen_for = Some(move_id);
+            Change::Frozen { app, freeze } => match self.running.get_mut(&app) {
+                Some(recorded) if recorded.unit == freeze.unit => {
+                    recorded.running.frozen_for = Some(freeze.move_id);
                 }
-            }
 
-            Change::Held { app, move_id } => {
-                self.held.insert(app, Held { move_id });
+                _ if self.loads.contains_key(&app) => {
+                    self.early.insert(app, freeze);
+                }
+
+                _ => {
+                    tracing::debug!(%app, unit = %freeze.unit, "the unit frozen for a move is gone")
+                }
+            },
+
+            // A unit held before for the app is dropped, which stops it.
+            Change::Held { app, move_id, unit } => {
+                let held = Held { move_id };
+                self.held.insert(app, Holding { held, unit });
             }
         }
     }
@@ -322,8 +390,8 @@ impl Reconciler {
                 node,
                 placement,
                 state.moving(&app),
-                self.running.get(&app),
-                self.held.get(&app),
+                self.running.get(&app).map(|recorded| &recorded.running),
+                self.held.get(&app).map(|holding| &holding.held),
             );
             let loading = placement
                 .filter(|_| step == Step::Load)
@@ -335,6 +403,10 @@ impl Reconciler {
                 self.loads.remove(&app);
             }
 
+            if !self.loads.contains_key(&app) {
+                self.early.remove(&app);
+            }
+
             self.carry_out(state, &app, step).await;
         }
     }
@@ -344,42 +416,47 @@ impl Reconciler {
         match step {
             Step::Keep => {}
             Step::Resume => {
-                if let Some(running) = self.running.get_mut(app) {
-                    running.frozen_for = None;
+                if let Some(recorded) = self.running.get_mut(app) {
+                    recorded.running.frozen_for = None;
                 }
 
                 self.resume(app).await;
             }
 
-            Step::Adopt => {
-                let Some(placement) = state.placement(app) else {
-                    return;
-                };
-                tracing::info!(%app, incarnation = placement.incarnation, "adopted the unit a move carried");
-                self.held.remove(app);
-                self.running.insert(
-                    app.clone(),
-                    Running {
-                        incarnation: placement.incarnation,
-                        frozen_for: None,
-                    },
-                );
-                self.resume(app).await;
-            }
-
+            Step::Adopt => self.adopt(state, app).await,
             Step::Load => self.start_load(state, app),
             Step::Retire { unload, drop_held } => {
-                if unload {
-                    self.running.remove(app);
+                if unload && let Some(recorded) = self.running.remove(app) {
+                    self.units.unload(recorded.unit);
                 }
 
+                // Dropping the held unit stops it.
                 if drop_held {
                     self.held.remove(app);
                 }
-
-                self.units.unload(app.as_str());
             }
         }
+    }
+
+    /// Makes the unit held for `app` its running unit under the placement's incarnation: it is
+    /// installed under the app's name, replacing any unit the table records as running, and
+    /// recorded in the same step, and then serves.
+    async fn adopt(&mut self, state: &State, app: &AppName) {
+        let Some(placement) = state.placement(app) else {
+            return;
+        };
+        let Some(holding) = self.held.remove(app) else {
+            return;
+        };
+        let unit = holding.unit.id();
+        tracing::info!(%app, incarnation = placement.incarnation, %unit, "adopted the unit a move carried");
+        self.units.install(app.as_str(), holding.unit);
+        let running = Running {
+            incarnation: placement.incarnation,
+            frozen_for: None,
+        };
+        self.running.insert(app.clone(), Recorded { unit, running });
+        self.resume(app).await;
     }
 
     /// Unloads whatever `app` has and starts loading its deployed component under the placement's
@@ -395,26 +472,32 @@ impl Reconciler {
             return;
         }
 
-        self.running.remove(app);
+        if let Some(recorded) = self.running.remove(app) {
+            self.units.unload(recorded.unit);
+        }
+
+        // Dropping the held unit stops it.
         self.held.remove(app);
-        self.units.unload(app.as_str());
 
         // Compiling takes seconds on a slow machine, so it runs beside this loop and the request
-        // handlers.
+        // handlers. The unit it gives is out of reach until it is recorded.
         let units = Arc::clone(&self.units);
         let name = app.clone();
         let component = record.component.clone();
         let task = self.loading.spawn(async move {
-            let result = units.load(name.as_str(), component.bytes()).await;
+            let result = units.load(component.bytes()).await;
             (name, incarnation, result)
         });
         self.loads.insert(app.clone(), Load { incarnation, task });
     }
 
-    /// Lets `app`'s unit serve. A unit the engine no longer has cannot: it is forgotten, and the
-    /// rule decides again at once.
+    /// Lets `app`'s running unit serve. A unit the engine no longer has cannot: it is forgotten,
+    /// and the rule decides again at once.
     async fn resume(&mut self, app: &AppName) {
-        if let Err(error) = self.units.resume(app.as_str()).await {
+        let Some(recorded) = self.running.get(app) else {
+            return;
+        };
+        if let Err(error) = self.units.resume(recorded.unit).await {
             tracing::warn!(%app, %error, "cannot resume the unit");
             self.running.remove(app);
             self.again = true;
@@ -422,10 +505,12 @@ impl Reconciler {
     }
 
     /// Records how the load of `app` under `incarnation` ended, once the latest state agrees the
-    /// unit is still wanted: a load that finished for an incarnation that is no longer placed
-    /// here is thrown away, and so is one given up, which may still have finished. What either
-    /// left in the engine is unloaded unless the app has another unit loading, running or held.
-    fn loaded(&mut self, app: &AppName, incarnation: u64, result: Result<UnitKind, UnitError>) {
+    /// unit is still wanted. A unit that is wanted is installed under the app's name and recorded
+    /// as running in the same step, frozen if a freeze was noted for it early. A load that
+    /// finished for an incarnation that is no longer placed here is thrown away, and so is one
+    /// given up, which may still have finished: nothing could reach its unit, and dropping the
+    /// unit stops it.
+    fn loaded(&mut self, app: &AppName, incarnation: u64, result: Result<Unit, UnitError>) {
         let wanted = self
             .loads
             .get(app)
@@ -436,18 +521,23 @@ impl Reconciler {
 
         let counts = wanted && placed_under(&self.state.borrow(), self.node, app, incarnation);
         match result {
-            Ok(kind) if counts => {
-                tracing::info!(%app, incarnation, ?kind, "unit loaded");
-                self.running.insert(
-                    app.clone(),
-                    Running {
-                        incarnation,
-                        frozen_for: None,
-                    },
-                );
+            Ok(unit) if counts => {
+                let id = unit.id();
+                tracing::info!(%app, incarnation, kind = ?unit.kind(), unit = %id, "unit loaded");
+                let frozen_for = self
+                    .early
+                    .remove(app)
+                    .filter(|freeze| freeze.unit == id)
+                    .map(|freeze| freeze.move_id);
+                self.units.install(app.as_str(), unit);
+                let running = Running {
+                    incarnation,
+                    frozen_for,
+                };
+                self.running
+                    .insert(app.clone(), Recorded { unit: id, running });
             }
 
-            Ok(_) if !self.occupied(app) => self.units.unload(app.as_str()),
             Err(error) if counts => {
                 let reason = error.to_string().replace('\n', " ");
                 tracing::warn!(%app, incarnation, %reason, "unit failed to load; it is not tried again");
@@ -464,21 +554,10 @@ impl Reconciler {
         }
     }
 
-    /// Whether `app` has a unit loading, running or held.
-    fn occupied(&self, app: &AppName) -> bool {
-        self.loads.contains_key(app)
-            || self.running.contains_key(app)
-            || self.held.contains_key(app)
-    }
-
-    /// Shows the router what is running and what failed to load, if that changed.
+    /// Shows the router and the moves what is running and what failed to load, if that changed.
     fn publish(&self) {
         let next = Serving {
-            running: self
-                .running
-                .iter()
-                .map(|(app, running)| (app.clone(), running.incarnation))
-                .collect(),
+            running: self.running.clone(),
             failed: self.failed.clone(),
         };
         self.shown.send_if_modified(|current| {
@@ -493,219 +572,4 @@ impl Reconciler {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const THIS: NodeId = 1;
-    const OTHER: NodeId = 2;
-    const THIRD: NodeId = 3;
-    const UNLOAD: Step = Step::Retire {
-        unload: true,
-        drop_held: false,
-    };
-    const DROP: Step = Step::Retire {
-        unload: false,
-        drop_held: true,
-    };
-
-    /// One situation of one app on this machine (node 1) and what the rule makes of it.
-    struct Case {
-        name: &'static str,
-        placement: Option<Placement>,
-        moving: Option<Move>,
-        running: Option<Running>,
-        held: Option<Held>,
-        expected: Step,
-    }
-
-    fn placed(node: NodeId, incarnation: u64, carried: Option<u64>) -> Option<Placement> {
-        Some(Placement {
-            node,
-            incarnation,
-            carried,
-        })
-    }
-
-    fn moving(id: u64, to: NodeId) -> Option<Move> {
-        Some(Move {
-            id,
-            to,
-            started_at: 0,
-        })
-    }
-
-    fn running(incarnation: u64, frozen_for: Option<u64>) -> Option<Running> {
-        Some(Running {
-            incarnation,
-            frozen_for,
-        })
-    }
-
-    fn held(move_id: u64) -> Option<Held> {
-        Some(Held { move_id })
-    }
-
-    fn case(
-        name: &'static str,
-        (placement, moving): (Option<Placement>, Option<Move>),
-        (running, held): (Option<Running>, Option<Held>),
-        expected: Step,
-    ) -> Case {
-        Case {
-            name,
-            placement,
-            moving,
-            running,
-            held,
-            expected,
-        }
-    }
-
-    #[test]
-    fn the_rule_decides_from_the_latest_state_and_the_units_alone() {
-        let cases = [
-            case(
-                "a fresh placement loads",
-                (placed(THIS, 1, None), None),
-                (None, None),
-                Step::Load,
-            ),
-            case(
-                "the unit of the placement's incarnation stays",
-                (placed(THIS, 1, None), None),
-                (running(1, None), None),
-                Step::Keep,
-            ),
-            case(
-                "a redeploy, the same node under a new incarnation, reloads",
-                (placed(THIS, 2, None), None),
-                (running(1, None), None),
-                Step::Load,
-            ),
-            case(
-                "a placement that moved away unloads",
-                (placed(OTHER, 2, Some(1)), None),
-                (running(1, None), None),
-                UNLOAD,
-            ),
-            case(
-                "an app that is gone unloads",
-                (None, None),
-                (running(1, None), None),
-                UNLOAD,
-            ),
-            case(
-                "an app that is gone and has nothing here has nothing to do",
-                (None, None),
-                (None, None),
-                Step::Keep,
-            ),
-            case(
-                "a frozen source resumes when its move is gone",
-                (placed(THIS, 1, None), None),
-                (running(1, Some(3)), None),
-                Step::Resume,
-            ),
-            case(
-                "a frozen source stays frozen while its move is in progress",
-                (placed(THIS, 1, None), moving(3, OTHER)),
-                (running(1, Some(3)), None),
-                Step::Keep,
-            ),
-            case(
-                "a frozen source resumes when another move is in progress",
-                (placed(THIS, 1, None), moving(4, OTHER)),
-                (running(1, Some(3)), None),
-                Step::Resume,
-            ),
-            case(
-                "a frozen source unloads when the placement left",
-                (placed(OTHER, 2, Some(3)), None),
-                (running(1, Some(3)), None),
-                UNLOAD,
-            ),
-            case(
-                "a target keeps its held unit while the move is in progress",
-                (placed(OTHER, 1, None), moving(3, THIS)),
-                (None, held(3)),
-                Step::Keep,
-            ),
-            case(
-                "a target adopts its held unit when the placement carries the move",
-                (placed(THIS, 2, Some(3)), None),
-                (None, held(3)),
-                Step::Adopt,
-            ),
-            case(
-                "a target drops its held unit when the move is gone",
-                (placed(OTHER, 1, None), None),
-                (None, held(3)),
-                DROP,
-            ),
-            case(
-                "a target drops its held unit when the move in progress is another's",
-                (placed(OTHER, 1, None), moving(4, THIS)),
-                (None, held(3)),
-                DROP,
-            ),
-            case(
-                "a target drops its held unit when the move goes to another machine",
-                (placed(OTHER, 1, None), moving(3, THIRD)),
-                (None, held(3)),
-                DROP,
-            ),
-            case(
-                "an app that is gone drops its held unit",
-                (None, None),
-                (None, held(3)),
-                DROP,
-            ),
-            case(
-                "B adopts a unit when its move to B completed and B's move to C began",
-                (placed(THIS, 2, Some(1)), moving(2, THIRD)),
-                (None, held(1)),
-                Step::Adopt,
-            ),
-            case(
-                "B is then the source of the move that began",
-                (placed(THIS, 2, Some(1)), moving(2, THIRD)),
-                (running(2, None), None),
-                Step::Keep,
-            ),
-            case(
-                "a move there and back adopts the returning snapshot, not the stale frozen unit",
-                (placed(THIS, 3, Some(2)), None),
-                (running(1, Some(1)), held(2)),
-                Step::Adopt,
-            ),
-            case(
-                "a held unit of an older move does not serve a newer one",
-                (placed(THIS, 5, Some(4)), None),
-                (None, held(2)),
-                Step::Load,
-            ),
-            case(
-                "a held unit does not serve a placement that carried nothing",
-                (placed(THIS, 2, None), None),
-                (None, held(2)),
-                Step::Load,
-            ),
-            case(
-                "a placement that carries a move with no unit held loads",
-                (placed(THIS, 2, Some(1)), None),
-                (None, None),
-                Step::Load,
-            ),
-        ];
-        for case in cases {
-            let step = decide(
-                THIS,
-                case.placement.as_ref(),
-                case.moving.as_ref(),
-                case.running.as_ref(),
-                case.held.as_ref(),
-            );
-            assert_eq!(step, case.expected, "{}", case.name);
-        }
-    }
-}
+mod tests;

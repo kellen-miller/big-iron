@@ -1,12 +1,15 @@
 //! Carrying a move out, on the machine that has the unit. [`run`] is the one task: whenever the
 //! replicated state shows a move of an app placed here, whose unit is running under the
-//! placement's incarnation, it starts [`Source::carry_out`] for it, once.
+//! placement's incarnation and is not frozen, it starts [`Source::carry_out`] for it, once.
 //!
-//! The sequence asks the target to prepare, captures the unit, sends the snapshot, and proposes
-//! the outcome: the move completed when the target acknowledged the snapshot, otherwise aborted
-//! with the reason. It never resumes, unloads or drops anything. A unit it captured is frozen, and
-//! [`Local::mark_frozen`] tells the reconciler, which lets it serve again, or unloads it, when the
-//! state shows how the move ended. Only the replicated state says who serves.
+//! The sequence asks the target to prepare, captures that unit, by its id, sends the snapshot,
+//! and proposes the outcome: the move completed when the target acknowledged the snapshot,
+//! otherwise aborted with the reason. It never resumes, unloads or drops anything. A unit it
+//! captured is frozen, and [`Local::mark_frozen`] tells the reconciler, which lets it serve again,
+//! or unloads it, when the state shows how the move ended. Only the replicated state says who
+//! serves. A unit that is frozen already, for a move that ended and that the reconciler has not
+//! let serve yet, is not captured again: that move is aborted as busy, so a second move never
+//! rides on the first one's freeze.
 //!
 //! A sequence is never cancelled: a capture that is dropped leaves its unit frozen with nobody
 //! told. Every step has a time limit, and a move the state no longer shows ends the proposal.
@@ -16,11 +19,9 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_mainframe::{
-    AppName, Command, Move, MoveCommand, MoveFailure, NodeId, Outcome, State,
-};
+use big_iron_mainframe::{AppName, Command, MoveCommand, MoveFailure, NodeId, Outcome, State};
 use big_iron_proto::generated::bigiron::v1 as proto;
-use big_iron_units::{CaptureError, Units};
+use big_iron_units::{CaptureError, UnitId, Units};
 use connectrpc::ConnectError;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -65,10 +66,10 @@ pub(crate) async fn run(source: Arc<Source>) {
         let state = Arc::clone(&states.borrow_and_update());
         serving.mark_unchanged();
         carrying.retain(|app, id| state.moving(app).is_some_and(|moving| moving.id == *id));
-        for (app, moving, target) in source.due(&state) {
-            if carrying.insert(app.clone(), moving.id) != Some(moving.id) {
-                tracing::info!(%app, move_id = moving.id, to = target.node, "carrying out a move");
-                sequences.spawn(Arc::clone(&source).carry_out(app, moving.id, target));
+        for duty in source.due(&state) {
+            if carrying.insert(duty.app.clone(), duty.id) != Some(duty.id) {
+                tracing::info!(app = %duty.app, move_id = duty.id, to = duty.target.node, "carrying out a move");
+                sequences.spawn(Arc::clone(&source).carry_out(duty));
             }
         }
 
@@ -92,17 +93,30 @@ pub(crate) async fn run(source: Arc<Source>) {
     }
 }
 
+/// A move this machine carries out: move `id` of `app`'s `unit` to `target`.
+struct Duty {
+    app: AppName,
+    id: u64,
+    unit: UnitId,
+    target: Peer,
+}
+
 impl Source {
     /// The moves in `state` of apps placed here whose unit is running under the placement's
-    /// incarnation, each with the target to reach.
-    fn due(&self, state: &State) -> Vec<(AppName, Move, Peer)> {
+    /// incarnation and is not frozen, each with the unit and the target to reach.
+    fn due(&self, state: &State) -> Vec<Duty> {
         let mut due = Vec::new();
         for (app, _) in state.apps() {
             let (Some(moving), Some(placement)) = (state.moving(app), state.placement(app)) else {
                 continue;
             };
-            let running = self.local.incarnation(app) == Some(placement.incarnation);
-            if placement.node != self.node || !running {
+            let Some(recorded) = self.local.running(app).filter(|recorded| {
+                recorded.running.incarnation == placement.incarnation
+                    && recorded.running.frozen_for.is_none()
+            }) else {
+                continue;
+            };
+            if placement.node != self.node {
                 continue;
             }
 
@@ -111,7 +125,12 @@ impl Source {
                     node: moving.to,
                     address: machine.info.address,
                 };
-                due.push((app.clone(), *moving, target));
+                due.push(Duty {
+                    app: app.clone(),
+                    id: moving.id,
+                    unit: recorded.unit,
+                    target,
+                });
             }
         }
 
@@ -121,8 +140,9 @@ impl Source {
     /// One move, start to finish: [`Source::transfer`], then the proposal of how it ended. The
     /// proposal is made again every [`PROPOSE_PAUSE`] while it fails and the state still shows
     /// the move in progress; one the state rejects ends the sequence, as the move is over.
-    async fn carry_out(self: Arc<Self>, app: AppName, id: u64, target: Peer) {
-        let command = match self.transfer(&app, id, &target).await {
+    async fn carry_out(self: Arc<Self>, duty: Duty) {
+        let (app, id) = (duty.app.clone(), duty.id);
+        let command = match self.transfer(&duty).await {
             Ok(frozen_millis) => Command::Move(MoveCommand::Complete {
                 app: app.clone(),
                 id,
@@ -173,7 +193,14 @@ impl Source {
     /// Asks the target to prepare, captures the unit, tells the reconciler it is frozen and sends
     /// the snapshot. Returns how long the unit answered nothing, in milliseconds, from the start
     /// of its capture to the target's acknowledgement.
-    async fn transfer(&self, app: &AppName, id: u64, target: &Peer) -> Result<u32, MoveFailure> {
+    async fn transfer(&self, duty: &Duty) -> Result<u32, MoveFailure> {
+        let Duty {
+            app,
+            id,
+            unit: captured,
+            target,
+        } = duty;
+        let (id, captured) = (*id, *captured);
         let unit = self.peers.unit(target);
         let prepare = proto::PrepareRequest {
             app: app.to_string(),
@@ -190,10 +217,10 @@ impl Source {
         let frozen_at = Instant::now();
         let snapshot = self
             .units
-            .capture(app.as_str(), CAPTURE_PATIENCE)
+            .capture(captured, CAPTURE_PATIENCE)
             .await
             .map_err(|error| capture_failure(&error))?;
-        self.local.mark_frozen(app, id);
+        self.local.mark_frozen(app, captured, id);
 
         let left = FROZEN_LIMIT.saturating_sub(frozen_at.elapsed());
         let receive = proto::ReceiveRequest {
@@ -212,12 +239,13 @@ impl Source {
     }
 }
 
-/// Why a capture that failed makes the move end: the reasons the units give, and for a unit that
-/// is gone or a host that failed, that the unit cannot be moved now.
+/// Why a capture that failed makes the move end: the reasons the units give, busy for a unit
+/// frozen already, which cannot be captured now, and for a unit that is gone or a host that
+/// failed, that the unit cannot be moved now.
 fn capture_failure(error: &CaptureError) -> MoveFailure {
     tracing::warn!(%error, "cannot capture the unit");
     match error {
-        CaptureError::Busy => MoveFailure::Busy,
+        CaptureError::Busy | CaptureError::Frozen => MoveFailure::Busy,
         CaptureError::HoldsHandles => MoveFailure::HoldsHandles,
         CaptureError::Full => MoveFailure::Full,
         _ => MoveFailure::NotMovable,

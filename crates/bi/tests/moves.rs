@@ -35,6 +35,7 @@ use guests::guests;
 use hyper::StatusCode;
 use machine_identity::machine_tls;
 use moving::{Counting, counted_by};
+use tokio::task::JoinHandle;
 use tokio_rustls::rustls::ClientConfig;
 
 /// What the counting apps answer once they have counted to `count`.
@@ -86,17 +87,18 @@ async fn count_through(entrance: SocketAddr, counts: std::ops::RangeInclusive<u3
 }
 
 /// Moves the app to `target` while a request holds its unit for longer than a capture waits, so
-/// that the move ends `Busy`. Returns the id of the move and the answer of the slow request.
+/// that the move ends `Busy`. Returns the id of the move and the slow request, which is still in
+/// flight when the move has ended.
 async fn busy_move(
     counting: &Counting,
     target: &str,
     entrance: SocketAddr,
-) -> TestResult<(u64, Reply)> {
+) -> TestResult<(u64, JoinHandle<TestResult<Reply>>)> {
     let slow = tokio::spawn(async move { get(entrance, BUSY).await });
     tokio::time::sleep(Duration::from_millis(500)).await;
     let id = counting.begin(target).await?;
     assert_aborted(&counting.ended(id).await?, MoveFailure::Busy);
-    Ok((id, slow.await??))
+    Ok((id, slow))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,9 +239,39 @@ async fn a_unit_busy_longer_than_the_patience_stays_and_nothing_fails() -> TestR
 
     let (_, slow) = busy_move(&counting, &target, entrance).await?;
     let mut replies = callers.finish().await?;
-    replies.push(slow);
+    replies.push(slow.await??);
     assert_eq!(unbroken(&replies, 1)?, std::slice::from_ref(&source));
     assert_eq!(counting.placed_on().await?, source);
+    counting.stop_all().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_begun_as_soon_as_a_busy_one_ends_takes_its_own_capture() -> TestResult {
+    let counting = counting("moves-busy-again").await?;
+    let source = counting.placed_on().await?;
+    let (target, third) = Counting::others(&source)?;
+    let callers = Callers::start(counting.entrance(&third)?, "/slow?ms=100", 2);
+
+    // The second move begins while the request that held up the first one's capture is still in
+    // flight. It takes a capture of its own, and does not ride on a freeze left by the first.
+    let (_, slow) = busy_move(&counting, &target, counting.entrance(&third)?).await?;
+    let second = counting.moved_to(&target).await?;
+    let served_by = match second.end {
+        MoveEnd::Completed { .. } => vec![source, target],
+        MoveEnd::Aborted(reason) => {
+            assert_eq!(reason, MoveFailure::Busy, "{second:?}");
+            vec![source]
+        }
+    };
+
+    // Every count answered, before, during and after both moves, is in the state that serves.
+    let mut answered = callers.finish().await?;
+    answered.push(slow.await??);
+    assert_eq!(unbroken(&answered, 1)?, served_by);
+    let serving = served_by.last().ok_or("a machine served")?;
+    let next = u32::try_from(answered.len() + 1)?;
+    counted_by(counting.entrance(&third)?, next, serving).await?;
     counting.stop_all().await;
     Ok(())
 }
@@ -254,7 +286,7 @@ async fn an_aborted_move_leaves_nothing_held_and_the_next_one_carries_the_curren
     count_through(entrance, 1..=2).await?;
 
     let (_, slow) = busy_move(&counting, &target, entrance).await?;
-    assert_eq!(slow.body, counted(3));
+    assert_eq!(slow.await??.body, counted(3));
     count_through(entrance, 4..=4).await?;
 
     completed(&counting.moved_to(&target).await?)?;

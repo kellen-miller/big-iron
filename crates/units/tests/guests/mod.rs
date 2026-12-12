@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use big_iron_units::{UnitBody, UnitError, Units};
+use big_iron_units::{UnitBody, UnitError, UnitId, Units};
 use bytes::Bytes;
 use http_body::Body;
 use http_body_util::{BodyExt, Empty};
@@ -122,6 +122,19 @@ fn build(guest: &Guest) -> Vec<u8> {
         .unwrap_or(name);
     let wasm = output.join(format!("{target}/release/{binary}.wasm"));
     std::fs::read(&wasm).unwrap_or_else(|error| panic!("reading {}: {error}", wasm.display()))
+}
+
+/// Loads `component` and installs its unit under `app`, as a machine does once it records the
+/// unit as running. Returns the unit's id.
+pub(crate) async fn install(
+    units: &Units,
+    app: &str,
+    component: &[u8],
+) -> Result<UnitId, UnitError> {
+    let unit = units.load(component).await?;
+    let id = unit.id();
+    units.install(app, unit);
+    Ok(id)
 }
 
 /// A `GET` request for `path` with an empty body.

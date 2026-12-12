@@ -162,7 +162,7 @@ async fn a_restart_shows_in_the_status_with_its_reason_until_the_app_is_deployed
     assert_eq!(shown["at"], restart.at);
 
     // Deploying again replaces the unit, and the restart of the old one is gone.
-    operator.deploy("stateful", port, stateful).await?;
+    operator.deploy("stateful", port, stateful.clone()).await?;
     let status = operator.status().await?;
     assert_eq!(last_restart(&status, "stateful"), None);
     wait_for(unit, "/", "a count from one", |reply| {
@@ -171,6 +171,18 @@ async fn a_restart_shows_in_the_status_with_its_reason_until_the_app_is_deployed
     .await?;
     let status = operator.status().await?;
     assert_eq!(last_restart(&status, "stateful"), None);
+
+    // A unit that restarts just before the app is deployed again: the restart is the old unit's,
+    // reported for its incarnation, and the new unit shows none however late the report comes.
+    get(unit, "/trap?ms=0").await?;
+    operator.deploy("stateful", port, stateful).await?;
+    wait_for(unit, "/", "a count from one", |reply| {
+        reply.body == counted(1)
+    })
+    .await?;
+    tokio::time::sleep(SHOWN_WITHIN).await;
+    let status = operator.status().await?;
+    assert_eq!(last_restart(&status, "stateful"), None, "{status:?}");
 
     for machine in formation.machines {
         machine.stop().await;
