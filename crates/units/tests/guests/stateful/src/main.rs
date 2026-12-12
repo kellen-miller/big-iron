@@ -29,6 +29,8 @@ static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
 /// - `/spin` computes forever without a pause.
 /// - `/compute?ms=N` computes for N ms without a pause, then counts.
 /// - `/late?ms=N` counts after N ms, whether or not its caller is still there.
+/// - `/after?ms=N` answers at once, and counts N ms later, after its body has ended.
+/// - `/linger` answers at once, and its task never ends.
 /// - `/big?mib=N` answers at once with a body of N MiB, written in chunks as its reader takes them.
 /// - `/grow?mib=N` or `/grow?kib=N` holds N more MiB or KiB.
 /// - `/pages` answers with the size of the guest's linear memory in 64 KiB pages.
@@ -52,6 +54,7 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
         }
 
         "/trap" | "/hang" | "/late" => waiting(uri).await,
+        "/after" | "/linger" => working_on(uri),
         "/grow" | "/pin" | "/usepin" => holding(uri)?,
         _ => count(),
     };
@@ -77,6 +80,21 @@ async fn waiting(uri: &Uri) -> String {
             count()
         }
     }
+}
+
+/// The routes that go on working after they have answered. The work is spawned into the request's
+/// own task, which returns the answer at once and exits only when the work is done.
+fn working_on(uri: &Uri) -> String {
+    let wait = match uri.path() {
+        "/after" => Duration::from_millis(number(uri, "ms")),
+        _ => Duration::from_secs(24 * 60 * 60),
+    };
+    // Dropping the handle leaves the work running.
+    drop(wasip3::spawn_local(async move {
+        task::sleep(wait).await;
+        count();
+    }));
+    "answered\n".to_owned()
 }
 
 /// The routes that hold state beyond the count.

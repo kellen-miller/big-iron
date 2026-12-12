@@ -1,0 +1,222 @@
+//! The driver: the task that owns a stateful unit's store, runs the unit's requests in it side by
+//! side, learns when their guest tasks exit, and captures the instance once the store is idle.
+//!
+//! Wasmtime tells the store's [`TaskExits`] hook when a call from the host starts a task group,
+//! which every task the guest starts from that call joins, and when the group is finished: every
+//! task in it has exited. The driver names the request just before it starts the request's task,
+//! so the hook knows which request a group is, and the driver marks the request's guest task over
+//! when the group finishes. Groups the driver did not name, such as the calls a capture makes,
+//! belong to no request.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use tokio::sync::mpsc;
+use wasmtime::AsContextMut;
+use wasmtime::component::{Accessor, TaskGroupHook, TaskGroupId};
+use wasmtime_wasi_http::WasiHttpView;
+use wasmtime_wasi_http::handler::{Prepared, Proxy};
+
+use super::{CaptureOrder, Job, Started, Unit, Work};
+use crate::snapshot::capture_instance;
+use crate::{CaptureError, Restart, RestartReason, UnitError, UnitState};
+
+/// Wasmtime's hook into the guest tasks of one store, which reports the requests whose guest
+/// task has exited.
+pub(super) struct TaskExits {
+    /// The request whose task the store starts next, set by the driver while it starts it.
+    pub(super) starting: Arc<Mutex<Option<u64>>>,
+    /// The requests whose tasks have not all exited, by task group.
+    pub(super) running: HashMap<TaskGroupId, u64>,
+    /// Where a request goes once its task group has finished. The driver reads it only inside
+    /// the store's loop, so the groups a dying store finishes all at once give no turn back: the
+    /// supervisor fails those requests with the reason the store died.
+    pub(super) exited: mpsc::UnboundedSender<u64>,
+}
+
+impl TaskGroupHook for TaskExits {
+    fn handle_start(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
+        if let Some(request) = self
+            .starting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            self.running.insert(id, request);
+        }
+
+        Ok(())
+    }
+
+    fn handle_enter(&mut self, _id: TaskGroupId) -> wasmtime::Result<()> {
+        Ok(())
+    }
+
+    fn handle_exit(&mut self, _id: TaskGroupId) -> wasmtime::Result<()> {
+        Ok(())
+    }
+
+    fn handle_finish(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
+        if let Some(request) = self.running.remove(&id) {
+            // A driver that has ended has nothing to be told.
+            self.exited.send(request).unwrap_or_default();
+        }
+
+        Ok(())
+    }
+}
+
+/// The driver: owns the instance's store and runs the requests of the unit's queue in it, side by
+/// side, until the store dies or the task is ended from outside. An order to capture takes the
+/// store out of `run_concurrent` once it is idle, for as long as the capture lasts. Returns why
+/// the store died.
+pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
+    let Started {
+        mut store,
+        service,
+        instance,
+        movable,
+        handles,
+        number,
+        starting,
+        mut exits,
+    } = started;
+    let proxy = Proxy::P3(service);
+    let mut queue = unit.queue.lock().await;
+    let ended = loop {
+        let ended = store
+            .run_concurrent(async |accessor| {
+                serve_until_idle_capture(accessor, &proxy, &unit, &mut queue, &starting, &mut exits)
+                    .await
+            })
+            .await;
+
+        let order = match ended {
+            Ok(Some(order)) => order,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        let captured = if order.instance == number {
+            capture_instance(&mut store, instance, &movable, handles).await
+        } else {
+            Err(CaptureError::Host(
+                "the unit restarted before it was captured".to_owned(),
+            ))
+        };
+        // A caller that has gone has nothing to be told.
+        drop(order.reply.send(captured));
+    };
+
+    let detail = match ended {
+        Ok(()) => "the instance stopped serving".to_owned(),
+        Err(error) => format!("{error:#}"),
+    };
+    let reason = if store.data().limits.refused() {
+        RestartReason::OutOfMemory
+    } else {
+        RestartReason::Trapped
+    };
+    Restart { reason, detail }
+}
+
+/// Runs the requests of `queue` in the store, and marks a request's guest task over when the
+/// store's hook reports its exit, until an order to capture finds the store idle; returns that
+/// order. An order whose deadline passes first is answered [`CaptureError::Busy`], and serving
+/// goes on.
+async fn serve_until_idle_capture(
+    accessor: &Accessor<UnitState>,
+    proxy: &Proxy,
+    unit: &Arc<Unit>,
+    queue: &mut mpsc::UnboundedReceiver<Work>,
+    starting: &Mutex<Option<u64>>,
+    exits: &mut mpsc::UnboundedReceiver<u64>,
+) -> Option<CaptureOrder> {
+    let mut serving = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            Some(work) = queue.recv() => match work {
+                Work::Serve(job) => {
+                    // A request failed while it waited, by a restart, is not run.
+                    if unit.in_flight(job.id) {
+                        serving.push(serve(accessor, proxy, unit, starting, job));
+                    }
+                }
+                // The caller holds every turn, so every request has left flight: the `serving`
+                // futures have finished, and nothing a request started is left. A guest task
+                // the store still runs is waited for, within the caller's patience.
+                Work::Capture(order) => {
+                    let idle = std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx));
+                    if tokio::time::timeout_at(order.deadline, idle).await.is_ok() {
+                        return Some(order);
+                    }
+
+                    drop(order.reply.send(Err(CaptureError::Busy)));
+                }
+            },
+            Some(request) = exits.recv() => {
+                unit.update(request, |request| request.guest_task = false);
+            }
+            Some(()) = serving.next(), if !serving.is_empty() => {}
+            else => return None,
+        }
+    }
+}
+
+/// Runs one request in the store and hands its answer to the caller, if the caller is still there.
+async fn serve(
+    accessor: &Accessor<UnitState>,
+    proxy: &Proxy,
+    unit: &Arc<Unit>,
+    starting: &Mutex<Option<u64>>,
+    job: Job,
+) {
+    let Job {
+        id,
+        request,
+        respond,
+    } = job;
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let (prepared, started) = accessor.with(|mut store| {
+        // The store's hook takes the id when the request's task starts, which it does here if
+        // the request reaches the guest at all.
+        *starting.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+        let prepared = Prepared::new(
+            store.as_context_mut(),
+            proxy,
+            request,
+            UnitState::http,
+            sender,
+        );
+        let unstarted = starting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        (prepared, unstarted.is_none())
+    });
+    let answer = match prepared {
+        Ok(prepared) => match prepared.run(accessor, std::future::pending()).await {
+            Ok(_) => receiver.await.map_err(|_| UnitError::Abandoned),
+            Err(error) => Err(UnitError::Host(format!("{error:#}"))),
+        },
+        // The request never reached the guest. Its fault, if it is the request's, went to `receiver`.
+        Err(error) => Err(match receiver.await {
+            Ok(Err(cause)) => UnitError::InvalidRequest(format!("{cause:#}")),
+            _ => UnitError::Host(format!("{error:#}")),
+        }),
+    };
+
+    let answer = match answer {
+        Ok(Ok(response)) => unit.attach(id, response),
+        Ok(Err(error)) => Err(UnitError::Failed(format!("{error:#}"))),
+        Err(error) => Err(error),
+    };
+    // A caller that has gone drops the answer, and with it the body's hold.
+    drop(respond.send(answer));
+    unit.update(id, |request| {
+        request.answering = false;
+        // A request whose task never started has none to wait for.
+        request.guest_task &= started;
+    });
+}

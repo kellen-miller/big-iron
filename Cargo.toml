@@ -63,7 +63,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # `default-send-request` feature, which would build `rustls` with `ring` and `tls12`; the units
 # crate refuses outbound requests itself. `p3` is the WASI 0.3 host, and `component-model-async`
 # makes public the `handler::Prepared` the units crate drives a long-lived instance with.
-wasmtime = "=51.0.1"
+# `task-group-hook` tells the units crate when the guest task of a request has exited, which can be
+# long after it answered.
+wasmtime = { version = "=51.0.1", features = ["task-group-hook"] }
 wasmtime-wasi = "=51.0.1"
 wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2", "p3", "component-model-async"] }
 # Freezes a running component into a new component with its memory and globals baked in, which is

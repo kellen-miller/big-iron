@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use wasmtime::Store;
 use wasmtime::component::Instance;
 use wasmtime_wizer::{WasmtimeWizerComponent, Wizer};
@@ -239,7 +240,8 @@ fn take_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], SnapshotErro
 impl Units {
     /// Freezes the unit loaded under `app` and captures it. The requests that have a turn finish,
     /// [`Units::admit`] waits, and once nothing is in flight, that is, the guest's work on every
-    /// request has ended, the unit is checked and captured. Waits at most `patience` for that.
+    /// request has ended, including what a guest does after it has answered, and its store has no
+    /// guest task left, the unit is checked and captured. Waits at most `patience` for all that.
     ///
     /// The unit stays frozen when this succeeds: [`Units::resume`] lets it serve again, and
     /// [`Units::unload`] fails the requests that wait. Any failure leaves the unit as it was,
@@ -255,18 +257,20 @@ impl Units {
     /// # Errors
     ///
     /// Returns [`CaptureError::NotLoaded`] if nothing is loaded under `app`,
-    /// [`CaptureError::Busy`] if a request outlasts `patience`, [`CaptureError::NotMovable`],
-    /// [`CaptureError::HoldsHandles`] or [`CaptureError::Full`] if a check refuses, and
-    /// [`CaptureError::Host`] if the capture itself fails; if it takes the instance down, the
-    /// unit's supervisor starts a fresh one.
+    /// [`CaptureError::Busy`] if a request or a guest task outlasts `patience`,
+    /// [`CaptureError::NotMovable`], [`CaptureError::HoldsHandles`] or [`CaptureError::Full`] if
+    /// a check refuses, and [`CaptureError::Host`] if the capture itself fails or the unit could
+    /// not start again after a restart; if the capture takes the instance down, the unit's
+    /// supervisor starts a fresh one.
     pub async fn capture(&self, app: &str, patience: Duration) -> Result<Snapshot, CaptureError> {
+        let deadline = Instant::now() + patience;
         let loaded = self.find(app).ok_or(CaptureError::NotLoaded)?;
         let mut frozen = loaded.frozen.lock().await;
         let was_frozen = frozen.is_some();
         if !was_frozen {
             let (turns, count) = loaded.kind.turns();
             let every_turn =
-                tokio::time::timeout(patience, Arc::clone(turns).acquire_many_owned(count))
+                tokio::time::timeout_at(deadline, Arc::clone(turns).acquire_many_owned(count))
                     .await
                     .map_err(|_| CaptureError::Busy)?
                     .map_err(|error| CaptureError::Host(error.to_string()))?;
@@ -275,7 +279,7 @@ impl Units {
 
         let component = match &loaded.kind {
             Kind::Stateless(_) => Ok(Vec::new()),
-            Kind::Stateful(unit) => unit.capture().await,
+            Kind::Stateful(unit) => unit.capture(deadline).await,
         };
         match component {
             Ok(component) => Ok(Snapshot {
@@ -377,8 +381,10 @@ impl Units {
 /// has the `handles` entries it had when the instance started), and every memory can grow by
 /// what the capture takes.
 ///
-/// The store must have no guest work in flight. `movable` holds the bytes the instance's
-/// component was instrumented from, or why it was not.
+/// The store must be idle: Wizer reads the state through calls into the guest, which would run
+/// any guest task left in it, so a capture beside one could miss its change or tear it. The
+/// driver calls this only once Wasmtime reports no guest task left. `movable` holds the bytes the
+/// instance's component was instrumented from, or why it was not.
 pub(crate) async fn capture_instance(
     store: &mut Store<UnitState>,
     instance: Instance,
@@ -415,6 +421,6 @@ mod tests {
     #[test]
     fn the_wasmtime_version_is_the_one_the_workspace_pins() {
         let manifest = include_str!("../../../Cargo.toml");
-        assert!(manifest.contains(&format!("wasmtime = \"={WASMTIME_VERSION}\"")));
+        assert!(manifest.contains(&format!("wasmtime = {{ version = \"={WASMTIME_VERSION}\"")));
     }
 }

@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_units::{RestartReason, STATEFUL_TURNS, UnitError, UnitKind, Units};
+use bytes::Bytes;
+use http_body_util::Empty;
+use hyper::header::HOST;
 use tokio::time::Instant;
 
 use guests::{component, get, send, text};
@@ -174,6 +177,26 @@ async fn work_that_outlives_its_caller_keeps_its_turn_and_changes_the_count() {
         ask(&units, STATEFUL, "/peek").await,
         format!("counter={STATEFUL_TURNS}\n")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_request_gets_its_own_error_every_time() {
+    let units = stateful_units().await;
+    for attempt in 0..200 {
+        // Two `Host` headers: the request is refused before it reaches the guest.
+        let request = hyper::Request::get("http://unit.test/")
+            .header(HOST, "unit.test")
+            .header(HOST, "other.test")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let refused = send(&units, STATEFUL, request).await.map(|_| ());
+        assert!(
+            matches!(refused, Err(UnitError::InvalidRequest(_))),
+            "attempt {attempt}: {refused:?}"
+        );
+    }
+
+    assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]
