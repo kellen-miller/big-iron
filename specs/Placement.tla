@@ -34,6 +34,21 @@
 (* resumes).  Which machine serves is decided by the local rule alone,    *)
 (* from the machine's view and its own units.                              *)
 (*                                                                         *)
+(* A unit's state descends from a fresh start, its lineage.  A move       *)
+(* carries the lineage on; a fresh load or a restart begins a new one.    *)
+(* The history keeps, per app, the lineage the record's placement         *)
+(* continues and the highest count a client was answered from it, across *)
+(* any number of moves.  A unit that dies on its machine (a trap, a       *)
+(* request stuck past its deadline, memory exhausted) is started again    *)
+(* from nothing under the same incarnation by Restart, which begins a new *)
+(* lineage: the one accepted way to lose the state of a placement that    *)
+(* continues.                                                              *)
+(*                                                                         *)
+(* Serve lets any unit that is not frozen answer, whatever its machine's  *)
+(* view says; NoFork must hold even then.  With ServeByView it answers    *)
+(* only as the code admits a request: when the machine's view places the *)
+(* app here under the incarnation of the unit that runs it.               *)
+(*                                                                         *)
 (* `alive` is the environment's truth.  The leader never reads it: a dead  *)
 (* machine stays eligible until it is detected, and a live machine that    *)
 (* was silent for too long can be marked down by mistake (Suspect).        *)
@@ -44,7 +59,8 @@
 (* while the old machine keeps serving its own copy until SelfStop.  The  *)
 (* two never share an incarnation or a state (NoFork), and the old        *)
 (* machine's state is lost with it: a failure, unlike a move, does not    *)
-(* keep state (Continuity says nothing once a machine is marked down).    *)
+(* keep state (the placement after it starts a new lineage, and           *)
+(* Continuity follows that one).                                          *)
 (*                                                                         *)
 (* Left out on purpose: consensus itself, networking and time.  "Silent    *)
 (* for longer than the grace period" is a choice the model makes, and so  *)
@@ -54,10 +70,11 @@
 (* that loses CanCommit is stranded for good.  Joining is not modelled:   *)
 (* every machine is a member from the start.  The implementation's choice *)
 (* of the least loaded machine, its requirement that every voter          *)
-(* acknowledged recently before growing, its Prepare call and its routing *)
-(* of requests are left out; they only remove behaviours.  The model      *)
-(* stops once the bounds are used up and every duty is done; that is      *)
-(* correct, so the model configurations turn deadlock checking off.        *)
+(* acknowledged recently before growing, its Prepare call, its routing of *)
+(* requests between machines and its serving lease (beyond SelfStop) are  *)
+(* left out; they only remove behaviours.  The model stops once the       *)
+(* bounds are used up and every duty is done; that is correct, so the     *)
+(* model configurations turn deadlock checking off.                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -69,7 +86,9 @@ CONSTANTS
     MaxSuspicions,  \* bound on false alarms; keeps the model finite
     MaxRedeploys,   \* bound on deploying an app again; keeps the model finite
     MaxMoves,       \* bound on moves begun; keeps the model finite
-    MaxCount        \* bound on a unit's counter; keeps the model finite
+    MaxCount,       \* bound on a unit's counter; keeps the model finite
+    MaxRestarts,    \* bound on units restarted on their machine; keeps the model finite
+    ServeByView     \* TRUE: a unit answers only as the code admits a request
 
 ASSUME MachinesAssumption == IsFiniteSet(Machines) /\ Machines # {}
 ASSUME InitialVotersAssumption ==
@@ -81,6 +100,8 @@ ASSUME MaxSuspicionsAssumption == MaxSuspicions \in Nat
 ASSUME MaxRedeploysAssumption == MaxRedeploys \in Nat
 ASSUME MaxMovesAssumption == MaxMoves \in Nat
 ASSUME MaxCountAssumption == MaxCount \in Nat
+ASSUME MaxRestartsAssumption == MaxRestarts \in Nat
+ASSUME ServeByViewAssumption == ServeByView \in BOOLEAN
 
 VARIABLES
     alive,        \* the machines that are really running; the leader never reads it
@@ -98,11 +119,13 @@ VARIABLES
     crashes,      \* number of Crash steps so far
     suspicions,   \* number of Suspect steps so far
     redeploys,    \* number of times an app was deployed again
-    answered,     \* answered[a]: history, the highest count answered under a's current incarnation
-    floor         \* floor[id]: history, answered[a] when move id was begun
+    restarts,     \* number of Restart steps so far; also the last restart's number
+    continued,    \* continued[a]: history, the lineage a's current placement continues
+    answered      \* answered[a]: history, the highest count answered from continued[a]
 
 vars == <<alive, voters, down, deployed, incarnations, moves, log, view, unit,
-          held, copies, replaced, crashes, suspicions, redeploys, answered, floor>>
+          held, copies, replaced, crashes, suspicions, redeploys, restarts,
+          continued, answered>>
 
 \* An app that is not placed, including one that is not deployed yet.
 NoMachine == "none"
@@ -110,11 +133,15 @@ NoMachine == "none"
 \* No move: the id of a move that does not exist.  Move ids start at 1.
 NoMove == 0
 
-\* Incarnations start at 1; 0 belongs to no placement and no unit.
+\* A unit's lineage names the start its state descends from: <<i, 0>> for
+\* a fresh load under incarnation i, <<i, r>> for restart number r of a
+\* unit of incarnation i.  A move copies it.  Incarnations start at 1; 0
+\* belongs to no placement, no unit and no lineage.
+NoLineage == <<0, 0>>
 NoPlacement == [node |-> NoMachine, inc |-> 0, carried |-> NoMove]
 NotMoving == [id |-> NoMove, to |-> NoMachine]
-NoUnit == [inc |-> 0, frozenFor |-> NoMove, count |-> 0, lineage |-> 0]
-NoHeld == [moveId |-> NoMove, count |-> 0, lineage |-> 0]
+NoUnit == [inc |-> 0, frozenFor |-> NoMove, count |-> 0, lineage |-> NoLineage]
+NoHeld == [moveId |-> NoMove, count |-> 0, lineage |-> NoLineage]
 
 \* No change of voters is half done.  A voter set is never empty, so the
 \* empty set cannot be mistaken for one (State::replaced_voters is None).
@@ -123,16 +150,15 @@ NoChange == {}
 Counts == 0..MaxCount
 MoveIds == 1..MaxMoves
 
-\* A unit's lineage names the fresh start its state descends from: the
-\* incarnation it was started fresh under.  A move copies it.
+Lineages == (Nat \ {0}) \X Nat
 Placements ==
     {NoPlacement} \cup [node : Machines, inc : Nat \ {0}, carried : {NoMove} \cup MoveIds]
 Movings == {NotMoving} \cup [id : MoveIds, to : Machines]
 Units ==
     {NoUnit} \cup [inc : Nat \ {0}, frozenFor : {NoMove} \cup MoveIds,
-                   count : Counts, lineage : Nat \ {0}]
-Helds == {NoHeld} \cup [moveId : MoveIds, count : Counts, lineage : Nat \ {0}]
-Copies == [app : Apps, id : MoveIds, to : Machines, count : Counts, lineage : Nat \ {0}]
+                   count : Counts, lineage : Lineages]
+Helds == {NoHeld} \cup [moveId : MoveIds, count : Counts, lineage : Lineages]
+Copies == [app : Apps, id : MoveIds, to : Machines, count : Counts, lineage : Lineages]
 
 \* A value of the placements and the moves in progress.
 AppState == [placement : [Apps -> Placements], moving : [Apps -> Movings]]
@@ -146,6 +172,15 @@ View(m) == log[view[m]]
 
 Min(s) == CHOOSE x \in s : \A y \in s : x <= y
 Max(x, y) == IF x >= y THEN x ELSE y
+
+\* m runs a unit of a that is not frozen: one that can answer.
+Unfrozen(m, a) == unit[m][a] # NoUnit /\ unit[m][a].frozenFor = NoMove
+
+\* The rule by which the code admits a request (crates/machine/src/ingress.rs):
+\* m's view places a here, under the incarnation of the unit m runs.
+Admitted(m, a) ==
+    /\ View(m).placement[a].node = m
+    /\ View(m).placement[a].inc = unit[m][a].inc
 
 TypeOK ==
     /\ alive \subseteq Machines
@@ -166,8 +201,9 @@ TypeOK ==
     /\ crashes \in 0..MaxCrashes
     /\ suspicions \in 0..MaxSuspicions
     /\ redeploys \in 0..MaxRedeploys
+    /\ restarts \in 0..MaxRestarts
+    /\ continued \in [Apps -> {NoLineage} \cup Lineages]
     /\ answered \in [Apps -> Counts]
-    /\ floor \in [MoveIds -> Counts]
 
 \* More than half of the machines in s are alive.
 MajorityAlive(s) == 2 * Cardinality(s \cap alive) > Cardinality(s)
@@ -210,20 +246,28 @@ Init ==
     /\ crashes = 0
     /\ suspicions = 0
     /\ redeploys = 0
+    /\ restarts = 0
+    /\ continued = [a \in Apps |-> NoLineage]
     /\ answered = [a \in Apps |-> 0]
-    /\ floor = [i \in MoveIds |-> 0]
 
 -----------------------------------------------------------------------------
 (* The record: apps, placements and moves *)
 
+\* The history: a's placement now continues lineage l, from which no client
+\* has been answered yet.
+Continue(a, l) ==
+    /\ continued' = [continued EXCEPT ![a] = l]
+    /\ answered' = [answered EXCEPT ![a] = 0]
+
 \* An operator deploys an app.  A new app starts with no placement.
 \* Deploying a placed app again gives it a new incarnation on the same
-\* machine with nothing carried, and ends its move: its units start fresh.
+\* machine with nothing carried, and ends its move: its units start fresh,
+\* a new lineage.
 Deploy(a) ==
     /\ CanCommit
     /\ IF a \notin deployed
        THEN /\ deployed' = deployed \cup {a}
-            /\ UNCHANGED <<incarnations, log, redeploys, answered>>
+            /\ UNCHANGED <<incarnations, log, redeploys, continued, answered>>
        ELSE /\ placement[a] # NoPlacement
             /\ redeploys < MaxRedeploys
             /\ incarnations' = [incarnations EXCEPT ![a] = @ + 1]
@@ -232,16 +276,16 @@ Deploy(a) ==
                                                 carried |-> NoMove]],
                       [moving EXCEPT ![a] = NotMoving])
             /\ redeploys' = redeploys + 1
-            /\ answered' = [answered EXCEPT ![a] = 0]
+            /\ Continue(a, <<incarnations'[a], 0>>)
             /\ UNCHANGED deployed
     /\ UNCHANGED <<alive, voters, down, moves, view, unit, held, copies,
-                   replaced, crashes, suspicions, floor>>
+                   replaced, crashes, suspicions, restarts>>
 
 \* The leader places an app that has no placement on a machine that is not
 \* marked down, under a new incarnation.  The machine need not be a voter,
 \* and need not be alive: the leader cannot know about a crash it has not
 \* detected yet.  Any eligible machine may be chosen, which covers every
-\* placement policy.
+\* placement policy.  The unit starts fresh there, a new lineage.
 Place(a, m) ==
     /\ CanCommit
     /\ a \in deployed
@@ -250,13 +294,12 @@ Place(a, m) ==
     /\ incarnations' = [incarnations EXCEPT ![a] = @ + 1]
     /\ Commit([placement EXCEPT ![a] = [node |-> m, inc |-> incarnations'[a], carried |-> NoMove]],
               moving)
-    /\ answered' = [answered EXCEPT ![a] = 0]
+    /\ Continue(a, <<incarnations'[a], 0>>)
     /\ UNCHANGED <<alive, voters, down, deployed, moves, view, unit, held, copies,
-                   replaced, crashes, suspicions, redeploys, floor>>
+                   replaced, crashes, suspicions, redeploys, restarts>>
 
 \* An operator moves a placed app to another machine that is not marked
-\* down.  One move at a time in the whole mainframe.  floor records the
-\* highest count answered so far under the incarnation being moved.
+\* down.  One move at a time in the whole mainframe (MOVES_AT_ONCE).
 BeginMove(a, m) ==
     /\ CanCommit
     /\ placement[a] # NoPlacement
@@ -266,13 +309,14 @@ BeginMove(a, m) ==
     /\ moves < MaxMoves
     /\ moves' = moves + 1
     /\ Commit(placement, [moving EXCEPT ![a] = [id |-> moves', to |-> m]])
-    /\ floor' = [floor EXCEPT ![moves'] = answered[a]]
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, view, unit, held,
-                   copies, replaced, crashes, suspicions, redeploys, answered>>
+                   copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 \* The source proposes completing the move once the target holds its copy
 \* (the target's acknowledgement).  The app is placed on the target under a
-\* new incarnation, carrying the move.
+\* new incarnation, carrying the move.  The lineage goes on, and with it the
+\* highest count answered from it.
 CompleteMove(a, id) ==
     /\ CanCommit
     /\ id # NoMove
@@ -283,9 +327,9 @@ CompleteMove(a, id) ==
                                         inc |-> incarnations'[a],
                                         carried |-> id]],
               [moving EXCEPT ![a] = NotMoving])
-    /\ answered' = [answered EXCEPT ![a] = 0]
     /\ UNCHANGED <<alive, voters, down, deployed, moves, view, unit, held, copies,
-                   replaced, crashes, suspicions, redeploys, floor>>
+                   replaced, crashes, suspicions, redeploys, restarts, continued,
+                   answered>>
 
 \* A move is given up: a step failed, or the leader's time limit passed.
 \* It may happen at any time while the move is in progress.  The placement
@@ -296,8 +340,8 @@ AbortMove(a, id) ==
     /\ moving[a].id = id
     /\ Commit(placement, [moving EXCEPT ![a] = NotMoving])
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, view, unit,
-                   held, copies, replaced, crashes, suspicions, redeploys,
-                   answered, floor>>
+                   held, copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 -----------------------------------------------------------------------------
 (* What a machine runs *)
@@ -311,7 +355,8 @@ Observe(m) ==
         IN /\ log' = s.log
            /\ view' = s.view
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, unit, held,
-                   copies, replaced, crashes, suspicions, redeploys, answered, floor>>
+                   copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 \* The local rule: the running and held unit of a that m should have, from
 \* m's view and m's own units only.
@@ -340,7 +385,7 @@ LocalRule(m, a) ==
                             count |-> h.count, lineage |-> h.lineage],
                   held |-> NoHeld]
             ELSE [unit |-> [inc |-> p.inc, frozenFor |-> NoMove,
-                            count |-> 0, lineage |-> p.inc],
+                            count |-> 0, lineage |-> <<p.inc, 0>>],
                   held |-> NoHeld]
        ELSE [unit |-> NoUnit,
              held |-> IF mv.id = h.moveId /\ mv.to = m THEN h ELSE NoHeld]
@@ -353,23 +398,46 @@ Align(m, a) ==
           /\ unit' = [unit EXCEPT ![m][a] = r.unit]
           /\ held' = [held EXCEPT ![m][a] = r.held]
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
-                   copies, replaced, crashes, suspicions, redeploys, answered, floor>>
+                   copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
-\* A running unit that is not frozen answers a request and its count
-\* increases.  The history records the count answered when the unit runs
-\* the record's current incarnation of a; a machine still serving one the
-\* record has replaced is not counted.
+\* A running unit that is not frozen answers a request, and its count
+\* increases: the client is answered with the new count.  With ServeByView
+\* it answers only when Admitted, as the code does.  The history records
+\* the count answered when the unit's state is of the lineage a's placement
+\* continues; a machine still answering from another (one wrongly marked
+\* down, or one that has not yet aligned with a redeploy) is not counted.
 Serve(m, a) ==
     /\ m \in alive
-    /\ unit[m][a] # NoUnit
-    /\ unit[m][a].frozenFor = NoMove
+    /\ Unfrozen(m, a)
+    /\ ServeByView => Admitted(m, a)
     /\ unit[m][a].count < MaxCount
     /\ unit' = [unit EXCEPT ![m][a].count = @ + 1]
-    /\ answered' = IF unit[m][a].inc = placement[a].inc
+    /\ answered' = IF unit[m][a].lineage = continued[a]
                    THEN [answered EXCEPT ![a] = Max(@, unit'[m][a].count)]
                    ELSE answered
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
-                   held, copies, replaced, crashes, suspicions, redeploys, floor>>
+                   held, copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued>>
+
+\* A unit that can answer dies on its machine (a trap, a request stuck past
+\* its deadline, memory exhausted), and the machine starts it again from
+\* nothing under the same incarnation.  Its state is lost: it begins a new
+\* lineage, named by the number of this restart.  When the unit runs the
+\* record's current incarnation, the placement continues the new lineage.
+\* A frozen unit runs nothing, so it cannot die this way.
+Restart(m, a) ==
+    /\ m \in alive
+    /\ Unfrozen(m, a)
+    /\ restarts < MaxRestarts
+    /\ restarts' = restarts + 1
+    /\ unit' = [unit EXCEPT ![m][a].count = 0,
+                            ![m][a].lineage = <<unit[m][a].inc, restarts'>>]
+    /\ IF unit[m][a].inc = placement[a].inc
+       THEN Continue(a, unit'[m][a].lineage)
+       ELSE UNCHANGED <<continued, answered>>
+    /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
+                   held, copies, replaced, crashes, suspicions, redeploys>>
 
 -----------------------------------------------------------------------------
 (* Carrying a move out *)
@@ -387,7 +455,8 @@ Freeze(m, a) ==
           /\ u.frozenFor # v.moving[a].id
           /\ unit' = [unit EXCEPT ![m][a].frozenFor = v.moving[a].id]
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
-                   held, copies, replaced, crashes, suspicions, redeploys, answered, floor>>
+                   held, copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 \* The source hands a copy of a unit frozen for a move it still sees in
 \* progress to the target.  The copy stays in flight.
@@ -402,7 +471,8 @@ Send(m, a) ==
           /\ c \notin copies
           /\ copies' = copies \cup {c}
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
-                   unit, held, replaced, crashes, suspicions, redeploys, answered, floor>>
+                   unit, held, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 \* The target holds a copy only if its view shows that move in progress
 \* towards it.  A copy for a move it already holds changes nothing.
@@ -414,7 +484,8 @@ Accept(m, c) ==
     /\ held' = [held EXCEPT ![m][c.app] = [moveId |-> c.id, count |-> c.count,
                                            lineage |-> c.lineage]]
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
-                   unit, copies, replaced, crashes, suspicions, redeploys, answered, floor>>
+                   unit, copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 -----------------------------------------------------------------------------
 (* Failure *)
@@ -435,7 +506,7 @@ Crash(m) ==
     /\ Halt(m)
     /\ crashes' = crashes + 1
     /\ UNCHANGED <<voters, down, deployed, incarnations, moves, copies, replaced,
-                   suspicions, redeploys, answered, floor>>
+                   suspicions, redeploys, restarts, continued, answered>>
 
 \* The shared effect of Detect and Suspect: the record marks m down, clears
 \* every placement on it, and ends every move to it or from it.
@@ -453,7 +524,8 @@ Detect(m) ==
     /\ m \notin alive
     /\ MarkDown(m)
     /\ UNCHANGED <<alive, voters, deployed, incarnations, moves, view, unit, held,
-                   copies, replaced, crashes, suspicions, redeploys, answered, floor>>
+                   copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 \* The leader marks a live machine down: it was silent for too long.
 Suspect(m) ==
@@ -462,7 +534,8 @@ Suspect(m) ==
     /\ MarkDown(m)
     /\ suspicions' = suspicions + 1
     /\ UNCHANGED <<alive, voters, deployed, incarnations, moves, view, unit, held,
-                   copies, replaced, crashes, redeploys, answered, floor>>
+                   copies, replaced, crashes, redeploys, restarts, continued,
+                   answered>>
 
 \* A live machine that is marked down stops, losing what it was running.
 \* In the implementation it stops when it sees itself marked down, or when
@@ -473,7 +546,7 @@ SelfStop(m) ==
     /\ m \in down
     /\ Halt(m)
     /\ UNCHANGED <<voters, down, deployed, incarnations, moves, copies, replaced,
-                   crashes, suspicions, redeploys, answered, floor>>
+                   crashes, suspicions, redeploys, restarts, continued, answered>>
 
 -----------------------------------------------------------------------------
 (* Who votes *)
@@ -494,7 +567,8 @@ Replace(d, s) ==
     /\ replaced' = voters
     /\ voters' = (voters \ {d}) \cup {s}
     /\ UNCHANGED <<alive, down, deployed, incarnations, moves, log, view, unit, held,
-                   copies, crashes, suspicions, redeploys, answered, floor>>
+                   copies, crashes, suspicions, redeploys, restarts, continued,
+                   answered>>
 
 \* The leader starts adding two non-voters at once.  As with Replace, they
 \* need not be alive.
@@ -507,7 +581,8 @@ Grow(s1, s2) ==
     /\ replaced' = voters
     /\ voters' = voters \cup {s1, s2}
     /\ UNCHANGED <<alive, down, deployed, incarnations, moves, log, view, unit, held,
-                   copies, crashes, suspicions, redeploys, answered, floor>>
+                   copies, crashes, suspicions, redeploys, restarts, continued,
+                   answered>>
 
 \* The leader completes a change of voters.  CanCommit here means both the
 \* old and the new majority.
@@ -516,7 +591,8 @@ Finish ==
     /\ replaced # NoChange
     /\ replaced' = NoChange
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
-                   unit, held, copies, crashes, suspicions, redeploys, answered, floor>>
+                   unit, held, copies, crashes, suspicions, redeploys, restarts,
+                   continued, answered>>
 
 \* Nothing removes a voter without putting another in its place.  A down
 \* voter with no replacement stays a voter: with three voters and one dead,
@@ -529,7 +605,7 @@ Next ==
     \/ \E a \in Apps : Deploy(a)
     \/ \E a \in Apps, m \in Machines :
         \/ Place(a, m) \/ BeginMove(a, m)
-        \/ Align(m, a) \/ Serve(m, a) \/ Freeze(m, a) \/ Send(m, a)
+        \/ Align(m, a) \/ Serve(m, a) \/ Restart(m, a) \/ Freeze(m, a) \/ Send(m, a)
     \/ \E a \in Apps, id \in MoveIds : CompleteMove(a, id) \/ AbortMove(a, id)
     \/ \E m \in Machines, c \in copies : Accept(m, c)
     \/ \E m \in Machines : Observe(m) \/ Crash(m) \/ Detect(m) \/ Suspect(m) \/ SelfStop(m)
@@ -539,16 +615,16 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* Fairness is on the leader's and the machines' own duties, never on the
-\* environment (Crash, Suspect), the operator (Deploy, BeginMove) or the
-\* clients (Serve), and not on Grow, which the implementation may decline
-\* to do forever.
+\* environment (Crash, Suspect, Restart), the operator (Deploy, BeginMove)
+\* or the clients (Serve), and not on Grow, which the implementation may
+\* decline to do forever.
 \*
 \* Weak fairness is enough for each of them.  Once CanCommit is false it
 \* stays false, because machines never come back, so no duty that needs it
 \* can be enabled again and again by CanCommit flickering.  Every other way
 \* a duty is disabled is either doing it, or a step that can happen only
-\* finitely often (Crash, Suspect, Deploy and BeginMove are bounded, down
-\* and the voters only grow, and a view only moves forward).
+\* finitely often (Crash, Suspect, Restart, Deploy and BeginMove are
+\* bounded, down and the voters only grow, and a view only moves forward).
 \*
 \* - Place is fair per app, over any machine: the property is that the app
 \*   gets some placement, not a particular one.
@@ -620,30 +696,40 @@ GrowStrandsOnlyIfBothDie ==
      /\ (voters \ replaced) \cap alive # {})
         => CanCommit
 
-\* m runs a unit of a that is not frozen: one that can answer.
-Unfrozen(m, a) == unit[m][a] # NoUnit /\ unit[m][a].frozenFor = NoMove
-
 \* No two machines can both answer for a under the same incarnation, or
-\* from states that descend from the same fresh start.  The second part is
-\* what a move must not break: the source and the target must never both
-\* be unfrozen.
+\* from states that descend from the same start.  The second part is what
+\* a move must not break: the source and the target must never both be
+\* unfrozen.
 NoFork ==
     \A a \in Apps, m1, m2 \in Machines :
         (m1 # m2 /\ Unfrozen(m1, a) /\ Unfrozen(m2, a)) =>
             /\ unit[m1][a].inc # unit[m2][a].inc
             /\ unit[m1][a].lineage # unit[m2][a].lineage
 
-\* A unit that can answer under a placement set by a completed move has a
-\* count at least the highest answered under the moved incarnation before
-\* the move was begun.  The placement changes, and the property no longer
-\* applies, when the app is deployed again or its machine is marked down.
-\* A fresh start after a completed move breaks it.
+\* A unit that can answer under the record's current incarnation of a runs
+\* the lineage a's placement continues, and has a count at least the
+\* highest any client was answered from it, across every move since that
+\* lineage began.  A lineage begins only where the placement is set afresh
+\* (a first placement, a deploy again, a placement after a machine is
+\* marked down) and at a Restart; a move or anything else that loses the
+\* state breaks it.
 Continuity ==
     \A a \in Apps, m \in Machines :
-        (/\ placement[a].carried # NoMove
-         /\ Unfrozen(m, a)
-         /\ unit[m][a].inc = placement[a].inc)
-            => unit[m][a].count >= floor[placement[a].carried]
+        (Unfrozen(m, a) /\ unit[m][a].inc = placement[a].inc)
+            => /\ unit[m][a].lineage = continued[a]
+               /\ unit[m][a].count >= answered[a]
+
+\* With ServeByView, a machine answers for a only under the incarnation its
+\* own view places on it (Admitted).  An answer is the one step that raises
+\* a unit's count and keeps its incarnation and lineage.  A property of
+\* steps, so a configuration lists it under PROPERTIES.
+AnswersByView ==
+    [][\A m \in Machines, a \in Apps :
+          (/\ unit[m][a] # NoUnit
+           /\ unit'[m][a].inc = unit[m][a].inc
+           /\ unit'[m][a].lineage = unit[m][a].lineage
+           /\ unit'[m][a].count > unit[m][a].count)
+              => Admitted(m, a)]_vars
 
 -----------------------------------------------------------------------------
 (* Liveness *)
