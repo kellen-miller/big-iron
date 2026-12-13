@@ -11,29 +11,45 @@ pub(crate) fn payloads(component: &[u8]) -> Vec<Payload<'_>> {
         .unwrap_or_else(|error| panic!("reading a component: {error}"))
 }
 
+/// `value` as the binary format writes a length, a count or an index: unsigned LEB128.
+pub(crate) fn leb(mut value: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        let [low, ..] = value.to_le_bytes();
+        value >>= 7;
+        if value == 0 {
+            bytes.push(low & 0x7f);
+            return bytes;
+        }
+
+        bytes.push(low | 0x80);
+    }
+}
+
+/// A section of a module or a component: its id, the length of its content and the content.
+pub(crate) fn section(id: u8, content: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![id];
+    bytes.extend(leb(content.len()));
+    bytes.extend_from_slice(content);
+    bytes
+}
+
 /// `component` with `module` added `count` times, each instantiated once with no arguments when
 /// the component is.
 pub(crate) fn with_modules(component: &[u8], module: &[u8], count: u8) -> Vec<u8> {
-    let modules = payloads(component)
+    let first = payloads(component)
         .iter()
         .filter(|payload| matches!(payload, Payload::ModuleSection { .. }))
         .count();
-    // Lengths and indices below 128 are one byte each.
-    let length = u8::try_from(module.len()).unwrap_or(u8::MAX);
-    let first = u8::try_from(modules).unwrap_or(u8::MAX);
-    assert!(
-        length < 128 && first.saturating_add(count) < 128,
-        "a module of {length} bytes after {first} others"
-    );
 
-    let mut component = component.to_vec();
+    let mut appended = component.to_vec();
     for index in (first..).take(usize::from(count)) {
         // A core module section holding the module, then a core instance section with one
         // instantiation of it.
-        component.extend_from_slice(&[1, length]);
-        component.extend_from_slice(module);
-        component.extend_from_slice(&[2, 4, 1, 0, index, 0]);
+        appended.extend(section(1, module));
+        let instance = [vec![1, 0], leb(index), vec![0]].concat();
+        appended.extend(section(2, &instance));
     }
 
-    component
+    appended
 }

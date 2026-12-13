@@ -15,10 +15,17 @@
 //!
 //! That is 384 KiB, and [`UNIT_HANDLES`] of them are 96 MiB. Streams, futures, waitable sets and
 //! tasks add [`UNIT_ASYNC_HANDLES`] entries of under 1 KiB, 16 MiB, and the tables of the guest's
-//! modules, 16 of 100,000 pointers, 12 MiB. Together some 128 MiB at the very most: twice what a
-//! stateful unit may hold of linear memory
-//! ([`STATEFUL_MEMORY`](crate::STATEFUL_MEMORY)) and four times what a request of a stateless one
-//! may ([`UNIT_MEMORY`](crate::UNIT_MEMORY)).
+//! modules, 16 of 100,000 pointers, 12 MiB.
+//!
+//! The stream of an incoming body holds more than its entry: what is left of the frame it last
+//! read, which keeps that frame's whole buffer, over HTTP/1 the whole of hyper's read buffer of
+//! 408 KiB. A guest can keep the stream after its request has ended, which the contract for apps
+//! forbids, so a stateful unit may have only [`UNIT_BODIES`] bodies of requests alive: 26 MiB.
+//! (A stateless unit's bodies go with the store, at the end of the request.)
+//!
+//! Together some 150 MiB at the very most: less than two and a half times what a stateful unit
+//! may hold of linear memory ([`STATEFUL_MEMORY`](crate::STATEFUL_MEMORY)) and five times what a
+//! request of a stateless one may ([`UNIT_MEMORY`](crate::UNIT_MEMORY)).
 
 use wasmtime::ResourceLimiter;
 
@@ -29,6 +36,14 @@ pub(crate) const UNIT_HANDLES: usize = 256;
 /// Entries of the table Wasmtime keeps for the component model's concurrency: tasks, streams,
 /// futures and waitable sets. A guest that needs one more traps.
 pub(crate) const UNIT_ASYNC_HANDLES: usize = 16 * 1024;
+/// Bodies of requests a stateful unit may have alive at once, from when the unit is handed a
+/// request until it drops the request's body. A unit handed one more is restarted.
+///
+/// A guest that keeps to the contract for apps never meets this: it holds a body only while the
+/// body's request runs, which keeps one of the [`STATEFUL_TURNS`](crate::STATEFUL_TURNS), so it
+/// has at most that many alive. The rest is room to spare for a body that is dropped a moment
+/// after its request has given the turn back.
+pub(crate) const UNIT_BODIES: usize = 4 * crate::STATEFUL_TURNS;
 /// Bytes of names and values one header map the guest writes to may hold. A write past it is
 /// refused with an error the guest can handle.
 pub(crate) const UNIT_FIELD_BYTES: usize = 32 * 1024;

@@ -200,6 +200,14 @@ impl Body for GuestBody {
             // The slot is unlocked before the hold is dropped: the supervisor locks the other way
             // round.
             this.hold = None;
+            // The guest's body goes now, not when the caller drops this one: it can hold the
+            // request's body, which the unit must not keep past the request.
+            drop(
+                this.slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
         }
 
         polled

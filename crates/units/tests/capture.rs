@@ -4,14 +4,23 @@
 mod guests;
 mod moving;
 
+use std::error::Error;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use std::vec::IntoIter;
 
-use big_iron_units::{CaptureError, Snapshot, UnitId, Units};
-use tokio::task::JoinHandle;
+use big_iron_units::{CaptureError, Snapshot, UnitError, UnitId, Units};
+use bytes::Bytes;
+use futures::stream::Iter;
+use http_body::{Body, Frame};
+use http_body_util::channel::Channel;
+use http_body_util::{BodyExt, StreamBody};
+use hyper::HeaderMap;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use guests::{component, install};
+use guests::{component, get, install, send, text};
 use moving::{BOUNDED, BOUNDED_PAGES, CAP_PAGES, PATIENCE, STATEFUL, ask, fill, pages, started};
 
 /// A short patience, and how late a capture may still be answered for it to have kept it.
@@ -273,6 +282,175 @@ async fn full_begins_where_two_more_pages_no_longer_fit() {
         fill(&full, app, limit - 1).await;
         let refused = full.capture(unit, PATIENCE).await;
         assert_eq!(refused.unwrap_err(), CaptureError::Full, "{app}");
+    }
+}
+
+/// A request body that comes in pieces.
+type Pieces = StreamBody<Iter<IntoIter<io::Result<Frame<Bytes>>>>>;
+
+/// A `POST` for `path` with `body`.
+fn post<B>(path: &str, body: B) -> hyper::Request<B> {
+    hyper::Request::post(format!("http://unit.test{path}"))
+        .body(body)
+        .unwrap_or_else(|error| panic!("a request for {path}: {error}"))
+}
+
+/// `count` pieces of 8 KiB, then `end`.
+fn pieces(count: usize, end: io::Result<Frame<Bytes>>) -> Pieces {
+    let piece = || Ok(Frame::data(Bytes::from_static(&[b'x'; 8 * 1024])));
+    let mut frames: Vec<_> = std::iter::repeat_with(piece).take(count).collect();
+    frames.push(end);
+    StreamBody::new(futures::stream::iter(frames))
+}
+
+/// A `POST` for `path` whose body comes in pieces and ends with trailers.
+fn upload(path: &str) -> hyper::Request<Pieces> {
+    post(path, pieces(8, Ok(Frame::trailers(HeaderMap::new()))))
+}
+
+/// A `POST` for `path` whose body fails after a few pieces.
+fn broken_upload(path: &str) -> hyper::Request<Pieces> {
+    post(path, pieces(3, Err(io::Error::other("the caller is gone"))))
+}
+
+/// Sends `request` to the unit of [`STATEFUL`] and reads the answer as far as it comes.
+async fn exchange<B>(units: Arc<Units>, request: hyper::Request<B>)
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    if let Ok(response) = send(&units, STATEFUL, request).await {
+        drop(response.into_body().collect().await);
+    }
+}
+
+/// Captures `unit`, which succeeds only if the host's tables hold what they held when its
+/// instance started, and lets it serve again.
+async fn captured_and_resumed(units: &Units, unit: UnitId) {
+    let captured = units.capture(unit, PATIENCE).await;
+    assert!(captured.is_ok(), "{captured:?}");
+    units
+        .resume(unit)
+        .await
+        .unwrap_or_else(|error| panic!("resuming: {error}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_is_captured_after_many_ordinary_requests() {
+    let (units, unit) = shared(STATEFUL).await;
+    for _ in 0..4 {
+        let mut requests = JoinSet::new();
+        for path in ["/", "/peek", "/after?ms=20", "/late?ms=5"].repeat(20) {
+            requests.spawn(exchange(Arc::clone(&units), get(path)));
+        }
+
+        // The capture comes on the heels of the requests, and waits for them.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        captured_and_resumed(&units, unit).await;
+        requests.join_all().await;
+    }
+
+    assert_eq!(ask(&units, STATEFUL, "/peek").await, "counter=240\n");
+    captured_and_resumed(&units, unit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_is_captured_after_streamed_request_and_response_bodies() {
+    let (units, unit) = shared(STATEFUL).await;
+    let echoed = send(&units, STATEFUL, upload("/echo")).await.unwrap();
+    let echoed = echoed.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(echoed.len(), 8 * 8 * 1024);
+
+    for _ in 0..4 {
+        let mut requests = JoinSet::new();
+        for _ in 0..3 {
+            // Bodies read whole, in part and not at all, and echoed.
+            for path in ["/echo", "/read", "/first", "/"] {
+                requests.spawn(exchange(Arc::clone(&units), upload(path)));
+            }
+
+            // A long answer read whole, and answers whose readers leave at once.
+            requests.spawn(exchange(Arc::clone(&units), get("/big?mib=1")));
+            drop(send(&units, STATEFUL, get("/big?mib=4")).await.unwrap());
+            drop(send(&units, STATEFUL, upload("/echo")).await.unwrap());
+        }
+
+        requests.join_all().await;
+        captured_and_resumed(&units, unit).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_is_captured_after_requests_that_failed_or_were_given_up() {
+    let (units, unit) = shared(STATEFUL).await;
+    for _ in 0..4 {
+        let mut requests = JoinSet::new();
+        for _ in 0..3 {
+            requests.spawn(exchange(Arc::clone(&units), get("/fail?ms=5")));
+            for path in ["/echo", "/read", "/first", "/"] {
+                requests.spawn(exchange(Arc::clone(&units), broken_upload(path)));
+            }
+
+            // Callers that give up before the answer.
+            for path in ["/late?ms=300", "/fail?ms=300"] {
+                let given_up = exchange(Arc::clone(&units), upload(path));
+                drop(tokio::time::timeout(Duration::from_millis(50), given_up).await);
+            }
+        }
+
+        requests.join_all().await;
+        captured_and_resumed(&units, unit).await;
+    }
+
+    // And so is the instance that replaces one that crashed.
+    exchange(Arc::clone(&units), get("/trap?ms=5")).await;
+    exchange(Arc::clone(&units), upload("/read")).await;
+    captured_and_resumed(&units, unit).await;
+}
+
+/// Waits for the deadline of 30 s, so takes that long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_is_captured_after_requests_cut_off_at_their_deadline() {
+    let (units, unit) = shared(STATEFUL).await;
+    // An answer nobody reads in time.
+    let unread = send(&units, STATEFUL, get("/big?mib=8")).await.unwrap();
+    // Bodies their callers do not end in time, one echoed back and one read.
+    let (mut echo_sender, echo_body) = Channel::<Bytes>::new(1);
+    echo_sender.send_data(Bytes::from("one")).await.unwrap();
+    let echoed = send(&units, STATEFUL, post("/echo", echo_body))
+        .await
+        .unwrap();
+    let (mut read_sender, read_body) = Channel::<Bytes>::new(1);
+    read_sender.send_data(Bytes::from("one")).await.unwrap();
+    let read = send(&units, STATEFUL, post("/read", read_body));
+    // And a guest that answers too late.
+    let late = send(&units, STATEFUL, get("/late?ms=31000"));
+
+    let (read, late) = tokio::join!(read, late);
+    assert_eq!(read.map(|_| ()), Err(UnitError::DeadlineExceeded));
+    assert_eq!(late.map(|_| ()), Err(UnitError::DeadlineExceeded));
+    drop((echo_sender, read_sender));
+    for cut in [unread, echoed] {
+        assert!(cut.into_body().collect().await.is_err(), "not cut off");
+    }
+
+    captured_and_resumed(&units, unit).await;
+    assert_eq!(ask(&units, STATEFUL, "/").await, "counter=2\n");
+}
+
+#[tokio::test]
+async fn a_guest_that_keeps_streams_or_bodies_is_refused_and_keeps_working() {
+    for (keeping, answer) in [("/streams?n=1000", "opened\n"), ("/keep", "first=true\n")] {
+        let (units, unit) = started(STATEFUL).await;
+        assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
+        captured_and_resumed(&units, unit).await;
+
+        let kept = send(&units, STATEFUL, upload(keeping)).await.unwrap();
+        assert_eq!(text(kept.into_body()).await, answer);
+        let refused = units.capture(unit, PATIENCE).await;
+        assert_eq!(refused.unwrap_err(), CaptureError::HoldsHandles);
+
+        assert_eq!(ask(&units, STATEFUL, "/").await, "counter=2\n");
     }
 }
 

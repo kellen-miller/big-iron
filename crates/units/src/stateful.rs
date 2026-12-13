@@ -51,6 +51,8 @@ use wasmtime::{Engine, Store};
 use wasmtime_wasi_http::WasiBody;
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 
+use crate::limits::UNIT_BODIES;
+use crate::snapshot::Handles;
 use crate::{
     CaptureError, Compiled, EpochTicks, Restart, START_LIMIT, STATEFUL_MEMORY, STATEFUL_TURNS,
     STUCK_GRACE, UNIT_DEADLINE, UnitError, UnitId, UnitState, compile_blocking, new_store,
@@ -80,9 +82,9 @@ pub(crate) struct Started {
     /// The instance behind `service`, which capturing it reads.
     instance: Instance,
     movable: Result<Arc<[u8]>, String>,
-    /// Entries the store's resource table held once the instance had started. A guest that holds
-    /// a handle to a resource of the host later has more, which a snapshot cannot carry.
-    handles: usize,
+    /// What the host's tables held once the instance had started. A guest that holds a handle to
+    /// something of the host later has more, which a snapshot cannot carry.
+    handles: Handles,
     /// How many instances the unit had started by now, this one included.
     number: u64,
     /// Where the driver names the request whose task the store starts next; the store's
@@ -161,6 +163,9 @@ pub(crate) struct Unit {
     /// [`STATEFUL_TURNS`] turns. A turn is held until the request has left [`Requests`]. Taking
     /// them all freezes the unit.
     pub(crate) turns: Arc<Semaphore>,
+    /// [`UNIT_BODIES`] permits, of which the body of a request holds one while the instance has
+    /// it. An instance that ends drops its bodies with its store.
+    bodies: Arc<Semaphore>,
     requests: Mutex<Requests>,
     /// Wakes the supervisor when what it waits for may have changed.
     changed: Notify,
@@ -239,6 +244,7 @@ impl Unit {
             started: AtomicU64::new(0),
             gone,
             turns: Arc::new(Semaphore::new(STATEFUL_TURNS)),
+            bodies: Arc::new(Semaphore::new(UNIT_BODIES)),
             requests: Mutex::new(Requests::default()),
             changed: Notify::new(),
             jobs,
@@ -271,7 +277,7 @@ impl Unit {
             .map_err(invalid)?;
         let service = Service::new(&mut store, &instance).map_err(invalid)?;
         store.data_mut().limits.started();
-        let handles = store.data().table.len();
+        let handles = Handles::held(&mut store);
         Ok(Started {
             store,
             service,
@@ -290,7 +296,9 @@ impl Unit {
         let build = self
             .fresh
             .get_or_try_init(|| async {
-                let compiled = compile_blocking(&self.engine, &self.linker, &self.deployed).await?;
+                let compiled =
+                    compile_blocking(&self.engine, &self.linker, &self.deployed, &self.deployed)
+                        .await?;
                 match compiled {
                     Compiled::Stateful(build) => Ok(Arc::new(build)),
                     Compiled::Stateless(_) => Err(UnitError::InvalidComponent(
