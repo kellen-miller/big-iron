@@ -52,6 +52,10 @@ pub(crate) const METHODS: [GrpcMethod; 2] = [
     ),
 ];
 
+/// How `Prepare` begins its refusal of a component this machine cannot run, which tells the
+/// source that apart from a refusal because this machine's state does not show the move.
+pub(crate) const CANNOT_RUN: &str = "this machine cannot run";
+
 /// The `UnitService` this machine serves.
 pub(crate) struct Handover {
     node: NodeId,
@@ -163,7 +167,7 @@ impl UnitService for Handover {
         })?;
         let loaded = self.units.load(record.component.bytes()).await;
         loaded.map(drop).map_err(|error| {
-            ConnectError::failed_precondition(format!("this machine cannot run {app}: {error}"))
+            ConnectError::failed_precondition(format!("{CANNOT_RUN} {app}: {error}"))
         })?;
         Response::ok(proto::PrepareResponse::default())
     }

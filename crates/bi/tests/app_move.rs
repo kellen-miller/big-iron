@@ -10,6 +10,7 @@ mod entrances;
 mod formation;
 mod guests;
 mod held;
+mod kept_busy;
 mod late_answers;
 mod moving;
 
@@ -28,8 +29,10 @@ use formation::{
 };
 use guests::guests;
 use held::Held;
+use kept_busy::KeptBusy;
 use late_answers::LateAnswers;
 use moving::{Counting, counted_by};
+use tokio::task::JoinHandle;
 
 /// How long the second app may take to be placed.
 const PLACED_WITHIN: Duration = Duration::from_secs(30);
@@ -54,9 +57,17 @@ fn printed(output: &Output) -> (String, String) {
     )
 }
 
-/// The counter app on three machines, where the others reach the founder, which leads, through a
-/// relay that delivers its answers late. The operator asks `second`.
-async fn counting_with_a_late_leader(test: &str) -> TestResult<(Counting, LateAnswers)> {
+/// Three machines whose founder, which leads, the others reach through a relay that delivers its
+/// answers late.
+struct LateLeader {
+    /// The counter app on them. The operator asks `second`.
+    counting: Counting,
+    late: LateAnswers,
+    /// Where the founder listens, for an operator that asks it without the relay.
+    listen: SocketAddr,
+}
+
+async fn counting_with_a_late_leader(test: &str) -> TestResult<LateLeader> {
     let path = scratch(test)?.join("operator.toml");
     let grant = Operator::init(&path, OPERATOR)?;
     let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
@@ -87,7 +98,11 @@ async fn counting_with_a_late_leader(test: &str) -> TestResult<(Counting, LateAn
     let ips = [Ipv4Addr::LOCALHOST; 3];
     let component = &guests()?.counter;
     let counting = Counting::deploy(formation, ips, "counter", component, "/history").await?;
-    Ok((counting, late))
+    Ok(LateLeader {
+        counting,
+        late,
+        listen,
+    })
 }
 
 /// Runs `bi app move <app> <machine>` for the app of `counting`.
@@ -157,7 +172,13 @@ async fn a_move_given_up_for_a_busy_unit_says_why_and_fails() -> TestResult {
     let entrance = counting.entrance(&third)?;
 
     let held = Held::start(entrance).await?;
-    let output = move_command(&counting, counting.app, &target).await?;
+    // The first move of a new mainframe is move 1.
+    let (output, kept) = tokio::join!(
+        move_command(&counting, counting.app, &target),
+        KeptBusy::through(&counting, entrance, 1, held),
+    );
+    let output = output?;
+    let (_, kept) = kept?;
     let (stdout, stderr) = printed(&output);
     assert!(!output.status.success(), "{stdout}{stderr}");
     assert!(stdout.is_empty(), "{stdout:?}");
@@ -166,7 +187,7 @@ async fn a_move_given_up_for_a_busy_unit_says_why_and_fails() -> TestResult {
         "{stderr:?}"
     );
 
-    held.release().await?;
+    kept.release().await?;
     assert_eq!(counting.placed_on().await?, source);
     counting.stop_all().await;
     Ok(())
@@ -363,9 +384,12 @@ async fn a_move_asked_through_a_follower_reports_how_it_ended() -> TestResult {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_begin_the_follower_had_to_ask_the_leader_for_twice_is_the_commands_own() -> TestResult {
-    let (counting, late) = counting_with_a_late_leader("app-move-asked-twice").await?;
+/// Runs `bi app move` for the app through `second`, to the machine that is neither the leader nor
+/// the app's, and returns once `second` shows the move begun. The leader applied the begin; its
+/// answer to `second` is still on the way.
+async fn asked_through_second(
+    counting: &Counting,
+) -> TestResult<(&'static str, JoinHandle<TestResult<Output>>)> {
     let source = counting.placed_on().await?;
     let target = moving::NAMES
         .into_iter()
@@ -380,9 +404,6 @@ async fn a_begin_the_follower_had_to_ask_the_leader_for_twice_is_the_commands_ow
         let args = ["--endpoint", &endpoint, "app", "move", app, target];
         bi(&path, args).await
     });
-
-    // The leader applied the begin and the follower shows it; the leader's answer is still on the
-    // way. Cut, the follower asks again and is told that the id is used.
     wait_status(
         &counting.operator,
         ENDED_WITHIN,
@@ -390,6 +411,16 @@ async fn a_begin_the_follower_had_to_ask_the_leader_for_twice_is_the_commands_ow
         |status| status.status.last_move_id == 1,
     )
     .await?;
+    Ok((target, command))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_begin_the_follower_had_to_ask_the_leader_for_twice_is_the_commands_own() -> TestResult {
+    let LateLeader { counting, late, .. } =
+        counting_with_a_late_leader("app-move-asked-twice").await?;
+    let (target, command) = asked_through_second(&counting).await?;
+
+    // Cut, the follower asks again and is told that the id is used.
     late.cut();
 
     let output = command.await??;
@@ -400,6 +431,52 @@ async fn a_begin_the_follower_had_to_ask_the_leader_for_twice_is_the_commands_ow
         "{stdout:?} {stderr:?}"
     );
     assert!(!stderr.contains("in progress"), "{stderr:?}");
+    assert_eq!(counting.operator.status().await?.status.last_move_id, 1);
+    counting.stop_all().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_begin_whose_answer_is_lost_and_whose_record_a_deploy_cleared_is_not_made_again()
+-> TestResult {
+    let LateLeader {
+        counting,
+        late,
+        listen,
+    } = counting_with_a_late_leader("app-move-redeployed").await?;
+    let (_, command) = asked_through_second(&counting).await?;
+
+    // Deployed again, asking the leader itself: nothing is left of the move, and `second` shows
+    // that before it asks again.
+    let component = std::fs::read(&guests()?.counter)?;
+    Operator::load(&counting.path)?
+        .with_endpoints(vec![listen])
+        .deploy(counting.app, counting.port, component)
+        .await?;
+    wait_status(
+        &counting.operator,
+        ENDED_WITHIN,
+        "no record of the move",
+        |status| {
+            status
+                .status
+                .apps
+                .iter()
+                .all(|line| line.moving.is_none() && line.last_move.is_none())
+        },
+    )
+    .await?;
+    late.cut();
+
+    let output = command.await??;
+    let (stdout, stderr) = printed(&output);
+    assert!(!output.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("the state keeps no record"), "{stderr:?}");
+    assert!(
+        stderr.contains("the move of counter may have begun: see bi mainframe status"),
+        "{stderr:?}"
+    );
+    // The one begin that committed is the first.
     assert_eq!(counting.operator.status().await?.status.last_move_id, 1);
     counting.stop_all().await;
     Ok(())

@@ -5319,7 +5319,8 @@ pub struct CompleteMoveCommandView<'a> {
     pub app: &'a str,
     /// Field 2: `id`
     pub id: u64,
-    /// How long the unit answered no request while it moved, in milliseconds.
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
     ///
     /// Field 3: `frozen_millis`
     pub frozen_millis: u32,
@@ -5570,7 +5571,8 @@ impl CompleteMoveCommandOwnedView {
     pub fn id(&self) -> u64 {
         self.0.reborrow().id
     }
-    /// How long the unit answered no request while it moved, in milliseconds.
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
     ///
     /// Field 3: `frozen_millis`
     #[must_use]
@@ -6232,7 +6234,8 @@ impl ::buffa::HasMessageView for super::super::MoveEnd {
 }
 #[derive(Clone, Debug, Default)]
 pub struct MoveCompletedView<'a> {
-    /// How long the unit answered no request while it moved, in milliseconds.
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
     ///
     /// Field 1: `frozen_millis`
     pub frozen_millis: u32,
@@ -6417,7 +6420,8 @@ impl MoveCompletedOwnedView {
     pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
         self.0.into_bytes()
     }
-    /// How long the unit answered no request while it moved, in milliseconds.
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
     ///
     /// Field 1: `frozen_millis`
     #[must_use]
@@ -9882,7 +9886,8 @@ impl ::buffa::HasMessageView for super::super::MoveEntry {
     type View<'a> = MoveEntryView<'a>;
     type ViewHandle = MoveEntryOwnedView;
 }
-/// The last move of one app, for people to read: one entry of the state's last moves.
+/// The last move of one app, for people to read and for a machine to recognize a move it began:
+/// one entry of the state's last moves.
 #[derive(Clone, Debug, Default)]
 pub struct LastMoveEntryView<'a> {
     /// Field 1: `app`
@@ -9899,6 +9904,10 @@ pub struct LastMoveEntryView<'a> {
     pub at: u64,
     /// Field 6: `end`
     pub end: ::buffa::MessageFieldView<super::super::__buffa::view::MoveEndView<'a>>,
+    /// When the move began, in seconds since the Unix epoch.
+    ///
+    /// Field 7: `started_at`
+    pub started_at: u64,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for LastMoveEntryView<'a> {
@@ -9987,6 +9996,13 @@ impl<'a> ::buffa::MessageView<'a> for LastMoveEntryView<'a> {
                     }
                 }
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.started_at = ::buffa::types::decode_uint64(&mut cur)?;
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -10023,6 +10039,7 @@ impl<'a> ::buffa::MessageView<'a> for LastMoveEntryView<'a> {
                 }
                 None => ::buffa::MessageField::none(),
             },
+            started_at: self.started_at,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -10057,6 +10074,9 @@ impl<'a> ::buffa::ViewEncode<'a> for LastMoveEntryView<'a> {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.started_at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.started_at) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -10090,6 +10110,9 @@ impl<'a> ::buffa::ViewEncode<'a> for LastMoveEntryView<'a> {
                 buf,
             );
             self.end.write_to(__cache, buf);
+        }
+        if self.started_at != 0u64 {
+            ::buffa::types::put_uint64_field(7u32, self.started_at, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -10215,6 +10238,13 @@ impl LastMoveEntryOwnedView {
         &self,
     ) -> &::buffa::MessageFieldView<super::super::__buffa::view::MoveEndView<'_>> {
         &self.0.reborrow().end
+    }
+    /// When the move began, in seconds since the Unix epoch.
+    ///
+    /// Field 7: `started_at`
+    #[must_use]
+    pub fn started_at(&self) -> u64 {
+        self.0.reborrow().started_at
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<LastMoveEntryView<'static>>>

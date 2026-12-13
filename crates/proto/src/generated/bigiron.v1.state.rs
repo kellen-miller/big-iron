@@ -3045,7 +3045,8 @@ pub struct CompleteMoveCommand {
     pub app: ::buffa::alloc::string::String,
     /// Field 2: `id`
     pub id: u64,
-    /// How long the unit answered no request while it moved, in milliseconds.
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
     ///
     /// Field 3: `frozen_millis`
     pub frozen_millis: u32,
@@ -3525,7 +3526,8 @@ pub mod move_end {
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct MoveCompleted {
-    /// How long the unit answered no request while it moved, in milliseconds.
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
     ///
     /// Field 1: `frozen_millis`
     pub frozen_millis: u32,
@@ -5317,7 +5319,8 @@ impl ::buffa::ExtensionSet for MoveEntry {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The last move of one app, for people to read: one entry of the state's last moves.
+/// The last move of one app, for people to read and for a machine to recognize a move it began:
+/// one entry of the state's last moves.
 #[derive(Clone, PartialEq, Default)]
 pub struct LastMoveEntry {
     /// Field 1: `app`
@@ -5334,6 +5337,10 @@ pub struct LastMoveEntry {
     pub at: u64,
     /// Field 6: `end`
     pub end: ::buffa::MessageField<MoveEnd, ::buffa::Inline<MoveEnd>>,
+    /// When the move began, in seconds since the Unix epoch.
+    ///
+    /// Field 7: `started_at`
+    pub started_at: u64,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -5346,6 +5353,7 @@ impl ::core::fmt::Debug for LastMoveEntry {
             .field("to", &self.to)
             .field("at", &self.at)
             .field("end", &self.end)
+            .field("started_at", &self.started_at)
             .finish()
     }
 }
@@ -5399,6 +5407,9 @@ impl ::buffa::Message for LastMoveEntry {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.started_at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.started_at) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -5431,6 +5442,9 @@ impl ::buffa::Message for LastMoveEntry {
                 buf,
             );
             self.end.write_to(__cache, buf);
+        }
+        if self.started_at != 0u64 {
+            ::buffa::types::put_uint64_field(7u32, self.started_at, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -5491,6 +5505,13 @@ impl ::buffa::Message for LastMoveEntry {
                     ctx,
                 )?;
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.started_at = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -5505,6 +5526,7 @@ impl ::buffa::Message for LastMoveEntry {
         self.to = 0u64;
         self.at = 0u64;
         self.end = ::buffa::MessageField::none();
+        self.started_at = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }

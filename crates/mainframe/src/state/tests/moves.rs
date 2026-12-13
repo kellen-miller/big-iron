@@ -246,6 +246,7 @@ fn completing_puts_the_unit_on_the_target_under_a_new_incarnation_that_carries_t
             id: 1,
             from: FOUNDER,
             to: LEARNER,
+            started_at: NOW,
             at: LATER,
             end: MoveEnd::Completed {
                 frozen_millis: 1400
@@ -270,6 +271,7 @@ fn aborting_ends_the_move_and_leaves_the_placement_as_it_was() {
                 id: 1,
                 from: FOUNDER,
                 to: LEARNER,
+                started_at: NOW,
                 at: LATER,
                 end: MoveEnd::Aborted(reason),
             })
@@ -325,6 +327,7 @@ fn marking_the_target_down_ends_the_move_and_keeps_the_placement() {
             id: 1,
             from: FOUNDER,
             to: LEARNER,
+            started_at: NOW,
             at: NOW,
             end: MoveEnd::Aborted(MoveFailure::TargetFailed),
         })
@@ -348,6 +351,7 @@ fn marking_the_source_down_ends_the_move_and_clears_the_placement() {
             id: 1,
             from: FOUNDER,
             to: LEARNER,
+            started_at: NOW,
             at: NOW,
             end: MoveEnd::Aborted(MoveFailure::Superseded),
         })
@@ -443,6 +447,7 @@ fn the_status_shows_the_move_in_progress_the_last_move_and_the_incarnation() {
             id: 1,
             from: "founder".to_owned(),
             to: "learner".to_owned(),
+            started_at: NOW,
             at: LATER,
             end: MoveEnd::Completed {
                 frozen_millis: 1400

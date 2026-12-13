@@ -15,14 +15,23 @@
 //! told. The calls to the target have time limits, and a move the state no longer shows ends the
 //! proposal.
 //!
-//! What a move promises a request that waits for the unit: the unit answers nothing for at most
-//! [`FROZEN_LIMIT`] plus the time the mainframe takes to commit the end of the move. With no
-//! leader nothing commits, and requests fail as they do for any app. The limit covers the capture
-//! and the transfer. A capture waits for the requests in flight for at most [`CAPTURE_PATIENCE`],
-//! but its own work has no limit and cannot be cut short: one that leaves less than
-//! [`SEND_FLOOR`] of the limit is not sent, and the move is aborted, so a capture that outlasts
-//! the limit adds only the commit to its own length. The source never lets its unit serve again on
-//! its own clock: its completion may already be committed, and the target may already serve.
+//! A move that ran out of time, on the source's clock or on the target's, is aborted as timed
+//! out; one whose target cannot run the component, as not movable; one whose target cannot be
+//! reached or fails otherwise, as failed.
+//!
+//! What a move promises a request that waits for the unit. [`FROZEN_LIMIT`] covers from the start
+//! of the capture to the target's acknowledgement of the snapshot, and nothing after it. What
+//! follows is not bounded by it: the mainframe committing the end of the move, then the target
+//! applying that and adopting the unit, or, for an abort, this machine applying it and resuming
+//! its own. That is milliseconds on machines that keep up, and longer on one that lags; with no
+//! leader nothing commits, and requests fail as they do for any app. A capture waits for the
+//! requests in flight for at most [`CAPTURE_PATIENCE`], but its own work has no limit and cannot
+//! be cut short: one that leaves less than [`SEND_FLOOR`] of the limit is not sent, and the move
+//! is aborted, so a capture that outlasts the limit adds only what follows to its own length. The
+//! frozen time a completed move reports is what the limit covers, from the start of the capture
+//! to the acknowledgement: it is not how long a waiting request waited. The source never lets
+//! its unit serve again on its own clock: its completion may already be committed, and the target
+//! may already serve.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -32,7 +41,7 @@ use std::time::Duration;
 use big_iron_mainframe::{AppName, Command, MoveCommand, MoveFailure, NodeId, Outcome, State};
 use big_iron_proto::generated::bigiron::v1 as proto;
 use big_iron_units::{CaptureError, UnitId, Units};
-use connectrpc::ConnectError;
+use connectrpc::{ConnectError, ErrorCode};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -40,7 +49,7 @@ use crate::consensus::{Consensus, call_options};
 use crate::join::unix_now;
 use crate::local::Local;
 use crate::transport::{DEFAULT_MESSAGE_LIMIT, Peer, Peers};
-use crate::unit_service::RECEIVE_LIMIT;
+use crate::unit_service::{CANNOT_RUN, RECEIVE_LIMIT};
 
 /// How long the target may take to prepare: it compiles the app's component.
 const PREPARE_LIMIT: Duration = Duration::from_secs(30);
@@ -189,7 +198,7 @@ impl Source {
                 }
 
                 Err(error) => {
-                    tracing::warn!(%app, move_id = id, %error, "cannot propose the end of the move; trying again");
+                    tracing::warn!(%app, move_id = id, %command, %error, "cannot propose the end of the move; trying again");
                 }
             }
 
@@ -272,23 +281,83 @@ fn capture_failure(error: &CaptureError) -> MoveFailure {
     }
 }
 
-/// Awaits a call to the target for at most `limit`. A refusal, a failure to reach it and a call
-/// that runs out of time all end the move with [`MoveFailure::TargetFailed`].
+/// Awaits a call to the target for at most `limit`. A call that runs out of time, here or on the
+/// target, ends the move with [`MoveFailure::TimedOut`]; a `Prepare` refused because the target
+/// cannot run the component, with [`MoveFailure::NotMovable`]; any other refusal and a failure to
+/// reach the target, with [`MoveFailure::TargetFailed`].
 async fn target_answers<T>(
     step: &'static str,
     limit: Duration,
     call: impl Future<Output = Result<T, ConnectError>>,
 ) -> Result<T, MoveFailure> {
-    match tokio::time::timeout(limit, call).await {
-        Ok(Ok(answer)) => Ok(answer),
-        Ok(Err(error)) => {
-            tracing::warn!(step, %error, "the target refused the move or cannot be reached");
-            Err(MoveFailure::TargetFailed)
-        }
+    let Ok(answer) = tokio::time::timeout(limit, call).await else {
+        tracing::warn!(step, "the target did not answer within {limit:?}");
+        return Err(MoveFailure::TimedOut);
+    };
+    answer.map_err(|error| {
+        tracing::warn!(step, %error, "the target refused the move or cannot be reached");
+        match error.code {
+            ErrorCode::DeadlineExceeded => MoveFailure::TimedOut,
+            ErrorCode::FailedPrecondition
+                if error
+                    .message
+                    .is_some_and(|message| message.starts_with(CANNOT_RUN)) =>
+            {
+                MoveFailure::NotMovable
+            }
 
-        Err(_) => {
-            tracing::warn!(step, "the target did not answer within {limit:?}");
-            Err(MoveFailure::TargetFailed)
+            _ => MoveFailure::TargetFailed,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use super::*;
+
+    /// A way a call to the target can end, and what the source then reports of the move.
+    struct Ending {
+        answer: ConnectError,
+        reported: MoveFailure,
+    }
+
+    #[tokio::test]
+    async fn a_call_that_runs_out_of_the_sources_time_is_timed_out() {
+        let unanswered = pending::<Result<(), ConnectError>>();
+
+        let ended = target_answers("receive", Duration::from_millis(10), unanswered).await;
+
+        assert_eq!(ended, Err(MoveFailure::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn what_the_target_answers_decides_why_the_move_ends() {
+        let endings = [
+            Ending {
+                answer: ConnectError::deadline_exceeded("did not restore web"),
+                reported: MoveFailure::TimedOut,
+            },
+            Ending {
+                answer: ConnectError::failed_precondition(format!("{CANNOT_RUN} web: no")),
+                reported: MoveFailure::NotMovable,
+            },
+            Ending {
+                answer: ConnectError::failed_precondition("the state does not show move 1"),
+                reported: MoveFailure::TargetFailed,
+            },
+            Ending {
+                answer: ConnectError::unavailable("connection refused"),
+                reported: MoveFailure::TargetFailed,
+            },
+        ];
+        for Ending { answer, reported } in endings {
+            let call = ready(Err::<(), _>(answer));
+
+            let ended = target_answers("prepare", Duration::from_secs(5), call).await;
+
+            assert_eq!(ended, Err(reported));
         }
     }
 }

@@ -3,7 +3,10 @@
 //! through a relay each, so that a test can cut the way to one of them.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bi::Operator;
@@ -11,8 +14,11 @@ use big_iron::config::MachineConfig;
 use big_iron::machine::Machine;
 use big_iron_mainframe::{MoveEnd, MoveFailure};
 use hyper::StatusCode;
+use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tracing::Dispatch;
+use tracing::subscriber::NoSubscriber;
 
 use crate::app_reply::Reply;
 use crate::app_requests::{POLL, get, wait_for};
@@ -34,17 +40,27 @@ const FORMED_WITHIN: Duration = Duration::from_secs(60);
 const SENT_WITHIN: Duration = Duration::from_secs(60);
 /// How long a move may take to end when only the leader's limit of 120 s can end it.
 const LIMIT_WITHIN: Duration = Duration::from_secs(180);
+/// How long a machine may take to log what a test waits for: the source says that it cannot
+/// propose only after it has looked for a leader that answers for 10 s.
+const LOGGED_WITHIN: Duration = Duration::from_secs(30);
 /// A request not answered in this long is waiting for a turn.
 const HELD_BACK_AFTER: Duration = Duration::from_secs(2);
 /// How long a move may take to begin capturing: the target compiles the app before that.
 const CAPTURING_WITHIN: Duration = Duration::from_secs(60);
 
-/// The counter app on three machines, and the relay through which the others reach each.
-async fn relayed(test: &str) -> TestResult<(Counting, BTreeMap<String, Relay>)> {
+/// The ways to one machine: the relay the other machines dial it through, and where it listens,
+/// which is where the operator reaches it.
+struct Ways {
+    relay: Relay,
+    listen: SocketAddr,
+}
+
+/// The counter app on three machines, and the ways to each.
+async fn relayed(test: &str) -> TestResult<(Counting, BTreeMap<String, Ways>)> {
     let path = scratch(test)?.join("operator.toml");
     let grant = Operator::init(&path, OPERATOR)?;
     let ips = loopbacks();
-    let mut relays = BTreeMap::new();
+    let mut ways = BTreeMap::new();
     let mut listens = Vec::new();
     let mut configs = Vec::new();
     for (name, ip) in moving::NAMES.into_iter().zip(ips) {
@@ -59,7 +75,7 @@ async fn relayed(test: &str) -> TestResult<(Counting, BTreeMap<String, Relay>)> 
             operator: None,
             interfaces: Vec::new(),
         });
-        relays.insert(name.to_owned(), relay);
+        ways.insert(name.to_owned(), Ways { relay, listen });
         listens.push(listen);
     }
 
@@ -88,7 +104,7 @@ async fn relayed(test: &str) -> TestResult<(Counting, BTreeMap<String, Relay>)> 
     };
     let component = &guests()?.counter;
     let counting = Counting::deploy(formation, ips, "counter", component, "/history").await?;
-    Ok((counting, relays))
+    Ok((counting, ways))
 }
 
 /// The machines that are the leader, the app's, and the other one: an app that is not on the
@@ -116,8 +132,8 @@ async fn away_from_the_leader(counting: &Counting) -> TestResult<(String, String
 
 /// Begins a move of the app to `target` while a request is held in its unit, cuts the way to the
 /// leader, and lets the request end with the count `count`. Returns the move's id once a machine
-/// tries to reach the leader again: the source, which has sent its unit to the target by then and
-/// has the end of the move to propose. Nothing else here has anything to tell the leader.
+/// tries to reach the leader again: the source, which has the end of the move to propose by then,
+/// whichever end it is. Nothing else here has anything to tell the leader.
 async fn sent_unheard(
     counting: &Counting,
     target: &str,
@@ -200,12 +216,12 @@ async fn a_leader_that_stops_during_a_move_does_not_lose_the_count_or_a_request(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leader_that_stops_after_the_target_took_the_unit_loses_no_count() -> TestResult {
-    let (mut counting, relays) = relayed("moves-leader-stops-late").await?;
+    let (mut counting, ways) = relayed("moves-leader-stops-late").await?;
     let (leader, source, target) = away_from_the_leader(&counting).await?;
     let entrance = counting.entrance(&source)?;
     count_through(entrance, 1..=3).await?;
 
-    let relay = relays.get(&leader).ok_or("the leader has a relay")?;
+    let relay = &ways.get(&leader).ok_or("the leader has a relay")?.relay;
     let id = sent_unheard(&counting, &target, entrance, relay, 4).await?;
     let callers = Callers::start(entrance, "/slow?ms=100", 4);
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -219,16 +235,66 @@ async fn a_leader_that_stops_after_the_target_took_the_unit_loses_no_count() -> 
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_move_aborted_after_the_target_took_the_unit_leaves_the_source_serving() -> TestResult {
-    let (counting, relays) = relayed("moves-aborted-late").await?;
+/// A runtime whose threads all log to the file at `log`, and no other test's thread does: what
+/// the machines of one test say can then be told from what every other test's say. The threads
+/// share one subscriber, as a span opened on one of them may close on another.
+fn logged_runtime(log: &Path) -> TestResult<Runtime> {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(Arc::new(File::create(log)?))
+        .finish();
+    let subscriber = Dispatch::new(subscriber);
+    // While a process has one subscriber, `tracing` lets the thread that first reaches an event
+    // settle for good whether anyone wants it, and another test's thread has none. A second one,
+    // which records nothing, has it ask every subscriber instead.
+    std::mem::forget(Dispatch::new(NoSubscriber::default()));
+    Ok(Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // Dropping the guard would take the subscriber off the thread again.
+            std::mem::forget(tracing::dispatcher::set_default(&subscriber));
+        })
+        .build()?)
+}
+
+/// Waits until a line of the log at `log` holds all of `parts`.
+async fn logged(log: &Path, parts: &[&str]) -> TestResult {
+    let deadline = Instant::now() + LOGGED_WITHIN;
+    while Instant::now() < deadline {
+        let lines = std::fs::read_to_string(log)?;
+        if lines
+            .lines()
+            .any(|line| parts.iter().all(|part| line.contains(part)))
+        {
+            return Ok(());
+        }
+
+        tokio::time::sleep(POLL).await;
+    }
+
+    Err(format!("nothing logged {parts:?}").into())
+}
+
+#[test]
+fn a_move_aborted_after_the_target_took_the_unit_leaves_the_source_serving() -> TestResult {
+    let log = scratch("moves-aborted-late-log")?.join("machines.log");
+    logged_runtime(&log)?.block_on(aborted_after_the_target_took_the_unit(&log))
+}
+
+async fn aborted_after_the_target_took_the_unit(log: &Path) -> TestResult {
+    let (counting, ways) = relayed("moves-aborted-late").await?;
     let (leader, source, target) = away_from_the_leader(&counting).await?;
     let entrance = counting.entrance(&source)?;
     count_through(entrance, 1..=3).await?;
 
     // The source cannot say that the target has the unit, so the leader's limit ends the move.
-    let relay = relays.get(&leader).ok_or("the leader has a relay")?;
+    let relay = &ways.get(&leader).ok_or("the leader has a relay")?.relay;
     let id = sent_unheard(&counting, &target, entrance, relay, 4).await?;
+    // The target did restore the unit, and what the source cannot tell the leader is that the
+    // move completed, not that it gave the move up.
+    let of_the_move = format!("move_id={id} ");
+    logged(log, &["restored the unit a move carries", &of_the_move]).await?;
+    let completion = format!("command=complete move {id} of app counter");
+    logged(log, &["cannot propose the end of the move", &completion]).await?;
     wait_status(&counting.operator, LIMIT_WITHIN, "the limit", |status| {
         status.status.apps.iter().any(|line| {
             line.moving.is_none() && line.last_move.as_ref().is_some_and(|last| last.id == id)
@@ -238,10 +304,50 @@ async fn a_move_aborted_after_the_target_took_the_unit_leaves_the_source_serving
     let last = counting.line().await?.last_move.ok_or("the move ended")?;
     assert_aborted(&last, MoveFailure::TimedOut);
     counted_by(entrance, 5, &source).await?;
+    // The target's copy is gone before the next move begins.
+    logged(log, &["dropped the unit held for a move", &of_the_move]).await?;
 
     relay.mend();
     completed(&counting.moved_to(&target).await?)?;
     counted_by(entrance, 6, &target).await?;
+    counting.stop_all().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_that_lags_does_not_take_an_earlier_move_for_its_own() -> TestResult {
+    let (mut counting, ways) = relayed("moves-endpoint-lags").await?;
+    let (leader, _, target) = away_from_the_leader(&counting).await?;
+    let at = |name: &str| ways.get(name).ok_or("every machine has its ways");
+    let endpoint = |name: &str| -> TestResult<Operator> {
+        Ok(Operator::load(&counting.path)?.with_endpoints(vec![at(name)?.listen]))
+    };
+    let lagging = endpoint(&target)?;
+    counting.operator = endpoint(&leader)?;
+
+    // Cut off from the other machines, the target hears of no move, and no source reaches it.
+    at(&target)?.relay.cut();
+    let first = counting.moved_to(&target).await?;
+    assert_aborted(&first, MoveFailure::TargetFailed);
+    assert!(lagging.status().await?.status.last_move_id < first.id);
+
+    // Asked for the same move, in a later second, it proposes the id the first one used. Its
+    // first tries bring no answer, as when an answer is lost, and it hears of the first move only
+    // while it waits to see what became of its own. Only the start time tells the two apart.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    at(&leader)?.relay.cut();
+    let (app, to) = (counting.app, target.clone());
+    let asked = tokio::spawn(async move { lagging.move_app(app, &to).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    at(&leader)?.relay.mend();
+    at(&target)?.relay.mend();
+
+    let id = asked.await??;
+    assert_eq!(id, first.id + 1);
+    let second = counting.ended(id).await?;
+    completed(&second)?;
+    assert!(second.started_at > first.started_at, "{second:?}");
+    assert_eq!(counting.operator.status().await?.status.last_move_id, id);
     counting.stop_all().await;
     Ok(())
 }

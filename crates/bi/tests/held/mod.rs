@@ -54,12 +54,17 @@ impl Held {
         Held { end, reply }
     }
 
-    /// Sends the request to the app port at `entrance` and returns once the unit has it.
-    pub(crate) async fn start(entrance: SocketAddr) -> TestResult<Held> {
-        let held = Held::sent(|body| async move {
+    /// Sends the request to the app port at `entrance`.
+    pub(crate) fn begin(entrance: SocketAddr) -> Held {
+        Held::sent(|body| async move {
             let request = Request::post("/hold").header(HOST, "app.test").body(body)?;
             send(entrance, request).await
-        });
+        })
+    }
+
+    /// [`Held::begin`], returning once the unit has the request.
+    pub(crate) async fn start(entrance: SocketAddr) -> TestResult<Held> {
+        let held = Held::begin(entrance);
         in_the_unit(entrance).await?;
         Ok(held)
     }

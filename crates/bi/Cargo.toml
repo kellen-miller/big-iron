@@ -29,6 +29,9 @@ hyper.workspace = true
 hyper-util.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-rustls.workspace = true
+# What the machines a test runs in its process log, for the tests that read it.
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
