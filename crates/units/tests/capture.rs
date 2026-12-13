@@ -26,12 +26,13 @@ async fn shared(app: &str) -> (Arc<Units>, UnitId) {
     (Arc::new(units), unit)
 }
 
-/// A unit of [`STATEFUL`] that has counted once and holds 40 MiB, so that capturing it takes far
-/// longer than the tests wait before they act on a capture that runs.
+/// A unit of [`STATEFUL`] that has counted once and holds 56 MiB in 1.8 million small pieces,
+/// so that capturing it takes seconds (2.4 s in a test build on an idle machine), longer than
+/// the tests wait before they act on a capture that runs.
 async fn slow_to_capture() -> (Arc<Units>, UnitId) {
     let (units, unit) = shared(STATEFUL).await;
     ask(&units, STATEFUL, "/").await;
-    ask(&units, STATEFUL, "/grow?mib=40").await;
+    ask(&units, STATEFUL, "/grow?mib=56&every=32").await;
     (units, unit)
 }
 
@@ -95,14 +96,22 @@ async fn a_capture_dropped_while_the_store_is_not_idle_leaves_the_unit_serving()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_capture_dropped_while_the_driver_captures_leaves_the_unit_with_its_state() {
+async fn a_capture_dropped_while_the_driver_captures_runs_to_its_end_and_keeps_the_state() {
     let (units, unit) = slow_to_capture().await;
+    let before = pages(&units, STATEFUL).await;
 
-    // Nothing is in the way, so by now the driver has the order and Wizer runs.
-    let soon = Duration::from_millis(50);
-    let dropped = tokio::time::timeout(soon, units.capture(unit, PATIENCE)).await;
-    assert!(dropped.is_err(), "captured within {soon:?}");
+    // Nothing is in the way, so the driver takes the order at once, and a second later Wizer
+    // still runs: the second separates the two.
+    let capture = capturing(&units, unit, PATIENCE);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!capture.is_finished(), "captured within a second");
+    capture.abort();
+    assert!(capture.await.unwrap_err().is_cancelled());
 
+    // Every capture of an instance that goes on serving leaves its memory two pages larger. A
+    // capture given up before the driver took it is never run, so this one was under way, and
+    // the unit answered nothing until it had ended: the question below waited for it.
+    assert_eq!(pages(&units, STATEFUL).await, before + 2);
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=2\n");
     units.capture(unit, PATIENCE).await.unwrap();
 }
@@ -114,11 +123,13 @@ async fn one_unit_is_captured_at_a_time_and_the_wait_counts_against_patience() {
         .await
         .unwrap();
 
-    // While the first runs, a capture of another unit with no patience finds it in the way.
+    // While the first runs, a capture of another unit finds it in the way. Its patience is far
+    // more than capturing the other unit's idle instance waits for when nothing is in the way,
+    // and less than the first capture takes.
     let first = capturing(&units, unit, PATIENCE);
     let mut refused = 0;
     while !first.is_finished() {
-        match units.capture(other, Duration::ZERO).await {
+        match units.capture(other, Duration::from_millis(500)).await {
             Ok(_) => units.resume(other).await.unwrap(),
             Err(error) => {
                 assert_eq!(error, CaptureError::Busy);

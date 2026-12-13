@@ -261,14 +261,16 @@ impl Units {
     ///
     /// `patience` counts from this call and bounds all the waiting together: for another capture
     /// of this unit, for the requests in flight, for another capture on this machine (capturing
-    /// takes the host many times the memory it reads, so one runs at a time) and for the store to
-    /// be idle. The capture itself takes what it takes.
+    /// takes the host many times the memory it reads, so one runs at a time), for the unit to
+    /// take the order, which it does not while it restarts, and for the store to be idle. A
+    /// capture that gives up lets another capture on this machine run at once. The capture
+    /// itself takes what it takes.
     ///
     /// The unit stays frozen when this succeeds: [`Units::resume`] lets it serve again, and
     /// [`Units::unload`] fails the requests that wait. Any failure, and dropping this future,
     /// leaves the unit as it was: serving, with its state intact, or frozen if it was frozen
-    /// already. A capture that Wizer has begun when the future is dropped still runs to its end,
-    /// and a stateful unit answers again after it.
+    /// already. A capture the unit has taken when the future is dropped still runs to its end,
+    /// and a stateful unit answers again after it; one it has not taken never runs.
     ///
     /// A stateful unit is captured only if it is movable (Wizer accepted its component, and its
     /// memory is not in too many small pieces), its guest holds no handle to a resource of the

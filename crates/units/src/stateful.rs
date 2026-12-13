@@ -12,7 +12,10 @@
 //!
 //! A request is in flight from the moment its turn is given until nothing of it is left: the
 //! driver has handed its answer to the caller, the response body has ended or been dropped, and
-//! the guest task the request started has exited, with every task that one started. A guest can
+//! the guest task the request started has exited, with every task that one started. Until the
+//! driver takes the request's job the guest has nothing of it, so a request whose deadline comes
+//! first, because its caller never used the turn or because the unit was restarting, is failed
+//! then and leaves flight; the driver does not run it, and it never counts as stuck. A guest can
 //! answer, end its body and go on working, because Wasmtime separates a task returning its result
 //! from the task exiting; that work keeps the request's turn and its deadline, so at most
 //! [`STATEFUL_TURNS`] guest tasks exist at once and the supervisor treats work left after an
@@ -28,6 +31,9 @@
 //!
 //! A capture takes every turn, so no request is in flight, and the driver then waits, inside the
 //! store loop, until Wasmtime reports no guest task left in the store before it reads the state.
+//!
+//! The supervisor enforces deadlines while it starts a fresh instance too: no driver runs then,
+//! and a caller waits no longer than its deadline for a unit that is restarting.
 
 mod caller;
 mod driver;
@@ -100,11 +106,39 @@ struct CaptureOrder {
     instance: u64,
     /// When the caller's patience runs out, which bounds the wait for an idle store.
     deadline: Instant,
-    /// The machine's one capture at a time, held until the order is dropped: a caller that gives
-    /// up while Wizer runs does not let a second one run beside it.
-    _alone: OwnedSemaphorePermit,
+    /// The machine's one capture at a time, until the driver or the caller takes it (see
+    /// [`Claim`]). The driver holds it until it has answered the order: a caller that gives up
+    /// while Wizer runs does not let a second one run beside it.
+    alone: Alone,
     /// Closed when the caller gives up.
     reply: oneshot::Sender<Result<Vec<u8>, CaptureError>>,
+}
+
+/// The machine's capture permit while an order to capture waits for the driver.
+type Alone = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
+
+/// A caller's hold on the permit of its order to capture. Whoever takes the permit first has the
+/// order: the driver, which then captures, or the caller, which gives up and frees the permit at
+/// once, so that a capture of another unit need not wait for a driver that is not reading its
+/// queue, during a restart say. The driver skips an order without its permit. Dropping the claim
+/// gives up.
+struct Claim(Alone);
+
+impl Claim {
+    /// Takes the permit back and frees it. Returns whether the driver had yet to take the order.
+    fn withdraw(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .is_some()
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
 }
 
 /// One WASI 0.3 component and the instance serving it.
@@ -152,6 +186,9 @@ struct InFlight {
     /// When its turn was given; its deadline counts from here.
     turn: Instant,
     _permit: OwnedSemaphorePermit,
+    /// Whether the driver has taken the request's job, which it does only before the deadline.
+    /// Until then the guest has nothing of the request.
+    taken: bool,
     /// Whether the driver has yet to hand the caller the guest's answer, or why there is none.
     answering: bool,
     /// Whether the guest may still have a task for the request: until the task the request
@@ -166,8 +203,10 @@ struct InFlight {
 
 impl InFlight {
     /// Whether nothing of the request is left, so that it leaves flight and gives its turn back.
+    /// A request failed at its deadline before the driver took it never will be taken.
     fn over(&self) -> bool {
-        !self.answering && !self.guest_task && self.body.is_none()
+        let never_taken = !self.taken && self.fail.is_none();
+        never_taken || (!self.answering && !self.guest_task && self.body.is_none())
     }
 }
 
@@ -263,9 +302,11 @@ impl Unit {
         self.instantiate(build).await
     }
 
-    /// Captures the instance, which the driver does once its store is idle, waiting for that
-    /// until `deadline`. The caller holds every turn, so no request is in flight and nothing new
-    /// starts, and `alone`, the machine's permit to run Wizer.
+    /// Captures the instance, which the driver does once its store is idle. Both the wait for the
+    /// driver to take the order and its wait for an idle store end at `deadline`; once the driver
+    /// has taken the order, the capture runs to its end. The caller holds every turn, so no
+    /// request is in flight and nothing new starts, and `alone`, the machine's permit to run
+    /// Wizer.
     pub(crate) async fn capture(
         &self,
         deadline: Instant,
@@ -274,22 +315,34 @@ impl Unit {
         self.refuse_if_dead()
             .map_err(|error| CaptureError::Host(error.to_string()))?;
         let (reply, captured) = oneshot::channel();
+        let claim = Claim(Arc::new(Mutex::new(Some(alone))));
         let order = CaptureOrder {
             instance: self.started.load(Ordering::SeqCst),
             deadline,
-            _alone: alone,
+            alone: Arc::clone(&claim.0),
             reply,
         };
         // The queue is closed only when the unit cannot start again.
         self.jobs
             .send(Work::Capture(order))
             .map_err(|_| CaptureError::Host("the unit could not start again".to_owned()))?;
-        tokio::select! {
-            captured = captured => captured.unwrap_or_else(|_| {
-                Err(CaptureError::Host("the instance ended while it was captured".to_owned()))
-            }),
-            // Closed when the unit is unloaded, which ends its driver.
-            _ = self.gone.acquire() => Err(CaptureError::NotLoaded),
+        let answered = async {
+            tokio::select! {
+                captured = captured => captured.unwrap_or_else(|_| {
+                    Err(CaptureError::Host("the instance ended while it was captured".to_owned()))
+                }),
+                // Closed when the unit is unloaded, which ends its driver.
+                _ = self.gone.acquire() => Err(CaptureError::NotLoaded),
+            }
+        };
+        tokio::pin!(answered);
+        match tokio::time::timeout_at(deadline, &mut answered).await {
+            Ok(answer) => answer,
+            // No driver took the order in time: the permit is free from now on.
+            Err(_) if claim.withdraw() => Err(CaptureError::Busy),
+            // The driver has the order. It answers `Busy` itself if the store was not idle by the
+            // deadline, and otherwise captures.
+            Err(_) => answered.await,
         }
     }
 
@@ -311,6 +364,7 @@ impl Unit {
             InFlight {
                 turn: Instant::now(),
                 _permit: permit,
+                taken: false,
                 answering: true,
                 guest_task: true,
                 body: None,
@@ -349,9 +403,20 @@ impl Unit {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether request `id` is still in flight.
-    fn in_flight(&self, id: u64) -> bool {
-        self.requests().by_id.contains_key(&id)
+    /// Takes request `id` for the driver to run, if it may still run: it is in flight and its
+    /// deadline has not come. A request failed while it waited, by a restart or at its deadline,
+    /// is not run; one past its deadline is left to the supervisor, which fails it.
+    fn take(&self, id: u64) -> bool {
+        let mut requests = self.requests();
+        let Some(request) = requests.by_id.get_mut(&id) else {
+            return false;
+        };
+        if request.fail.is_none() || Instant::now() >= request.turn + UNIT_DEADLINE {
+            return false;
+        }
+
+        request.taken = true;
+        true
     }
 
     /// Hands a job to the driver, unless its request has already been failed.
@@ -374,14 +439,16 @@ impl Unit {
         }
     }
 
-    /// Puts the guest's response body in the caller's hands and in the request's flight record,
-    /// where the supervisor can reach it. Fails when the request has already left flight, and
-    /// when the supervisor has enforced its deadline: the caller keeps the deadline error, and
-    /// the body is dropped, which ends the guest's write.
+    /// Makes the driver's answer to request `id` the one its caller gets: the guest's response,
+    /// with its body in the caller's hands and in the request's flight record, where the
+    /// supervisor can reach it, or why there is none. Every answer, an error too, passes here,
+    /// so that once the supervisor has enforced the deadline the caller gets the deadline error
+    /// whatever comes after it, and a body is dropped, which ends the guest's write. Fails too
+    /// when the request has already left flight.
     fn attach(
         self: &Arc<Self>,
         id: u64,
-        response: hyper::Response<WasiBody>,
+        answer: Result<hyper::Response<WasiBody>, UnitError>,
     ) -> Result<Answer, UnitError> {
         let mut requests = self.requests();
         let request = requests.by_id.get_mut(&id).ok_or(UnitError::Abandoned)?;
@@ -389,7 +456,7 @@ impl Unit {
             return Err(UnitError::DeadlineExceeded);
         }
 
-        let (head, body) = response.into_parts();
+        let (head, body) = answer?.into_parts();
         let slot = BodySlot::new(Mutex::new(Some(body)));
         request.body = Some(Arc::clone(&slot));
         let hold = BodyHold {
@@ -422,9 +489,12 @@ impl Unit {
         self.changed.notify_one();
     }
 
-    /// The next moment a request runs out of time or the unit is found stuck.
-    fn next_check(&self) -> Option<Instant> {
-        self.requests()
+    /// Waits until the next moment a request runs out of time or the unit is found stuck, as the
+    /// requests are now; forever while none is in flight. Whoever waits for it waits for
+    /// [`Unit::changed`] too, which says that the moment may have moved.
+    fn next_check(&self) -> impl Future<Output = ()> + use<> {
+        let at = self
+            .requests()
             .by_id
             .values()
             .map(|request| {
@@ -434,13 +504,20 @@ impl Unit {
                     request.turn + UNIT_DEADLINE + STUCK_GRACE
                 }
             })
-            .min()
+            .min();
+        async move {
+            match at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// Fails for their callers the requests past [`UNIT_DEADLINE`] and drops their response
-    /// bodies, so that a caller that does not read cannot keep a request in flight. A guest still
+    /// bodies, so that a caller that does not read cannot keep a request in flight. A request
+    /// the driver never took leaves flight then (see [`InFlight::over`]). A guest still
     /// answering, or still working after its answer, carries on. Returns whether any request is
-    /// still in flight [`STUCK_GRACE`] after its deadline.
+    /// still in flight [`STUCK_GRACE`] after its deadline, which only one the driver took can be.
     fn enforce(&self, now: Instant) -> bool {
         let mut requests = self.requests();
         for request in requests.by_id.values_mut() {
@@ -470,9 +547,17 @@ impl Unit {
     }
 
     /// Fails everything in flight, reports the restart and starts a fresh instance. Returns its
-    /// driver, or `None` when the unit is gone, also while it starts, or could not start again. A unit that could not
-    /// start again is dead with the reason: its queue is closed, and the orders to capture in it
-    /// are answered with the reason.
+    /// driver, or `None` when the unit is gone, also while it starts, or could not start again.
+    /// A unit that could not start again is dead with the reason: its queue is closed, and the
+    /// orders to capture in it are answered with the reason.
+    ///
+    /// Wherever this leaves the unit without a driver, which ends the supervisor, it sees the
+    /// unit gone or dead first and fails the requests after. That order is the safe one:
+    /// [`Unit::admit`] registers a request before it looks whether the unit is gone or dead, so
+    /// a request either registered before the failing, which fails it, or looks after this
+    /// saw the unit gone or dead, and sees it too. Failing first and looking after would miss a
+    /// request that registered in between, saw the unit there and queued its job, with no driver
+    /// left to answer it and nobody to fail it: its caller would wait forever.
     async fn restart(
         self: &Arc<Self>,
         restart: Restart,
@@ -480,6 +565,8 @@ impl Unit {
     ) -> Option<JoinHandle<Restart>> {
         self.fail_all(&error);
         if self.gone.is_closed() {
+            // Requests that registered since the failing above.
+            self.fail_all(&UnitError::Gone);
             return None;
         }
 
@@ -491,18 +578,7 @@ impl Unit {
                 .unwrap_or_else(PoisonError::into_inner)
                 .send((self.id, restart)),
         );
-        // Starting can take up to [`START_LIMIT`], which an unload does not wait out. The
-        // requests admitted meanwhile have not reached the unit.
-        let started = tokio::select! {
-            biased;
-            // `gone` has no permits, so waiting for one ends only when it is closed.
-            _ = self.gone.acquire() => {
-                self.fail_all(&UnitError::Gone);
-                return None;
-            }
-            started = self.start_fresh() => started,
-        };
-        let error = match started {
+        let error = match self.start_enforcing().await? {
             Ok(started) => return Some(tokio::spawn(drive(Arc::clone(self), started))),
             Err(error) => error,
         };
@@ -521,5 +597,31 @@ impl Unit {
         }
 
         None
+    }
+
+    /// Starts a fresh instance, which can take a compile and [`START_LIMIT`], and enforces the
+    /// deadlines of the requests admitted meanwhile as at any other time. No driver runs, so none
+    /// of them is taken and none can be stuck: each fails at its deadline and leaves flight.
+    /// `None` when the unit is unloaded first, which ends the start, with every request failed.
+    async fn start_enforcing(&self) -> Option<Result<Started, UnitError>> {
+        let starting = self.start_fresh();
+        tokio::pin!(starting);
+        loop {
+            let check = self.next_check();
+            tokio::select! {
+                biased;
+                // `gone` has no permits, so waiting for one ends only when it is closed. Seen
+                // first, failed after: see `restart`.
+                _ = self.gone.acquire() => {
+                    self.fail_all(&UnitError::Gone);
+                    return None;
+                }
+                started = &mut starting => return Some(started),
+                () = check => {
+                    self.enforce(Instant::now());
+                }
+                () = self.changed.notified() => {}
+            }
+        }
     }
 }

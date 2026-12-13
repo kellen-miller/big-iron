@@ -7,7 +7,10 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{RestartReason, START_LIMIT, Snapshot, UnitError, UnitId, UnitKind, Units};
+use big_iron_units::{
+    CaptureError, RestartReason, START_LIMIT, Snapshot, UNIT_DEADLINE, UnitError, UnitId, UnitKind,
+    Units,
+};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -116,18 +119,49 @@ async fn a_request_to_a_stateless_unit_that_does_not_start_misses_its_deadline()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn requests_behind_a_restart_that_does_not_start_fail_within_the_limit() {
+async fn a_request_admitted_while_the_unit_restarts_fails_at_its_deadline() {
     let (units, _) = restarting_forever().await;
 
     let started = Instant::now();
     let ended = asking(&units).await.unwrap();
     let elapsed = started.elapsed();
 
+    // The restart compiles the deployed component, which takes seconds, and then waits
+    // START_LIMIT, as long as the deadline, for it to start: it outlasts the deadline of a request
+    // admitted once it has begun. A request waiting for the restart's end would fail later, as
+    // `InvalidComponent`; five seconds is far more than the supervisor takes to act.
+    assert_eq!(ended, Err(UnitError::DeadlineExceeded));
     assert!(
-        matches!(ended, Err(UnitError::InvalidComponent(_))),
-        "{ended:?}"
+        elapsed >= UNIT_DEADLINE && elapsed < UNIT_DEADLINE + Duration::from_secs(5),
+        "ended after {elapsed:?}"
     );
-    assert!(elapsed < START_LIMIT + SLACK, "ended after {elapsed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_of_a_unit_that_restarts_gives_up_in_time_and_lets_another_run() {
+    let (units, restarting) = restarting_forever().await;
+    let healthy = install(&units, "healthy", &component("stateful"))
+        .await
+        .unwrap_or_else(|error| panic!("loading the stateful guest: {error}"));
+
+    // Nobody takes the order while the unit restarts, which lasts a compile and START_LIMIT. The
+    // capture gives up at its patience; three seconds is far more than it takes to.
+    let patience = Duration::from_secs(2);
+    let started = Instant::now();
+    let refused = units.capture(restarting, patience).await;
+    let waited = started.elapsed();
+    assert_eq!(refused.unwrap_err(), CaptureError::Busy);
+    assert!(
+        waited >= patience && waited < patience + Duration::from_secs(3),
+        "gave up after {waited:?}"
+    );
+
+    // The machine's one capture is free from then, not from the end of the restart, which is
+    // still more than ten seconds away.
+    units
+        .capture(healthy, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|error| panic!("capturing the healthy unit: {error}"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
