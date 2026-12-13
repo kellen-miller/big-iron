@@ -14,8 +14,12 @@ mod callers;
 mod entrances;
 mod formation;
 mod guests;
+mod held;
+mod interrupted;
 mod machine_identity;
 mod moving;
+mod relay;
+mod unit_route;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -23,17 +27,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use app_reply::Reply;
-use app_requests::{get, wait_for};
+use app_requests::{REQUEST_LIMIT, get, wait_for};
 use big_iron_identity::Dialer;
 use big_iron_mainframe::{LastMoveStatus, MoveEnd, MoveFailure};
 use big_iron_proto::connect::bigiron::v1::UnitServiceClient;
 use big_iron_proto::generated::bigiron::v1 as proto;
-use callers::{Callers, count_of, unbroken, unbroken_but};
+use callers::{Callers, unbroken};
 use connectrpc::ErrorCode;
 use connectrpc::client::CallOptions;
 use formation::{TestResult, form, hello_component, wait_status};
 use guests::guests;
-use hyper::StatusCode;
+use held::{Held, in_the_unit};
+use hyper::{Request, StatusCode};
 use machine_identity::machine_tls;
 use moving::{Counting, counted_by};
 use tokio::task::JoinHandle;
@@ -44,14 +49,9 @@ fn counted(count: u32) -> String {
     format!("counter={count}\n")
 }
 
-/// A request that keeps its unit busy for 22 s, so that a move begun just after it gives up. The
-/// capture starts only once the target has prepared, which takes seconds on a loaded machine, and
-/// then waits its patience of 8 s: the request must outlast both. It stays under the 30 s a unit
-/// may take to answer.
-const BUSY: &str = "/slow?ms=22000";
-/// A request that keeps a unit busy while a machine stops, and ends well inside a capture's
-/// patience of 8 s.
-const STOPS_WITHIN_BUSY: &str = "/slow?ms=4000";
+/// The longest a request may wait for a unit: a request that moves hold up must be answered
+/// within it.
+const ADMISSION_WAIT: Duration = Duration::from_secs(25);
 /// How long a machine that stopped may take to show as down, with its apps placed elsewhere.
 const RECOVERED_WITHIN: Duration = Duration::from_secs(120);
 /// The node of the machine certificate the tests call `UnitService` with.
@@ -90,19 +90,12 @@ async fn count_through(entrance: SocketAddr, counts: std::ops::RangeInclusive<u3
     Ok(())
 }
 
-/// Moves the app to `target` while a request holds its unit for longer than a capture waits, so
-/// that the move ends `Busy`. Returns the id of the move and the slow request, which is still in
-/// flight when the move has ended.
-async fn busy_move(
-    counting: &Counting,
-    target: &str,
-    entrance: SocketAddr,
-) -> TestResult<(u64, JoinHandle<TestResult<Reply>>)> {
-    let slow = tokio::spawn(async move { get(entrance, BUSY).await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+/// Moves the app to `target` while a request the caller holds is in its unit, so that the capture
+/// gives up and the move ends `Busy`.
+async fn busy_move(counting: &Counting, target: &str) -> TestResult {
     let id = counting.begin(target).await?;
     assert_aborted(&counting.ended(id).await?, MoveFailure::Busy);
-    Ok((id, slow))
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -164,9 +157,11 @@ async fn no_request_fails_while_the_unit_moves() -> TestResult {
     completed(&counting.moved_to(&target).await?)?;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    let replies = callers.finish().await?;
+    let (replies, longest) = callers.finish_timed().await?;
     assert!(replies.len() > 8, "{} requests", replies.len());
     assert_eq!(unbroken(&replies, 1)?, [source, target]);
+    println!("the longest wait through a completed move was {longest:?}");
+    assert!(longest < ADMISSION_WAIT, "{longest:?}");
     counting.stop_all().await;
     Ok(())
 }
@@ -233,18 +228,52 @@ async fn a_unit_moves_there_and_back_with_its_count() -> TestResult {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_unit_busy_longer_than_the_patience_stays_and_nothing_fails() -> TestResult {
-    let counting = counting("moves-busy").await?;
+/// The counter app after a move of it was given up for a held request, which is still in its
+/// unit, while callers asked all along.
+struct GivenUp {
+    counting: Counting,
+    source: String,
+    target: String,
+    /// Where the held request and the callers' requests enter.
+    entrance: SocketAddr,
+    held: Held,
+    callers: Callers,
+}
+
+async fn given_up(test: &str) -> TestResult<GivenUp> {
+    let counting = counting(test).await?;
     let source = counting.placed_on().await?;
     let (target, third) = Counting::others(&source)?;
     let entrance = counting.entrance(&third)?;
+    let held = Held::start(entrance).await?;
     let callers = Callers::start(entrance, "/slow?ms=100", 2);
+    busy_move(&counting, &target).await?;
+    Ok(GivenUp {
+        counting,
+        source,
+        target,
+        entrance,
+        held,
+        callers,
+    })
+}
 
-    let (_, slow) = busy_move(&counting, &target, entrance).await?;
-    let mut replies = callers.finish().await?;
-    replies.push(slow.await??);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_busy_longer_than_the_patience_stays_and_nothing_fails() -> TestResult {
+    // The callers' requests wait behind the capture until it gives up.
+    let GivenUp {
+        counting,
+        source,
+        held,
+        callers,
+        ..
+    } = given_up("moves-busy").await?;
+    let (mut replies, longest) = callers.finish_timed().await?;
+    replies.push(held.release().await?);
     assert_eq!(unbroken(&replies, 1)?, std::slice::from_ref(&source));
+    println!("the longest wait through an aborted move was {longest:?}");
+    assert!(longest > Duration::from_secs(5), "{longest:?}");
+    assert!(longest < ADMISSION_WAIT, "{longest:?}");
     assert_eq!(counting.placed_on().await?, source);
     counting.stop_all().await;
     Ok(())
@@ -252,30 +281,25 @@ async fn a_unit_busy_longer_than_the_patience_stays_and_nothing_fails() -> TestR
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_begun_as_soon_as_a_busy_one_ends_takes_its_own_capture() -> TestResult {
-    let counting = counting("moves-busy-again").await?;
-    let source = counting.placed_on().await?;
-    let (target, third) = Counting::others(&source)?;
-    let callers = Callers::start(counting.entrance(&third)?, "/slow?ms=100", 2);
-
     // The second move begins while the request that held up the first one's capture is still in
     // flight. It takes a capture of its own, and does not ride on a freeze left by the first.
-    let (_, slow) = busy_move(&counting, &target, counting.entrance(&third)?).await?;
-    let second = counting.moved_to(&target).await?;
-    let served_by = match second.end {
-        MoveEnd::Completed { .. } => vec![source, target],
-        MoveEnd::Aborted(reason) => {
-            assert_eq!(reason, MoveFailure::Busy, "{second:?}");
-            vec![source]
-        }
-    };
+    let GivenUp {
+        counting,
+        source,
+        target,
+        entrance,
+        held,
+        callers,
+    } = given_up("moves-busy-again").await?;
+    let second = counting.begin(&target).await?;
+    let mut answered = vec![held.release().await?];
+    completed(&counting.ended(second).await?)?;
 
     // Every count answered, before, during and after both moves, is in the state that serves.
-    let mut answered = callers.finish().await?;
-    answered.push(slow.await??);
-    assert_eq!(unbroken(&answered, 1)?, served_by);
-    let serving = served_by.last().ok_or("a machine served")?;
+    answered.extend(callers.finish().await?);
+    assert_eq!(unbroken(&answered, 1)?, [source, target.clone()]);
     let next = u32::try_from(answered.len() + 1)?;
-    counted_by(counting.entrance(&third)?, next, serving).await?;
+    counted_by(entrance, next, &target).await?;
     counting.stop_all().await;
     Ok(())
 }
@@ -289,8 +313,9 @@ async fn an_aborted_move_leaves_nothing_held_and_the_next_one_carries_the_curren
     let entrance = counting.entrance(&third)?;
     count_through(entrance, 1..=2).await?;
 
-    let (_, slow) = busy_move(&counting, &target, entrance).await?;
-    assert_eq!(slow.await??.body, counted(3));
+    let held = Held::start(entrance).await?;
+    busy_move(&counting, &target).await?;
+    assert_eq!(held.release().await?.body, counted(3));
     count_through(entrance, 4..=4).await?;
 
     completed(&counting.moved_to(&target).await?)?;
@@ -429,15 +454,14 @@ async fn a_late_snapshot_is_refused_and_the_target_serves_the_later_moves_state(
 
     // Move one is in progress, towards the target, while the unit is busy. A machine that is not
     // the app's cannot hand over a unit for it.
-    let slow = tokio::spawn(async move { get(entrance, BUSY).await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = Held::start(entrance).await?;
     let first = counting.begin(&target).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     impostor
         .is_refused(first, ErrorCode::PermissionDenied)
         .await?;
     assert_aborted(&counting.ended(first).await?, MoveFailure::Busy);
-    assert_eq!(slow.await??.body, counted(3));
+    assert_eq!(held.release().await?.body, counted(3));
 
     // It is over: a snapshot for it is refused, while the next move to the same target is in
     // progress and after it completed.
@@ -509,34 +533,37 @@ async fn a_target_that_stops_as_the_move_begins_ends_it_and_the_unit_serves_on()
     let entrance = counting.entrance(&third)?;
     count_through(entrance, 1..=3).await?;
 
-    // A request keeps the unit busy for longer than the target takes to stop, however loaded the
-    // machine is, and for less than a capture's patience: the move cannot finish before the
-    // target is gone, and the capture still succeeds, so the unit is frozen when the move ends.
-    let slow = tokio::spawn(async move { get(entrance, STOPS_WITHIN_BUSY).await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The held request is sent to the source's `/unit/` route: where every machine has one
+    // address, a request to the app port may enter through the target and end with it.
+    let at = counting
+        .machines
+        .get(&source)
+        .ok_or("the source runs")?
+        .address();
+    let authority = counting.operator.status().await?.authority;
+    let tls = machine_tls(&counting.operator, &authority, at, CERTIFIED_NODE).await?;
+    let asking = Arc::clone(&tls);
+    let held = Held::sent(|body| async move {
+        let request = Request::post("/unit/counter/hold").body(body)?;
+        unit_route::send(asking, at, request).await
+    });
+    in_the_unit(entrance).await?;
+
+    // The move cannot finish before the target is gone, as the capture waits for the held
+    // request; then the capture succeeds, so the unit is frozen when the move ends.
     let id = counting.begin(&target).await?;
     counting.stop(&target).await?;
+    assert_eq!(held.release().await?.body, counted(4));
     assert_aborted(&counting.ended(id).await?, MoveFailure::TargetFailed);
-    let cut = match slow.await? {
-        Ok(held) => {
-            assert_eq!(held.body, counted(4), "{held:?}");
-            false
-        }
 
-        // Off Linux every machine has the same address, so the request may have entered through
-        // the target and ended with it. The unit counts it all the same, now or in a moment.
-        Err(error) if cfg!(target_os = "linux") => return Err(error),
-        Err(_) => true,
-    };
-
+    let answer = unit_route::get(tls, at, "/unit/counter/", &[]).await?;
+    let answer = Reply::read(answer, REQUEST_LIMIT).await?;
+    assert_eq!(answer.body, counted(5), "{answer:?}");
     let reply = wait_for(entrance, "/", "an answer", |reply| {
         reply.status == StatusCode::OK
     })
     .await?;
-    assert!(
-        reply.body == counted(5) || (cut && reply.body == counted(4)),
-        "{reply:?}"
-    );
+    assert_eq!(reply.body, counted(6), "{reply:?}");
     assert_eq!(reply.machine.as_deref(), Some(source.as_str()));
     assert_eq!(counting.placed_on().await?, source);
     counting.stop_all().await;
@@ -552,12 +579,11 @@ async fn a_source_that_stops_mid_move_leaves_the_app_served_again_by_one_machine
     count_through(entrance, 1..=3).await?;
 
     // A busy unit holds the move in its capture, for longer than the source takes to stop.
-    let slow = tokio::spawn(async move { get(entrance, BUSY).await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = Held::start(entrance).await?;
     let id = counting.begin(&target).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     counting.stop(&source).await?;
-    drop(slow);
+    drop(held);
 
     let status = wait_status(
         &counting.operator,
@@ -597,83 +623,6 @@ async fn a_source_that_stops_mid_move_leaves_the_app_served_again_by_one_machine
         assert_eq!(reply.machine.as_deref(), Some(serving.as_str()));
     }
 
-    counting.stop_all().await;
-    Ok(())
-}
-
-/// The machines that are the leader, the app's, and the other one: an app that is not on the
-/// leader, moved there first when it was, and a target that is not the leader either.
-async fn away_from_the_leader(counting: &Counting) -> TestResult<(String, String, String)> {
-    let leader = counting
-        .operator
-        .status()
-        .await?
-        .leader
-        .ok_or("a leader is known")?;
-    let mut source = counting.placed_on().await?;
-    if source == leader {
-        let (elsewhere, _) = Counting::others(&source)?;
-        completed(&counting.moved_to(&elsewhere).await?)?;
-        source = elsewhere;
-    }
-
-    let target = moving::NAMES
-        .into_iter()
-        .find(|name| *name != leader && *name != source)
-        .ok_or("a machine that is neither")?;
-    Ok((leader, source, target.to_owned()))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_leader_that_stops_during_a_move_does_not_lose_the_count_or_a_request() -> TestResult {
-    let mut counting = counting("moves-leader-stops").await?;
-    let (leader, source, target) = away_from_the_leader(&counting).await?;
-    let callers = Callers::start(counting.entrance(&source)?, "/slow?ms=100", 4);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    // The unit is frozen and sent while there is no leader to hear how it ended.
-    let id = counting.begin(&target).await?;
-    counting.stop(&leader).await?;
-    let last = counting.ended(id).await?;
-    println!("with the leader {leader} stopped, the move ended {last:?}");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    // A request that waited is answered, or fails with the 503 its wait limit ends in. Where one
-    // address is every machine's, the stopped leader may have held the port: the requests that
-    // entered through it are lost, and the unit may have counted them.
-    let mut answered = Vec::new();
-    let mut lost = 0;
-    for answer in callers.finish_each().await? {
-        match answer {
-            Ok(reply) if reply.status == StatusCode::OK => answered.push(reply),
-            Ok(reply) => assert!(
-                reply.status == StatusCode::SERVICE_UNAVAILABLE && reply.retry_after,
-                "{reply:?}"
-            ),
-            Err(error) if cfg!(target_os = "linux") => return Err(error),
-            Err(_) => lost += 1,
-        }
-    }
-
-    let served_by = match last.end {
-        MoveEnd::Completed { .. } => vec![source.clone(), target.clone()],
-        MoveEnd::Aborted(_) => vec![source.clone()],
-    };
-    assert_eq!(
-        unbroken_but(&answered, 1, lost)?,
-        served_by,
-        "the move ended {last:?}"
-    );
-    let next = wait_for(counting.entrance(&source)?, "/", "an answer", |reply| {
-        reply.status == StatusCode::OK
-    })
-    .await?;
-    let counted = usize::try_from(count_of(&next)?)?;
-    assert!(
-        (answered.len() + 1..=answered.len() + lost + 1).contains(&counted),
-        "{next:?} after {} answers and {lost} lost",
-        answered.len()
-    );
     counting.stop_all().await;
     Ok(())
 }

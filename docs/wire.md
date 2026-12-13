@@ -45,13 +45,27 @@ A move is carried out by machines; an operator only asks for it.
 - `OperatorService.Move { app, machine }` resolves `machine` to the one machine that is up with
   that name (`NotFound` when there is none, `FailedPrecondition` when there are several),
   reads the next move id from the state of the machine it asked and proposes `BeginMove` with
-  it. When the id is stale, which the rejection says, it waits for a newer state and tries
-  again, at most five times. It answers applied with the move's id, or the rejection's reason.
+  it. It answers applied only once that machine's own state shows a move begun under the id,
+  waiting at most 5 s (`Unavailable` if it does not: the move may have begun). When the id is
+  stale, which the rejection says, and that state shows the move under it to be this one, of this
+  app to this machine, the proposal was made again after it had been committed: it answers
+  applied. Otherwise another move took the id, and it tries again, at most five times. It answers
+  applied with the move's id, or the rejection's reason.
+- `bi` sends `Move` once, to one machine: the one that answered its `GetStatus`. A lost answer,
+  `Unavailable` included, is not asked for again elsewhere; `bi app move` says the move may have
+  begun. `Status.last_move_id` is the id of the last move begun in the state the status was read
+  from, so a status says nothing about a move whose id is larger.
 - The machine that has the unit sees the move in the replicated state and calls the target's
   `UnitService`. `Prepare { app, move_id }` makes the target compile the deployed component, so
   that a machine that cannot run it is found before anything is paused. `Receive { app,
   move_id, snapshot }` hands over the unit's state, which the target restores frozen and
   holds. Then the source proposes `CompleteMove`, or `AbortMove` with the reason.
+- A unit answers nothing while it moves for at most 20 s plus the time the mainframe takes to
+  commit the end of the move. The 20 s covers the capture and the transfer. The capture's own
+  work cannot be cut short: a capture that leaves less than 5 s of the 20 s is not sent, and the
+  move ends `TimedOut`, so a capture longer than the limit adds only the commit to its length.
+  With no leader nothing commits, and requests fail as they do for any app. The source does not
+  let its unit serve again on its own clock, as its `CompleteMove` may already be committed.
 - The target answers only while its own state shows that move, by id, in progress towards it,
   and the caller is the machine the app is placed on. It waits up to 2 s for its state to catch
   up. A snapshot for any other move, or for one that is over, is refused with
@@ -59,8 +73,10 @@ A move is carried out by machines; an operator only asks for it.
   without doing anything.
 - The target restores one snapshot at a time. A `Receive` is checked before it waits for its
   turn, so a call that would be refused holds up no other, and checked again when the turn
-  comes. A restore that takes more than 12 s, the target's share of the 20 s, is given up with
-  `DeadlineExceeded` and leaves nothing loaded.
+  comes. The source's 20 s ends a move: its `Receive` call has what is left of them after the
+  capture, and a call that runs out of time drops the restore on the target, which leaves nothing
+  loaded. The target gives a restore 20 s too, and answers `DeadlineExceeded`, only so that its
+  turn is always released: no source waits for a restore longer.
 - The leader aborts a move that has been in progress for more than 120 s (`TimedOut`), counted
   on the leader's own monotonic clock from when it first saw the move; a new leader starts the
   count again. `started_at`, in the state and the status, is the wall clock of the machine that
@@ -119,9 +135,10 @@ other path is a raw route, such as `/unit/`, and gets 404 unless a route lists i
   entries or a snapshot. The same value goes to the server as the call's time limit, so both
   ends stop. A failure to reach the named machine makes openraft back off; any other failure is
   a network error it retries.
-- Unit calls: `Prepare` 30 s, and `Receive` what is left of 20 s since the unit was frozen,
-  both as the call's time limit.
-- `bi` and a joining machine allow 15 s per attempt at each endpoint.
+- Unit calls: `Prepare` 30 s, and `Receive` what is left of 20 s since the capture began, both
+  as the call's time limit. No `Receive` is sent when less than 5 s is left.
+- `bi` and a joining machine allow 15 s per attempt at each endpoint. `bi` makes one attempt, at
+  one endpoint, to send `Move`.
 
 ## Headers between machines
 

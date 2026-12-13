@@ -7,8 +7,9 @@
 //! A request converts with the `From` impls of `big_iron_mainframe` and is then checked here:
 //! one that does not convert or breaks a rule is refused with `InvalidArgument`, a decommission of
 //! a machine no one has is `NotFound`, and a machine that reaches no leader answers
-//! `Unavailable`. Requests carry components and answers carry join codes, so no message is ever
-//! formatted or logged.
+//! `Unavailable`. `Move` is answered only once this machine's own state shows the move's begin,
+//! so that a status read from it afterwards does too. Requests carry components and answers carry
+//! join codes, so no message is ever formatted or logged.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use big_iron_proto::generated::bigiron::v1 as proto;
 use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
+use tokio::sync::watch;
 
 use crate::consensus::Consensus;
 use crate::join::unix_now;
@@ -44,9 +46,9 @@ const COMPONENT_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x0
 const COMMISSION_LIFETIME: u64 = 15 * 60;
 /// How many times `Move` proposes a move that was rejected for an id that is not the next one.
 const MOVE_ATTEMPTS: usize = 5;
-/// How long `Move` waits for this machine's state to change, after a stale id, before it reads the
-/// state again.
-const STATE_WAIT: Duration = Duration::from_secs(2);
+/// How long `Move` waits for this machine's state to show the move begun under the id it
+/// proposed. The leader has applied it already; this machine hears of it with its next messages.
+const SHOWN_WITHIN: Duration = Duration::from_secs(5);
 
 /// The methods of `OperatorService`, all for operators only.
 pub(crate) const METHODS: [GrpcMethod; 5] = [
@@ -231,8 +233,12 @@ impl OperatorService for Operations {
     }
 
     /// Begins moving an app's unit to the one machine that is up with the name given. The move
-    /// takes the id this machine's state says is next. When the leader's state is ahead, so the
-    /// id is stale, it waits for a newer state and tries again, at most [`MOVE_ATTEMPTS`] times
+    /// takes the id this machine's state says is next. Whether the proposal is applied or
+    /// rejected as stale, the leader's state then holds a move under that id, and the answer
+    /// waits until this machine's state does too. A stale rejection of a move that this state
+    /// shows under that id, of this app to this machine, answers a proposal that was made again
+    /// after it had been committed, as one whose relayed answer was lost is: the move has begun.
+    /// Otherwise another move took the id, and it tries again, at most [`MOVE_ATTEMPTS`] times
     /// in all. The answer is the outcome and, when applied, the move's id: the unit moves after
     /// the answer, by the machine that has it.
     async fn r#move<'a>(
@@ -249,6 +255,7 @@ impl OperatorService for Operations {
         let mut outcome = Outcome::Rejected {
             reason: STALE_MOVE_ID.to_owned(),
         };
+        let mut begun = None;
         for _ in 0..MOVE_ATTEMPTS {
             let id = states.borrow_and_update().next_move_id();
             let begin = Command::Move(MoveCommand::Begin {
@@ -262,31 +269,52 @@ impl OperatorService for Operations {
                 .propose_through_leader(begin)
                 .await
                 .map_err(|error| ConnectError::unavailable(error.to_string()))?;
-            match &outcome {
-                Outcome::Applied => {
-                    return Response::ok(proto::MoveResponse {
-                        outcome: proto::Outcome::from(outcome).into(),
-                        move_id: Some(id),
-                        ..Default::default()
-                    });
-                }
-
-                Outcome::Rejected { reason } if reason.starts_with(STALE_MOVE_ID) => {
-                    // The proposal was applied somewhere ahead of this machine's copy of the state.
-                    if let Ok(Err(_)) = tokio::time::timeout(STATE_WAIT, states.changed()).await {
-                        return Err(ConnectError::unavailable("this machine is stopping"));
-                    }
-                }
-
+            let stale = match &outcome {
+                Outcome::Applied => false,
+                Outcome::Rejected { reason } if reason.starts_with(STALE_MOVE_ID) => true,
                 Outcome::Rejected { .. } => break,
+            };
+            let state = shows_begin(&mut states, &app, id).await?;
+            if !stale || began(&state, &app, id, to) {
+                outcome = Outcome::Applied;
+                begun = Some(id);
+                break;
             }
         }
 
         Response::ok(proto::MoveResponse {
             outcome: proto::Outcome::from(outcome).into(),
+            move_id: begun,
             ..Default::default()
         })
     }
+}
+
+/// This machine's state once it shows that move `id` has begun, waiting for that at most
+/// [`SHOWN_WITHIN`]. `Unavailable` otherwise, as a move of `app` may have begun under that id.
+async fn shows_begin(
+    states: &mut watch::Receiver<Arc<State>>,
+    app: &AppName,
+    id: u64,
+) -> Result<Arc<State>, ConnectError> {
+    let shown = states.wait_for(|state| state.last_move_id() >= id);
+    match tokio::time::timeout(SHOWN_WITHIN, shown).await {
+        Ok(Ok(state)) => Ok(Arc::clone(&state)),
+        Ok(Err(_)) => Err(ConnectError::unavailable("this machine is stopping")),
+        Err(_) => Err(ConnectError::unavailable(format!(
+            "move {id} of {app} may have begun: this machine's state does not show it yet"
+        ))),
+    }
+}
+
+/// Whether `state` shows move `id` to be a move of `app` to `to`, in progress or ended.
+fn began(state: &State, app: &AppName, id: u64, to: NodeId) -> bool {
+    state
+        .moving(app)
+        .is_some_and(|moving| moving.id == id && moving.to == to)
+        || state
+            .last_move(app)
+            .is_some_and(|last| last.id == id && last.to == to)
 }
 
 /// The node of the one machine named `name` that is up. A machine started again joins under a new

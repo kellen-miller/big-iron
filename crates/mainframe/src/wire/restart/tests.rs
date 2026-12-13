@@ -117,6 +117,7 @@ fn a_status_line_carries_its_last_restart() {
             voters: Vec::new(),
             apps: vec![line.clone()],
             storage: StorageStatus { used: 4, budget: 8 },
+            last_move_id: 6,
         };
         let bytes = proto::Status::try_from(status)
             .expect("message")
@@ -125,6 +126,7 @@ fn a_status_line_carries_its_last_restart() {
             .expect("status");
 
         assert_eq!(read.apps, [line]);
+        assert_eq!(read.last_move_id, 6);
     }
 }
 

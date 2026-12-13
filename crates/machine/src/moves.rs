@@ -12,7 +12,17 @@
 //! rides on the first one's freeze.
 //!
 //! A sequence is never cancelled: a capture that is dropped leaves its unit frozen with nobody
-//! told. Every step has a time limit, and a move the state no longer shows ends the proposal.
+//! told. The calls to the target have time limits, and a move the state no longer shows ends the
+//! proposal.
+//!
+//! What a move promises a request that waits for the unit: the unit answers nothing for at most
+//! [`FROZEN_LIMIT`] plus the time the mainframe takes to commit the end of the move. With no
+//! leader nothing commits, and requests fail as they do for any app. The limit covers the capture
+//! and the transfer. A capture waits for the requests in flight for at most [`CAPTURE_PATIENCE`],
+//! but its own work has no limit and cannot be cut short: one that leaves less than
+//! [`SEND_FLOOR`] of the limit is not sent, and the move is aborted, so a capture that outlasts
+//! the limit adds only the commit to its own length. The source never lets its unit serve again on
+//! its own clock: its completion may already be committed, and the target may already serve.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,10 +47,15 @@ const PREPARE_LIMIT: Duration = Duration::from_secs(30);
 /// How long a capture waits for the requests in flight to finish before it gives up and the unit
 /// serves again.
 const CAPTURE_PATIENCE: Duration = Duration::from_secs(8);
-/// How long a unit may stay frozen, from the start of its capture to the target's acknowledgement
-/// of the snapshot, before the move is given up. The requests that wait for the unit wait for no
-/// more than this and the time to propose the outcome.
-const FROZEN_LIMIT: Duration = Duration::from_secs(20);
+/// How long the capture and the transfer of a unit may take together, from the start of the
+/// capture to the target's acknowledgement of the snapshot, before the move is given up. This is
+/// the limit that ends a move, and the source counts it. The target gives up a restore after as
+/// long, only to release its lock on restores: no source waits for one longer. See the module's
+/// documentation for what a waiting request may rely on.
+pub(crate) const FROZEN_LIMIT: Duration = Duration::from_secs(20);
+/// The least of [`FROZEN_LIMIT`] that must be left after a capture for its snapshot to be sent:
+/// the target cannot be expected to receive and restore it in less.
+const SEND_FLOOR: Duration = Duration::from_secs(5);
 /// The pause between two attempts to propose the outcome of a move.
 const PROPOSE_PAUSE: Duration = Duration::from_secs(1);
 
@@ -222,13 +237,18 @@ impl Source {
             .map_err(|error| capture_failure(&error))?;
         self.local.mark_frozen(app, captured, id);
 
-        let left = FROZEN_LIMIT.saturating_sub(frozen_at.elapsed());
         let receive = proto::ReceiveRequest {
             app: app.to_string(),
             move_id: id,
             snapshot: snapshot.to_bytes(),
             ..Default::default()
         };
+        let left = FROZEN_LIMIT.saturating_sub(frozen_at.elapsed());
+        if left < SEND_FLOOR {
+            tracing::warn!(%app, move_id = id, ?left, "too little time is left to send the unit");
+            return Err(MoveFailure::TimedOut);
+        }
+
         target_answers(
             "receive",
             left,

@@ -32,17 +32,19 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 /// Answers every `GET`: `/history` with the last 16 request paths, `/grow?mib=N` by holding N
 /// more MiB, `/slow?ms=N` and `/spin?ms=N` by waiting or computing N ms before counting, and any
-/// other path by counting.
+/// other path by counting. `POST /hold` counts once its body has ended.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
-    let uri = request.uri();
+    let (head, body) = request.into_parts();
+    let uri = &head.uri;
     remember(uri.path());
-    let (status, content) = match (request.method(), uri.path()) {
+    let (status, content) = match (&head.method, uri.path()) {
         (&Method::GET, "/history") => (StatusCode::OK, history()),
         (&Method::GET, "/grow") => grow(uri),
         (&Method::GET, "/slow") => slow(uri).await,
         (&Method::GET, "/spin") => spin(uri),
         (&Method::GET, _) => (StatusCode::OK, count()),
+        (&Method::POST, "/hold") => hold(body).await,
         _ => (StatusCode::METHOD_NOT_ALLOWED, "only GET\n".to_owned()),
     };
     let response = Response::builder()
@@ -106,6 +108,18 @@ async fn slow(uri: &Uri) -> (StatusCode, String) {
     };
     task::sleep(Duration::from_millis(ms)).await;
     (StatusCode::OK, count())
+}
+
+/// `POST /hold`: reads the request's body to its end, then counts, so the request stays in
+/// flight for as long as its sender keeps the body open.
+async fn hold(mut body: Body) -> (StatusCode, String) {
+    match body.contents().await {
+        Ok(_) => (StatusCode::OK, count()),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            format!("cannot read the body: {error}\n"),
+        ),
+    }
 }
 
 /// `/spin?ms=N`: computes for N ms of wall time without yielding, then counts.

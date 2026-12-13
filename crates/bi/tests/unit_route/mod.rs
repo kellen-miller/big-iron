@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use big_iron_identity::SERVER_NAME;
 use http_body_util::Empty;
-use hyper::body::{Bytes, Incoming};
-use hyper::header::HOST;
+use hyper::body::{Body, Bytes, Incoming};
+use hyper::header::{HOST, HeaderValue};
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
@@ -29,6 +29,24 @@ pub(crate) async fn get(
     path: &str,
     headers: &[(&str, &str)],
 ) -> TestResult<Response<Incoming>> {
+    let mut request = Request::get(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+
+    send(tls, at, request.body(Empty::<Bytes>::new())?).await
+}
+
+/// [`get`] for any request, whose URI is the path on the machine.
+pub(crate) async fn send<B>(
+    tls: Arc<ClientConfig>,
+    at: SocketAddr,
+    mut request: Request<B>,
+) -> TestResult<Response<Incoming>>
+where
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::error::Error + Send + Sync,
+{
     let tcp = TcpStream::connect(at).await?;
     let tls = TlsConnector::from(tls)
         .connect(ServerName::try_from(SERVER_NAME)?, tcp)
@@ -36,12 +54,11 @@ pub(crate) async fn get(
     let (mut sender, connection) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
     tokio::spawn(connection);
+    *request.uri_mut() = format!("https://{SERVER_NAME}{}", request.uri()).parse()?;
     // A machine passes the client's `host` header on: without one the unit has no host to see.
-    let mut request = Request::get(format!("https://{SERVER_NAME}{path}")).header(HOST, "app.test");
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-
-    let request = request.body(Empty::<Bytes>::new())?;
+    request
+        .headers_mut()
+        .entry(HOST)
+        .or_insert(HeaderValue::from_static("app.test"));
     Ok(tokio::time::timeout(CALL_LIMIT, sender.send_request(request)).await??)
 }
