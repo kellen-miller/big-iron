@@ -78,6 +78,14 @@ fn every_command_round_trips() {
 
     for command in commands {
         let read = round_trip::<_, proto::Command>(command.clone());
-        assert!(command_bytes(&read) == command_bytes(&command), "{command}");
+        // By value, so that a field the encoder left out shows. `Found` carries the authority,
+        // which cannot be compared, so its bytes are.
+        let same = match (&read, &command) {
+            (Command::Machine(read), Command::Machine(sent)) => read == sent,
+            (Command::App(read), Command::App(sent)) => read == sent,
+            (Command::Move(read), Command::Move(sent)) => read == sent,
+            _ => command_bytes(&read) == command_bytes(&command),
+        };
+        assert!(same, "{command}");
     }
 }

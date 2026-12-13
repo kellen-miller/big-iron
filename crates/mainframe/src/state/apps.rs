@@ -17,7 +17,7 @@ const FIRST_APP_PORT: u16 = 1024;
 pub(super) const NO_INCARNATION_LEFT: &str = "no incarnation is left";
 
 /// A change to an app or to its unit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppCommand {
     /// Deploys a new app, or replaces the component of a deployed one.
     Deploy {

@@ -10,7 +10,7 @@ use super::{
 };
 
 /// A change to the machines of the mainframe.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MachineCommand {
     /// Lets one machine whose key has `code` join, once, until `expires_at`.
     Commission {

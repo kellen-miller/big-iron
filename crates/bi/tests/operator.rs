@@ -296,6 +296,7 @@ fn last_move(id: u64, end: MoveEnd) -> LastMoveStatus {
         id,
         from: "machine-1".to_owned(),
         to: "machine-3".to_owned(),
+        started_at: 1_799_999_990,
         at: 1_800_000_000,
         end,
     }
@@ -373,6 +374,7 @@ async fn the_status_shows_a_move_in_progress_and_the_last_move() -> TestResult {
     assert_eq!(moved["id"], 2);
     assert_eq!(moved["from"], "machine-1");
     assert_eq!(moved["to"], "machine-3");
+    assert_eq!(moved["started_at"], 1_799_999_990_u64);
     assert_eq!(moved["end"]["Completed"]["frozen_millis"], 1400);
     assert_eq!(apps[3]["moving"]["id"], 4);
     assert_eq!(apps[3]["moving"]["to"], "machine-3");

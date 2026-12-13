@@ -46,11 +46,16 @@ A move is carried out by machines; an operator only asks for it.
   that name (`NotFound` when there is none, `FailedPrecondition` when there are several),
   reads the next move id from the state of the machine it asked and proposes `BeginMove` with
   it. It answers applied only once that machine's own state shows a move begun under the id,
-  waiting at most 5 s (`Unavailable` if it does not: the move may have begun). When the id is
-  stale, which the rejection says, and that state shows the move under it to be this one, of this
-  app to this machine, the proposal was made again after it had been committed: it answers
-  applied. Otherwise another move took the id, and it tries again, at most five times. It answers
-  applied with the move's id, or the rejection's reason.
+  waiting at most 5 s (`Unavailable` if it does not: the move may have begun). It names only a
+  move it began itself. A stale id, which the rejection says, does not say whose move has it: a
+  proposal made again after its answer was lost is refused the same way. The move under the id,
+  in progress or ended, is this one if the state records it for this app, to this machine, with
+  the start time the machine chose for its proposal; a record that differs is another's, and the
+  machine tries the next id, at most five times in all. With no record of the id at all, as after
+  the app was deployed or moved again, the machine cannot tell: it answers `Unavailable`, the
+  move may have begun, and proposes nothing more. Start times are whole seconds, so two machines
+  asked for the same move within one second are both answered with the one move that began. It
+  answers applied with the move's id, or the rejection's reason.
 - `bi` sends `Move` once, to one machine: the one that answered its `GetStatus`. A lost answer,
   `Unavailable` included, is not asked for again elsewhere; `bi app move` says the move may have
   begun. `Status.last_move_id` is the id of the last move begun in the state the status was read
@@ -60,12 +65,21 @@ A move is carried out by machines; an operator only asks for it.
   that a machine that cannot run it is found before anything is paused. `Receive { app,
   move_id, snapshot }` hands over the unit's state, which the target restores frozen and
   holds. Then the source proposes `CompleteMove`, or `AbortMove` with the reason.
-- A unit answers nothing while it moves for at most 20 s plus the time the mainframe takes to
-  commit the end of the move. The 20 s covers the capture and the transfer. The capture's own
-  work cannot be cut short: a capture that leaves less than 5 s of the 20 s is not sent, and the
-  move ends `TimedOut`, so a capture longer than the limit adds only the commit to its length.
-  With no leader nothing commits, and requests fail as they do for any app. The source does not
-  let its unit serve again on its own clock, as its `CompleteMove` may already be committed.
+- The limit of 20 s covers from the start of the capture to the target's acknowledgement of the
+  snapshot, and nothing after it. A waiting request is also held up by what follows, which the
+  limit does not bound: the mainframe committing the end of the move, then the target applying
+  the commit and adopting the unit, or, after an abort, the source applying it and resuming its
+  own. That is milliseconds on machines that keep up. With no leader nothing commits, and
+  requests fail as they do for any app. The capture's own work cannot be cut short: a capture
+  that leaves less than 5 s of the 20 s is not sent, and the move ends `TimedOut`, so a capture
+  longer than the limit adds only what follows to its length. The frozen time a completed move
+  reports (`frozen_millis`) is what the limit covers, from the start of the capture to the
+  acknowledgement, not what a waiting request experienced. The source does not let its unit serve
+  again on its own clock, as its `CompleteMove` may already be committed.
+- A move the source gives up says why. A call to the target that runs out of time, on the
+  source's clock or the target's, is `TimedOut`. A `Prepare` the target refuses because it cannot
+  run the component is `NotMovable`. A target that cannot be reached or fails otherwise is
+  `TargetFailed`.
 - The target answers only while its own state shows that move, by id, in progress towards it,
   and the caller is the machine the app is placed on. It waits up to 2 s for its state to catch
   up. A snapshot for any other move, or for one that is over, is refused with
@@ -80,7 +94,8 @@ A move is carried out by machines; an operator only asks for it.
 - The leader aborts a move that has been in progress for more than 120 s (`TimedOut`), counted
   on the leader's own monotonic clock from when it first saw the move; a new leader starts the
   count again. `started_at`, in the state and the status, is the wall clock of the machine that
-  proposed the move and decides nothing.
+  proposed the move. No rule of the state depends on it: it serves only for that machine to
+  recognize its own proposal.
 - Only the replicated state says which machine serves. `UnitService` never makes a unit serve;
   each machine's reconciler does that when the state places the app on it.
 

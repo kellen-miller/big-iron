@@ -56,14 +56,21 @@ impl State {
     }
 
     /// No more moves run than may, and each is of a placed unit towards a machine that is not
-    /// down. A move of an app with no placement, or towards a machine already down, would never
-    /// be ended by marking a machine down.
+    /// down and not the one the unit is on. A move of an app with no placement, or towards a
+    /// machine already down, would never be ended by marking a machine down. One move runs at a
+    /// time and a begin sets the counter, so a move in progress has the last id given out.
     fn check_moves(&self) -> Result<(), &'static str> {
         require(self.moves.len() <= MOVES_AT_ONCE, "State.moves")?;
         for (app, moving) in &self.moves {
-            require(self.placements.contains_key(app), "MoveEntry.app")?;
-            require(self.was_begun(moving.id), "MoveEntry.id")?;
-            require(self.may_hold_a_unit(moving.to), "MoveEntry.to")?;
+            let placement = self.placements.get(app).ok_or("MoveEntry.app")?;
+            require(
+                self.was_begun(moving.id) && moving.id == self.last_move_id,
+                "MoveEntry.id",
+            )?;
+            require(
+                self.may_hold_a_unit(moving.to) && moving.to != placement.node,
+                "MoveEntry.to",
+            )?;
         }
 
         Ok(())

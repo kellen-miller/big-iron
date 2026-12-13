@@ -19,7 +19,7 @@ pub const MOVES_AT_ONCE: usize = 1;
 pub const STALE_MOVE_ID: &str = "the move id is not the next one";
 
 /// A change to the move of a unit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveCommand {
     /// Starts move number `id` of the unit of `app` to `to`. Applied only when `id` is the next
     /// one, so a proposer that read an older state is rejected and tries again.
@@ -30,7 +30,8 @@ pub enum MoveCommand {
         now: u64,
     },
     /// Ends move `id` of `app`: the unit is placed on the move's target, under a new
-    /// incarnation. It was frozen for `frozen_millis`.
+    /// incarnation. From the start of its capture to the target's acknowledgement of its
+    /// snapshot took `frozen_millis`.
     Complete {
         app: AppName,
         id: u64,
@@ -80,7 +81,7 @@ pub enum MoveFailure {
     Full,
     /// The unit cannot be moved at all.
     NotMovable,
-    /// The target machine was marked down.
+    /// The target machine was marked down, could not be reached or failed.
     TargetFailed,
     /// The move took too long.
     TimedOut,
@@ -92,19 +93,23 @@ pub enum MoveFailure {
 /// How a move ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum MoveEnd {
-    /// The unit runs on the target. It answered no request for `frozen_millis` while it moved.
+    /// The unit runs on the target. `frozen_millis` went by from the start of its capture to the
+    /// target's acknowledgement of its snapshot.
     Completed {
         frozen_millis: u32,
     },
     Aborted(MoveFailure),
 }
 
-/// The last move of an app, kept for people to read. No rule depends on it.
+/// The last move of an app, kept for people to read and for an endpoint to recognize a move it
+/// began. No rule of the state depends on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LastMove {
     pub id: u64,
     pub from: NodeId,
     pub to: NodeId,
+    /// [`Move::started_at`] of the move that ended.
+    pub started_at: u64,
     /// Seconds since the Unix epoch, read by the machine that proposed the end of the move, or
     /// the start of the move when the state ended it by itself.
     pub at: u64,
@@ -126,6 +131,8 @@ pub struct LastMoveStatus {
     /// The names of the machines the unit moved from and to.
     pub from: String,
     pub to: String,
+    /// [`LastMove::started_at`] and [`LastMove::at`].
+    pub started_at: u64,
     pub at: u64,
     pub end: MoveEnd,
 }
@@ -219,6 +226,7 @@ impl State {
             id,
             from: placement.node,
             to: moving.to,
+            started_at: moving.started_at,
             at: now,
             end,
         };
@@ -268,6 +276,7 @@ impl State {
                     id: moving.id,
                     from: placement.node,
                     to: moving.to,
+                    started_at: moving.started_at,
                     at: moving.started_at,
                     end: MoveEnd::Aborted(failure),
                 },
@@ -296,8 +305,8 @@ impl State {
         self.moves.get(app)
     }
 
-    /// The last move of `app` that ended, for people to read: no rule depends on it. A deploy of
-    /// the app clears it.
+    /// The last move of `app` that ended: no rule of the state depends on it. A deploy of the app
+    /// clears it.
     #[must_use]
     pub fn last_move(&self, app: &AppName) -> Option<&LastMove> {
         self.last_moves.get(app)
@@ -324,6 +333,7 @@ impl State {
             id: last.id,
             from: name(last.from),
             to: name(last.to),
+            started_at: last.started_at,
             at: last.at,
             end: last.end,
         });

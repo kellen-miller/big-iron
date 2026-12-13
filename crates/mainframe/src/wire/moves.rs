@@ -212,6 +212,7 @@ pub(super) fn last_move_entries(moves: BTreeMap<AppName, LastMove>) -> Vec<proto
             id: last.id,
             from: last.from,
             to: last.to,
+            started_at: last.started_at,
             at: last.at,
             end: proto::MoveEnd::from(last.end).into(),
             ..Default::default()
@@ -230,6 +231,7 @@ pub(super) fn read_last_moves(
                 id: entry.id,
                 from: entry.from,
                 to: entry.to,
+                started_at: entry.started_at,
                 at: entry.at,
                 end: MoveEnd::try_from(end)?,
             };
@@ -263,6 +265,7 @@ impl From<LastMoveStatus> for proto::LastMoveStatus {
             id: last.id,
             from: last.from,
             to: last.to,
+            started_at: last.started_at,
             at: last.at,
             end: proto::MoveEnd::from(last.end).into(),
             ..Default::default()
@@ -278,6 +281,7 @@ impl TryFrom<proto::LastMoveStatus> for LastMoveStatus {
             id: message.id,
             from: message.from,
             to: message.to,
+            started_at: message.started_at,
             at: message.at,
             end: present("LastMoveStatus.end", message.end.into_option())?.try_into()?,
         })

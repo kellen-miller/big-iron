@@ -6,19 +6,20 @@ use std::time::Duration;
 
 use bi::{Operator, OperatorError};
 use big_iron_mainframe::{MoveEnd, MoveFailure};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 /// How long a move refused for another in progress is asked for again, every second.
 const WAIT_FOR_OTHER_MOVE: Duration = Duration::from_secs(30);
-/// How long the status is read, every 250 ms, for the end of the move.
+/// How long the status is read, every 250 ms, for the end of the move. It bounds the whole
+/// follow, the reads of the status included.
 const FOLLOW_FOR: Duration = Duration::from_secs(150);
 
 /// Moves `app` to `machine` and prints how that move ended.
 ///
 /// # Errors
 ///
-/// A rejected or lost request, a move given up, a move whose record was replaced, or one that did
-/// not end in time. The message is for the person.
+/// A rejected or lost request, a move given up, a move whose record was replaced, one that did
+/// not end in time, or one whose outcome could not be read in time. The message is for the person.
 pub(crate) async fn move_app(
     operator: &Operator,
     app: &str,
@@ -67,55 +68,76 @@ async fn follow(
     machine: &str,
     id: u64,
 ) -> Result<(), Box<dyn Error>> {
-    let followed = Instant::now();
+    let deadline = Instant::now() + FOLLOW_FOR;
+    // Whether the last read of the status showed the move in progress.
+    let mut moving = false;
     loop {
-        // A status that cannot be read now, or that was read before the move's begin was
-        // applied, says nothing about it: it is read again, until the time is up.
-        if let Ok(status) = operator.status().await
-            && status.status.last_move_id >= id
-        {
-            let line = status
-                .status
-                .apps
-                .iter()
-                .find(|line| line.name.as_str() == app);
-            let in_progress = line
-                .and_then(|line| line.moving.as_ref())
-                .is_some_and(|moving| moving.id == id);
-            if !in_progress {
-                let last = line
-                    .and_then(|line| line.last_move.as_ref())
-                    .filter(|last| last.id == id);
-                return match last.map(|last| last.end) {
-                    Some(MoveEnd::Completed { frozen_millis }) => {
-                        println!(
-                            "moved {app} to {machine} with its state (frozen {:.1} s)",
-                            f64::from(frozen_millis) / 1000.0
-                        );
-                        Ok(())
-                    }
-
-                    Some(MoveEnd::Aborted(failure)) => {
-                        Err(format!("{app} was not moved: {}", plain(failure)).into())
-                    }
-
-                    None => Err(format!(
-                        "move {id} of {app} ended, but its result was replaced by a later change; see bi mainframe status"
-                    )
-                    .into()),
-                };
+        // A read the deadline cuts off says nothing, and leaves what the one before showed.
+        if let Ok(read) = timeout_at(deadline, operator.status()).await {
+            // A status that cannot be read now, or that was read before the move's begin was
+            // applied, says nothing about it: it is read again, until the time is up.
+            let shown = read.ok().filter(|status| status.status.last_move_id >= id);
+            if let Some(status) = &shown {
+                let line = status
+                    .status
+                    .apps
+                    .iter()
+                    .find(|line| line.name.as_str() == app);
+                let in_progress = line
+                    .and_then(|line| line.moving.as_ref())
+                    .is_some_and(|moving| moving.id == id);
+                if !in_progress {
+                    let end = line
+                        .and_then(|line| line.last_move.as_ref())
+                        .filter(|last| last.id == id)
+                        .map(|last| last.end);
+                    return report(app, machine, id, end);
+                }
             }
+
+            moving = shown.is_some();
         }
 
-        if followed.elapsed() >= FOLLOW_FOR {
-            return Err(format!(
-                "move {id} of {app} has not ended after {} seconds; see bi mainframe status",
-                FOLLOW_FOR.as_secs()
-            )
-            .into());
+        if Instant::now() >= deadline {
+            return Err(out_of_time(app, id, moving).into());
         }
 
-        sleep(Duration::from_millis(250)).await;
+        sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
+    }
+}
+
+/// Says how the move `id` of `app`, which is over, ended: `end` is what the status keeps of it.
+fn report(app: &str, machine: &str, id: u64, end: Option<MoveEnd>) -> Result<(), Box<dyn Error>> {
+    match end {
+        Some(MoveEnd::Completed { frozen_millis }) => {
+            println!(
+                "moved {app} to {machine} with its state (frozen {:.1} s)",
+                f64::from(frozen_millis) / 1000.0
+            );
+            Ok(())
+        }
+
+        Some(MoveEnd::Aborted(failure)) => {
+            Err(format!("{app} was not moved: {}", plain(failure)).into())
+        }
+
+        None => Err(format!(
+            "move {id} of {app} ended, but its result was replaced by a later change; see bi mainframe status"
+        )
+        .into()),
+    }
+}
+
+/// What to say when the time to follow move `id` of `app` is up. Only a status that showed it in
+/// progress, `moving`, lets it say that the move has not ended.
+fn out_of_time(app: &str, id: u64, moving: bool) -> String {
+    let seconds = FOLLOW_FOR.as_secs();
+    if moving {
+        format!("move {id} of {app} has not ended after {seconds} seconds; see bi mainframe status")
+    } else {
+        format!(
+            "could not confirm the outcome of move {id} of {app} within {seconds} seconds; see bi mainframe status"
+        )
     }
 }
 
@@ -125,9 +147,31 @@ fn plain(failure: MoveFailure) -> &'static str {
         MoveFailure::Busy => "it did not become idle in time",
         MoveFailure::HoldsHandles => "it holds resources that cannot be carried",
         MoveFailure::Full => "its memory is at its limit",
-        MoveFailure::NotMovable => "its code cannot be captured",
+        MoveFailure::NotMovable => "it cannot be captured, or the target cannot run it",
         MoveFailure::TargetFailed => "the target machine failed",
         MoveFailure::TimedOut => "the move took too long",
         MoveFailure::Superseded => "the app was deployed again or a machine went down",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::out_of_time;
+
+    #[test]
+    fn only_a_move_seen_in_progress_is_said_not_to_have_ended() {
+        let unknown = out_of_time("counter", 3, false);
+        assert!(
+            unknown.starts_with("could not confirm the outcome of move 3 of counter"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("has not ended"), "{unknown}");
+        assert!(unknown.ends_with("see bi mainframe status"), "{unknown}");
+
+        let seen = out_of_time("counter", 3, true);
+        assert!(
+            seen.starts_with("move 3 of counter has not ended"),
+            "{seen}"
+        );
     }
 }

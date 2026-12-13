@@ -65,6 +65,8 @@ message LastMoveStatus {
   // Seconds since the Unix epoch.
   uint64 at = 4;
   MoveEnd end = 5;
+  // When the move began, in seconds since the Unix epoch.
+  uint64 started_at = 6;
 }
 
 // How much of the storage budget for apps the components use, in bytes.

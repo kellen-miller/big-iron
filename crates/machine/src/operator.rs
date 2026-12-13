@@ -7,9 +7,10 @@
 //! A request converts with the `From` impls of `big_iron_mainframe` and is then checked here:
 //! one that does not convert or breaks a rule is refused with `InvalidArgument`, a decommission of
 //! a machine no one has is `NotFound`, and a machine that reaches no leader answers
-//! `Unavailable`. `Move` is answered only once this machine's own state shows the move's begin,
-//! so that a status read from it afterwards does too. Requests carry components and answers carry
-//! join codes, so no message is ever formatted or logged.
+//! `Unavailable`. `Move` is answered as begun only once this machine's own state shows the move's
+//! begin, so that a status read from it afterwards does too. It names only a move it began
+//! itself, and answers `Unavailable` when it cannot tell whether it began one. Requests carry
+//! components and answers carry join codes, so no message is ever formatted or logged.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -233,14 +234,23 @@ impl OperatorService for Operations {
     }
 
     /// Begins moving an app's unit to the one machine that is up with the name given. The move
-    /// takes the id this machine's state says is next. Whether the proposal is applied or
-    /// rejected as stale, the leader's state then holds a move under that id, and the answer
-    /// waits until this machine's state does too. A stale rejection of a move that this state
-    /// shows under that id, of this app to this machine, answers a proposal that was made again
-    /// after it had been committed, as one whose relayed answer was lost is: the move has begun.
-    /// Otherwise another move took the id, and it tries again, at most [`MOVE_ATTEMPTS`] times
-    /// in all. The answer is the outcome and, when applied, the move's id: the unit moves after
-    /// the answer, by the machine that has it.
+    /// takes the id this machine's state says is next, which may lag behind the leader's. The
+    /// proposal is then applied, or rejected as stale because the id is used; either way the
+    /// leader's state has a move begun under that id, and the answer waits until this machine's
+    /// state does too.
+    ///
+    /// A stale rejection does not say whose move has the id: a proposal that had been committed
+    /// is refused the same way when it is made again, as after its answer was lost. So
+    /// [`began_here`] reads the state's record of the id:
+    ///
+    /// - It is of this proposal: the move has begun.
+    /// - It is of another: it tries again with the next id, at most [`MOVE_ATTEMPTS`] times in
+    ///   all.
+    /// - There is none, as after a deploy of the app or a later move of it: the move may have
+    ///   begun, which is what the answer says, and nothing more is proposed.
+    ///
+    /// The answer is the outcome and, when applied, the move's id: the unit moves after the
+    /// answer, by the machine that has it.
     async fn r#move<'a>(
         &'a self,
         _ctx: RequestContext,
@@ -257,27 +267,33 @@ impl OperatorService for Operations {
         };
         let mut begun = None;
         for _ in 0..MOVE_ATTEMPTS {
-            let id = states.borrow_and_update().next_move_id();
+            let proposal = Proposal {
+                id: states.borrow_and_update().next_move_id(),
+                app: &app,
+                to,
+                started_at: unix_now(),
+            };
             let begin = Command::Move(MoveCommand::Begin {
-                id,
+                id: proposal.id,
                 app: app.clone(),
                 to,
-                now: unix_now(),
+                now: proposal.started_at,
             });
             outcome = self
                 .consensus
                 .propose_through_leader(begin)
                 .await
                 .map_err(|error| ConnectError::unavailable(error.to_string()))?;
-            let stale = match &outcome {
-                Outcome::Applied => false,
-                Outcome::Rejected { reason } if reason.starts_with(STALE_MOVE_ID) => true,
+            match &outcome {
+                Outcome::Applied => {}
+                Outcome::Rejected { reason } if reason.starts_with(STALE_MOVE_ID) => {}
                 Outcome::Rejected { .. } => break,
-            };
-            let state = shows_begin(&mut states, &app, id).await?;
-            if !stale || began(&state, &app, id, to) {
+            }
+
+            let state = shows_begin(&mut states, &app, proposal.id).await?;
+            if outcome == Outcome::Applied || began_here(&state, &proposal)? {
                 outcome = Outcome::Applied;
-                begun = Some(id);
+                begun = Some(proposal.id);
                 break;
             }
         }
@@ -288,6 +304,15 @@ impl OperatorService for Operations {
             ..Default::default()
         })
     }
+}
+
+/// A move an endpoint proposes to begin: what it chose for it.
+struct Proposal<'a> {
+    id: u64,
+    app: &'a AppName,
+    to: NodeId,
+    /// This machine's clock as it proposed, which the state keeps as the move's start.
+    started_at: u64,
 }
 
 /// This machine's state once it shows that move `id` has begun, waiting for that at most
@@ -307,14 +332,53 @@ async fn shows_begin(
     }
 }
 
-/// Whether `state` shows move `id` to be a move of `app` to `to`, in progress or ended.
-fn began(state: &State, app: &AppName, id: u64, to: NodeId) -> bool {
-    state
+/// Whether the move `state` has under the id of `proposal` is the one proposed. `state` must show
+/// the id as begun.
+///
+/// A record of the id, of a move in progress or ended, is the proposal's when app, target and
+/// start time all agree. The endpoint chooses the start time when it proposes, and the state
+/// keeps it with the move and with its end, so it tells apart proposals that agree on the rest.
+/// Start times are whole seconds: two endpoints asked for the same move of the same app to the
+/// same target within one second of their clocks cannot be told apart, and both are answered with
+/// the one move that began, which is what both operators asked for.
+///
+/// A record that differs, or one of the id under another app, is someone else's. With no record
+/// of the id at all, a deploy cleared it or a later move of the app replaced it, and nothing can
+/// tell whose it was.
+///
+/// # Errors
+///
+/// `Unavailable`, saying that the move may have begun, when the state keeps no record of the id.
+fn began_here(state: &State, proposal: &Proposal<'_>) -> Result<bool, ConnectError> {
+    let Proposal {
+        id,
+        app,
+        to,
+        started_at,
+    } = *proposal;
+    let in_progress = state
         .moving(app)
-        .is_some_and(|moving| moving.id == id && moving.to == to)
-        || state
-            .last_move(app)
-            .is_some_and(|last| last.id == id && last.to == to)
+        .filter(|moving| moving.id == id)
+        .map(|moving| (moving.to, moving.started_at));
+    let ended = state
+        .last_move(app)
+        .filter(|last| last.id == id)
+        .map(|last| (last.to, last.started_at));
+    if let Some(recorded) = in_progress.or(ended) {
+        return Ok(recorded == (to, started_at));
+    }
+
+    let another_apps = state.apps().any(|(other, _)| {
+        state.moving(other).is_some_and(|moving| moving.id == id)
+            || state.last_move(other).is_some_and(|last| last.id == id)
+    });
+    if another_apps {
+        return Ok(false);
+    }
+
+    Err(ConnectError::unavailable(format!(
+        "move {id} of {app} may have begun: the state keeps no record that tells"
+    )))
 }
 
 /// The node of the one machine named `name` that is up. A machine started again joins under a new

@@ -170,7 +170,8 @@ message BeginMoveCommand {
 message CompleteMoveCommand {
   string app = 1;
   uint64 id = 2;
-  // How long the unit answered no request while it moved, in milliseconds.
+  // From the start of the capture to the target's acknowledgement of the snapshot, in
+  // milliseconds.
   uint32 frozen_millis = 3;
   // Seconds since the Unix epoch, read by the machine that proposes the command.
   uint64 now = 4;
@@ -213,7 +214,8 @@ message MoveEnd {
 }
 
 message MoveCompleted {
-  // How long the unit answered no request while it moved, in milliseconds.
+  // From the start of the capture to the target's acknowledgement of the snapshot, in
+  // milliseconds.
   uint32 frozen_millis = 1;
 }
 
@@ -301,7 +303,8 @@ message MoveEntry {
   uint64 started_at = 4;
 }
 
-// The last move of one app, for people to read: one entry of the state's last moves.
+// The last move of one app, for people to read and for a machine to recognize a move it began:
+// one entry of the state's last moves.
 message LastMoveEntry {
   string app = 1;
   uint64 id = 2;
@@ -310,6 +313,8 @@ message LastMoveEntry {
   // Seconds since the Unix epoch.
   uint64 at = 5;
   MoveEnd end = 6;
+  // When the move began, in seconds since the Unix epoch.
+  uint64 started_at = 7;
 }
 
 // The replicated state, and the content of a snapshot. Every repeated field is in strictly

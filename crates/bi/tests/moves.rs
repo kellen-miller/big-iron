@@ -16,6 +16,7 @@ mod formation;
 mod guests;
 mod held;
 mod interrupted;
+mod kept_busy;
 mod machine_identity;
 mod moving;
 mod relay;
@@ -39,6 +40,7 @@ use formation::{TestResult, form, hello_component, wait_status};
 use guests::guests;
 use held::{Held, in_the_unit};
 use hyper::{Request, StatusCode};
+use kept_busy::KeptBusy;
 use machine_identity::machine_tls;
 use moving::{Counting, counted_by};
 use tokio::task::JoinHandle;
@@ -61,6 +63,9 @@ const CAP_PAGES: usize = 1024;
 /// How many snapshots no move asked for are on their way at once, and how large each is.
 const UNASKED: usize = 8;
 const UNASKED_BYTES: usize = 8 * 1024 * 1024;
+/// How much longer a move among those may take than one undisturbed: half of what waiting behind
+/// all of them would add.
+const QUEUED_MILLIS: u32 = 8_000;
 
 /// The counter app on three machines.
 async fn counting(test: &str) -> TestResult<Counting> {
@@ -90,12 +95,18 @@ async fn count_through(entrance: SocketAddr, counts: std::ops::RangeInclusive<u3
     Ok(())
 }
 
-/// Moves the app to `target` while a request the caller holds is in its unit, so that the capture
-/// gives up and the move ends `Busy`.
-async fn busy_move(counting: &Counting, target: &str) -> TestResult {
+/// Moves the app to `target` while requests keep its unit busy, beginning with `held`, which the
+/// unit reached at `entrance` has, so that the capture gives up and the move ends `Busy`.
+async fn busy_move(
+    counting: &Counting,
+    target: &str,
+    entrance: SocketAddr,
+    held: Held,
+) -> TestResult<KeptBusy> {
     let id = counting.begin(target).await?;
-    assert_aborted(&counting.ended(id).await?, MoveFailure::Busy);
-    Ok(())
+    let (last, kept) = KeptBusy::through(counting, entrance, id, held).await?;
+    assert_aborted(&last, MoveFailure::Busy);
+    Ok(kept)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -228,15 +239,15 @@ async fn a_unit_moves_there_and_back_with_its_count() -> TestResult {
     Ok(())
 }
 
-/// The counter app after a move of it was given up for a held request, which is still in its
-/// unit, while callers asked all along.
+/// The counter app after a move of it was given up for held requests, some still in its unit,
+/// while callers asked all along.
 struct GivenUp {
     counting: Counting,
     source: String,
     target: String,
-    /// Where the held request and the callers' requests enter.
+    /// Where the held requests and the callers' requests enter.
     entrance: SocketAddr,
-    held: Held,
+    kept: KeptBusy,
     callers: Callers,
 }
 
@@ -247,13 +258,13 @@ async fn given_up(test: &str) -> TestResult<GivenUp> {
     let entrance = counting.entrance(&third)?;
     let held = Held::start(entrance).await?;
     let callers = Callers::start(entrance, "/slow?ms=100", 2);
-    busy_move(&counting, &target).await?;
+    let kept = busy_move(&counting, &target, entrance, held).await?;
     Ok(GivenUp {
         counting,
         source,
         target,
         entrance,
-        held,
+        kept,
         callers,
     })
 }
@@ -264,12 +275,12 @@ async fn a_unit_busy_longer_than_the_patience_stays_and_nothing_fails() -> TestR
     let GivenUp {
         counting,
         source,
-        held,
+        kept,
         callers,
         ..
     } = given_up("moves-busy").await?;
     let (mut replies, longest) = callers.finish_timed().await?;
-    replies.push(held.release().await?);
+    replies.extend(kept.release().await?);
     assert_eq!(unbroken(&replies, 1)?, std::slice::from_ref(&source));
     println!("the longest wait through an aborted move was {longest:?}");
     assert!(longest > Duration::from_secs(5), "{longest:?}");
@@ -281,18 +292,18 @@ async fn a_unit_busy_longer_than_the_patience_stays_and_nothing_fails() -> TestR
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_begun_as_soon_as_a_busy_one_ends_takes_its_own_capture() -> TestResult {
-    // The second move begins while the request that held up the first one's capture is still in
+    // The second move begins while requests that held up the first one's capture are still in
     // flight. It takes a capture of its own, and does not ride on a freeze left by the first.
     let GivenUp {
         counting,
         source,
         target,
         entrance,
-        held,
+        kept,
         callers,
     } = given_up("moves-busy-again").await?;
     let second = counting.begin(&target).await?;
-    let mut answered = vec![held.release().await?];
+    let mut answered = kept.release().await?;
     completed(&counting.ended(second).await?)?;
 
     // Every count answered, before, during and after both moves, is in the state that serves.
@@ -314,12 +325,14 @@ async fn an_aborted_move_leaves_nothing_held_and_the_next_one_carries_the_curren
     count_through(entrance, 1..=2).await?;
 
     let held = Held::start(entrance).await?;
-    busy_move(&counting, &target).await?;
-    assert_eq!(held.release().await?.body, counted(3));
-    count_through(entrance, 4..=4).await?;
+    let kept = busy_move(&counting, &target, entrance, held).await?;
+    let answered = kept.release().await?;
+    unbroken(&answered, 3)?;
+    let next = 3 + u32::try_from(answered.len())?;
+    count_through(entrance, next..=next).await?;
 
     completed(&counting.moved_to(&target).await?)?;
-    counted_by(entrance, 5, &target).await?;
+    counted_by(entrance, next + 1, &target).await?;
     counting.stop_all().await;
     Ok(())
 }
@@ -460,8 +473,10 @@ async fn a_late_snapshot_is_refused_and_the_target_serves_the_later_moves_state(
     impostor
         .is_refused(first, ErrorCode::PermissionDenied)
         .await?;
-    assert_aborted(&counting.ended(first).await?, MoveFailure::Busy);
-    assert_eq!(held.release().await?.body, counted(3));
+    let (last, kept) = KeptBusy::through(&counting, entrance, first, held).await?;
+    assert_aborted(&last, MoveFailure::Busy);
+    let answered = kept.release().await?;
+    unbroken(&answered, 3)?;
 
     // It is over: a snapshot for it is refused, while the next move to the same target is in
     // progress and after it completed.
@@ -477,7 +492,8 @@ async fn a_late_snapshot_is_refused_and_the_target_serves_the_later_moves_state(
         .is_refused(first, ErrorCode::FailedPrecondition)
         .await?;
 
-    counted_by(entrance, 4, &target).await?;
+    let next = 3 + u32::try_from(answered.len())?;
+    counted_by(entrance, next, &target).await?;
     counting.stop_all().await;
     Ok(())
 }
@@ -491,9 +507,15 @@ async fn snapshots_for_a_move_that_is_not_in_progress_hold_up_no_restore() -> Te
     let impostor = Arc::new(Impostor::against(&counting, &target).await?);
     count_through(entrance, 1..=2).await?;
 
+    // How long this host takes to move the unit, compiling it included, with nothing else calling
+    // the target.
+    let undisturbed = completed(&counting.moved_to(&target).await?)?;
+    completed(&counting.moved_to(&source).await?)?;
+
     // Large snapshots for a move no state has begun: each is refused once the target has waited
     // its 2 s for the state to show the move. Were they to wait with the restore lock, the real
-    // snapshot would queue behind all of them.
+    // snapshot would queue behind all of them, 2 s each: about 16 s more than the same move takes
+    // undisturbed. Refused without the lock, they add only the load of carrying their bytes.
     let stop = Arc::new(AtomicBool::new(false));
     let unasked: Vec<JoinHandle<TestResult>> = (0..UNASKED)
         .map(|_| {
@@ -515,7 +537,11 @@ async fn snapshots_for_a_move_that_is_not_in_progress_hold_up_no_restore() -> Te
     let last = counting.moved_to(&target).await?;
     stop.store(true, Ordering::SeqCst);
     let frozen_millis = completed(&last)?;
-    assert!(frozen_millis < 10_000, "{last:?}");
+    println!("frozen for {undisturbed} ms undisturbed, {frozen_millis} ms among refused calls");
+    assert!(
+        frozen_millis < undisturbed + QUEUED_MILLIS,
+        "{undisturbed} ms undisturbed, then {last:?}"
+    );
     for calls in unasked {
         calls.await??;
     }

@@ -164,9 +164,13 @@ fn a_move_that_contradicts_the_state_is_refused() {
         corrupt("MoveEntry.app", |s| rename(&mut s.moves, "api", "ghost")),
         corrupt("MoveEntry.app", |s| rename(&mut s.moves, "api", "idle")),
         corrupt("MoveEntry.id", |s| moving(s).id = 0),
+        // Begun, but not the last: the id of the move of `web`.
+        corrupt("MoveEntry.id", |s| moving(s).id = 1),
         corrupt("MoveEntry.id", |s| moving(s).id = 3),
         corrupt("MoveEntry.to", |s| moving(s).to = NOBODY),
         corrupt("MoveEntry.to", |s| moving(s).to = GONE),
+        // The machine `api` is placed on.
+        corrupt("MoveEntry.to", |s| moving(s).to = FOUNDER),
         corrupt("State.moves", |s| {
             let second = *moving(s);
             s.moves.insert(name("web"), second);
@@ -200,11 +204,12 @@ fn counters_at_their_largest_value_reject_what_needs_another() {
     let mut full = consistent();
     full.last_move_id = u64::MAX;
     full.last_incarnation = u64::MAX;
+    moving(&mut full).id = u64::MAX;
     let mut state = read_back(&full).expect("state");
 
     assert_eq!(state.next_move_id(), u64::MAX);
     for command in [
-        complete("api", 2),
+        complete("api", u64::MAX),
         deploy("web", 8080, b"new wasm"),
         place("idle", FOUNDER),
     ] {

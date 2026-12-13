@@ -644,6 +644,10 @@ pub struct LastMoveStatus {
     pub at: u64,
     /// Field 5: `end`
     pub end: ::buffa::MessageField<MoveEnd, ::buffa::Inline<MoveEnd>>,
+    /// When the move began, in seconds since the Unix epoch.
+    ///
+    /// Field 6: `started_at`
+    pub started_at: u64,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -655,6 +659,7 @@ impl ::core::fmt::Debug for LastMoveStatus {
             .field("to", &self.to)
             .field("at", &self.at)
             .field("end", &self.end)
+            .field("started_at", &self.started_at)
             .finish()
     }
 }
@@ -705,6 +710,9 @@ impl ::buffa::Message for LastMoveStatus {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.started_at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.started_at) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -734,6 +742,9 @@ impl ::buffa::Message for LastMoveStatus {
                 buf,
             );
             self.end.write_to(__cache, buf);
+        }
+        if self.started_at != 0u64 {
+            ::buffa::types::put_uint64_field(6u32, self.started_at, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -787,6 +798,13 @@ impl ::buffa::Message for LastMoveStatus {
                     ctx,
                 )?;
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.started_at = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -800,6 +818,7 @@ impl ::buffa::Message for LastMoveStatus {
         self.to.clear();
         self.at = 0u64;
         self.end = ::buffa::MessageField::none();
+        self.started_at = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }

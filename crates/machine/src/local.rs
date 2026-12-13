@@ -432,8 +432,11 @@ impl Reconciler {
     /// Does what the rule decided to `app`'s units.
     async fn carry_out(&mut self, state: &State, app: &AppName, decision: Decision) {
         // Dropping the held unit stops it.
-        if decision.drop_held {
-            self.held.remove(app);
+        if decision.drop_held
+            && let Some(Holding { held, unit }) = self.held.remove(app)
+        {
+            let move_id = held.move_id;
+            tracing::info!(%app, move_id, unit = %unit.id(), "dropped the unit held for a move");
         }
 
         match decision.step {
