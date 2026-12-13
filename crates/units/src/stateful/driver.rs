@@ -14,7 +14,7 @@ use std::time::SystemTime;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use wasmtime::AsContextMut;
 use wasmtime::component::{Accessor, ResourceTableError, TaskGroupHook, TaskGroupId};
 use wasmtime_wasi_http::WasiHttpView;
@@ -95,8 +95,8 @@ pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
             })
             .await;
 
-        let order = match ended {
-            Ok(Ok(Some(order))) => order,
+        let (order, alone) = match ended {
+            Ok(Ok(Some(taken))) => taken,
             Ok(Ok(None)) => break Ok(()),
             // The guest trapped, or can serve no more.
             Ok(Err(error)) | Err(error) => break Err(error),
@@ -108,8 +108,10 @@ pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
                 "the unit restarted before it was captured".to_owned(),
             ))
         };
-        // A caller that has gone has nothing to be told.
+        // A caller that has gone has nothing to be told. Another capture on the machine may run
+        // only once this one has ended.
         drop(order.reply.send(captured));
+        drop(alone);
     };
 
     let (reason, detail) = match ended {
@@ -135,8 +137,9 @@ pub(crate) async fn drive(unit: Arc<Unit>, started: Started) -> Restart {
 
 /// Runs the requests of `queue` in the store, and marks a request's guest task over when the
 /// store's hook reports its exit, until an order to capture finds the store idle; returns that
-/// order. An order whose deadline passes first is answered [`CaptureError::Busy`], and serving
-/// goes on. Fails when the instance can take no further request.
+/// order, with the machine's capture permit it took. An order whose deadline passes first is
+/// answered [`CaptureError::Busy`], and serving goes on. Fails when the instance can take no
+/// further request.
 async fn serve_until_idle_capture(
     accessor: &Accessor<UnitState>,
     proxy: &Proxy,
@@ -144,30 +147,31 @@ async fn serve_until_idle_capture(
     queue: &mut mpsc::UnboundedReceiver<Work>,
     starting: &Mutex<Option<u64>>,
     exits: &mut mpsc::UnboundedReceiver<u64>,
-) -> wasmtime::Result<Option<CaptureOrder>> {
+) -> wasmtime::Result<Option<(CaptureOrder, OwnedSemaphorePermit)>> {
     let mut serving = FuturesUnordered::new();
     loop {
         tokio::select! {
             Some(work) = queue.recv() => match work {
-                Work::Serve(job) => {
-                    // A request failed while it waited, by a restart, is not run.
-                    if unit.in_flight(job.id) {
-                        serving.push(serve(accessor, proxy, unit, starting, job));
-                    }
-                }
+                // A request failed while it waited, by a restart, or past its deadline is not run.
+                Work::Serve(job) => if unit.take(job.id) {
+                    serving.push(serve(accessor, proxy, unit, starting, job));
+                },
                 // The caller holds every turn, so every request has left flight: the `serving`
                 // futures have finished, and nothing a request started is left. A guest task
                 // the store still runs is waited for, within the caller's patience. A caller
                 // that gives up hands its turns back, so the wait ends then too, for the
-                // requests that take them.
+                // requests that take them. An order whose caller gave up before this took its
+                // permit is not carried out.
                 Work::Capture(mut order) => {
+                    let claimed = order.alone.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let Some(alone) = claimed else { continue };
                     let idle = std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx));
                     let waited = tokio::select! {
                         () = order.reply.closed() => continue,
                         waited = tokio::time::timeout_at(order.deadline, idle) => waited,
                     };
                     if waited.is_ok() {
-                        return Ok(Some(order));
+                        return Ok(Some((order, alone)));
                     }
 
                     drop(order.reply.send(Err(CaptureError::Busy)));
@@ -220,8 +224,7 @@ async fn serve(
             Ok(_) => receiver
                 .await
                 .map_err(|_| UnitError::Abandoned)
-                .and_then(|reply| reply.map_err(|error| UnitError::Failed(format!("{error:#}"))))
-                .and_then(|response| unit.attach(id, response)),
+                .and_then(|reply| reply.map_err(|error| UnitError::Failed(format!("{error:#}")))),
             Err(error) => Err(UnitError::Host(format!("{error:#}"))),
         },
         Err(error) if matches!(error.downcast_ref(), Some(ResourceTableError::Full)) => {
@@ -234,7 +237,7 @@ async fn serve(
         }),
     };
     // A caller that has gone drops the answer, and with it the body's hold.
-    drop(respond.send(answer));
+    drop(respond.send(unit.attach(id, answer)));
     unit.update(id, |request| {
         request.answering = false;
         // A request whose task never started has none to wait for.

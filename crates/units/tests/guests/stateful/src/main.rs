@@ -31,6 +31,7 @@ static HOARD: Mutex<Vec<Fields>> = Mutex::new(Vec::new());
 /// - `/spin` computes forever without a pause.
 /// - `/compute?ms=N` computes for N ms without a pause, then counts.
 /// - `/late?ms=N` counts after N ms, whether or not its caller is still there.
+/// - `/fail?ms=N` answers with a `wasi:http` error after N ms.
 /// - `/after?ms=N` answers at once, and counts N ms later, after its body has ended.
 /// - `/linger` answers at once, and its task never ends.
 /// - `/big?mib=N` answers at once with a body of N MiB, written in chunks as its reader takes them.
@@ -61,7 +62,7 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
             count()
         }
 
-        "/trap" | "/hang" | "/late" => waiting(uri).await,
+        "/trap" | "/hang" | "/late" | "/fail" => waiting(uri).await?,
         "/after" | "/linger" => working_on(uri),
         "/grow" | "/pin" | "/usepin" => holding(uri)?,
         "/pad" | "/hoard" | "/streams" | "/try-grow" => taking(uri)?,
@@ -71,8 +72,8 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
 }
 
 /// The routes that wait on a timer.
-async fn waiting(uri: &Uri) -> String {
-    match uri.path() {
+async fn waiting(uri: &Uri) -> Result<String, Error> {
+    let answer = match uri.path() {
         "/trap" => {
             task::sleep(Duration::from_millis(number(uri, "ms"))).await;
             panic!("the guest crashes on purpose");
@@ -84,11 +85,17 @@ async fn waiting(uri: &Uri) -> String {
             count()
         }
 
+        "/fail" => {
+            task::sleep(Duration::from_millis(number(uri, "ms"))).await;
+            return Err(Error::msg("the guest fails on purpose"));
+        }
+
         _ => {
             task::sleep(Duration::from_millis(number(uri, "ms"))).await;
             count()
         }
-    }
+    };
+    Ok(answer)
 }
 
 /// The routes that go on working after they have answered. The work is spawned into the request's

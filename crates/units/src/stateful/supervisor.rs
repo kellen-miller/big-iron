@@ -1,5 +1,5 @@
 //! The supervisor: the task that enforces a stateful unit's deadlines from outside the store loop
-//! and starts a fresh instance when the old one dies or is stuck.
+//! and starts a fresh instance when the old one dies or is stuck, enforcing them meanwhile too.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -28,12 +28,7 @@ pub(crate) async fn supervise(unit: Arc<Unit>, mut driver: JoinHandle<Restart>) 
                 let Some(next) = unit.restart(restart, error).await else { return };
                 driver = next;
             }
-            () = async {
-                match check {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            () = check => {
                 if unit.enforce(Instant::now()) {
                     let Some(next) = replace_stuck(&unit, driver).await else { return };
                     driver = next;
@@ -43,6 +38,8 @@ pub(crate) async fn supervise(unit: Arc<Unit>, mut driver: JoinHandle<Restart>) 
             _ = unit.gone.acquire(), if !closing => closing = true,
         }
 
+        // The unit was seen gone before the requests are looked at, as in `Unit::restart`, which
+        // says why: a request that registers after this look sees the unit gone itself.
         if closing && unit.requests().by_id.is_empty() {
             driver.abort();
             return;

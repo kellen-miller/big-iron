@@ -1,7 +1,7 @@
 //! A stateful unit with a request that waits forever, or computes forever, cannot cancel it, nor
 //! work its guest goes on with after answering. The caller is failed at the deadline, and the
 //! unit is restarted a grace period later. A response body nobody reads is not such a request:
-//! the unit ends it itself at the deadline. These tests
+//! the unit ends it itself at the deadline. Nor is a turn that was never used. These tests
 //! wait for real: the timers they exercise are the ones a paused test clock would fake.
 
 mod guests;
@@ -21,6 +21,7 @@ const SPINS: &str = "spins";
 const BIG: &str = "big";
 const LINGERS: &str = "lingers";
 const LATE: &str = "late";
+const IDLE: &str = "idle";
 const MIB: usize = 1024 * 1024;
 
 /// Sends `path` to `app`, which never answers, and returns how it ended and when.
@@ -121,33 +122,75 @@ async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_guest_that_answers_after_the_deadline_has_no_body_attached() {
+async fn a_guest_that_answers_or_fails_after_the_deadline_is_not_heard() {
     let units = Units::start().unwrap();
     let late_unit = install(&units, LATE, &component("stateful")).await.unwrap();
-    let late = format!(
-        "/late?ms={}",
-        (UNIT_DEADLINE + Duration::from_secs(1)).as_millis()
-    );
+    let after = (UNIT_DEADLINE + Duration::from_secs(1)).as_millis();
 
-    // The request reaches the guest, and then its caller looks away until the guest has
-    // answered, after the deadline.
-    let handling = units.admit(LATE).await.unwrap().handle(get(&late));
-    tokio::pin!(handling);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut handling)
-            .await
-            .is_err()
-    );
+    // Each request reaches the guest, and then its caller looks away until the guest has
+    // answered, after the deadline: with a response, or with an error.
+    let mut handling = Vec::new();
+    for path in [format!("/late?ms={after}"), format!("/fail?ms={after}")] {
+        let mut handled = Box::pin(units.admit(LATE).await.unwrap().handle(get(&path)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut handled)
+                .await
+                .is_err()
+        );
+        handling.push(handled);
+    }
+
     tokio::time::sleep(UNIT_DEADLINE + Duration::from_secs(3)).await;
 
-    // While the caller still looks away, no body keeps the request in flight: every turn is free
+    // While the callers still look away, no body keeps a request in flight: every turn is free
     // well before the grace period ends.
     units
         .capture(late_unit, Duration::from_secs(1))
         .await
         .unwrap();
     units.resume(late_unit).await.unwrap();
-    assert_eq!(handling.await.map(|_| ()), Err(UnitError::DeadlineExceeded));
+    // Both the deadline and the guest's answer have come by now, and the deadline came first.
+    for handled in handling {
+        assert_eq!(handled.await.map(|_| ()), Err(UnitError::DeadlineExceeded));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turns_never_used_are_failed_at_their_deadline_and_restart_nothing() {
+    let units = Units::start().unwrap();
+    install(&units, IDLE, &component("stateful")).await.unwrap();
+    let mut restarts = units.restarts();
+    assert_eq!(ask(&units, IDLE).await, "counter=1\n");
+
+    // Every turn is given and none is used, so the driver has no job of any.
+    let started = Instant::now();
+    let mut unused = Vec::new();
+    for _ in 0..STATEFUL_TURNS {
+        unused.push(units.admit(IDLE).await.unwrap());
+    }
+
+    // A request that waits for a turn from 20 s on gets one at the deadline of the unused turns,
+    // 30 s; turns kept past it would leave it waiting until its admission limit, at 45 s.
+    tokio::time::sleep(UNIT_DEADLINE - Duration::from_secs(10)).await;
+    let turn = units.admit(IDLE).await.unwrap();
+    let freed = started.elapsed();
+    assert!(
+        (30..=35).contains(&freed.as_secs()),
+        "a turn came after {freed:?}"
+    );
+    let response = turn.handle(get("/")).await.unwrap();
+    assert_eq!(text(response.into_body()).await, "counter=2\n");
+
+    // Ten seconds past the grace period, at which a request in the guest would have had the
+    // unit restarted, nothing has; a turn used after its deadline fails.
+    tokio::time::sleep_until(started + UNIT_DEADLINE + STUCK_GRACE + Duration::from_secs(10)).await;
+    assert!(
+        restarts.try_recv().is_err(),
+        "the unit was restarted for turns it never had work of"
+    );
+    let late = unused.pop().unwrap().handle(get("/")).await.map(|_| ());
+    assert_eq!(late, Err(UnitError::DeadlineExceeded));
+    assert_eq!(ask(&units, IDLE).await, "counter=3\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
