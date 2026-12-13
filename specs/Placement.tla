@@ -177,7 +177,8 @@ Max(x, y) == IF x >= y THEN x ELSE y
 Unfrozen(m, a) == unit[m][a] # NoUnit /\ unit[m][a].frozenFor = NoMove
 
 \* The rule by which the code admits a request (crates/machine/src/ingress.rs):
-\* m's view places a here, under the incarnation of the unit m runs.
+\* m's view places a here, under the incarnation of the unit m runs.  Serve's
+\* guard; AnswersByView states the same rule on its own.
 Admitted(m, a) ==
     /\ View(m).placement[a].node = m
     /\ View(m).placement[a].inc = unit[m][a].inc
@@ -443,7 +444,10 @@ Restart(m, a) ==
 (* Carrying a move out *)
 
 \* The source, seeing a move of a unit it runs under the placement's
-\* incarnation, freezes it for that move.
+\* incarnation, freezes it for that move.  Only a unit that is not frozen:
+\* a unit still frozen for a move that was aborted is resumed by Align
+\* before a later move can freeze it, as in the code, where a move is due
+\* only for a unit that is not frozen and a capture refuses a frozen one.
 Freeze(m, a) ==
     /\ m \in alive
     /\ LET v == View(m)
@@ -452,7 +456,7 @@ Freeze(m, a) ==
           /\ v.placement[a].node = m
           /\ u # NoUnit
           /\ u.inc = v.placement[a].inc
-          /\ u.frozenFor # v.moving[a].id
+          /\ u.frozenFor = NoMove
           /\ unit' = [unit EXCEPT ![m][a].frozenFor = v.moving[a].id]
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    held, copies, replaced, crashes, suspicions, redeploys, restarts,
@@ -720,16 +724,19 @@ Continuity ==
                /\ unit[m][a].count >= answered[a]
 
 \* With ServeByView, a machine answers for a only under the incarnation its
-\* own view places on it (Admitted).  An answer is the one step that raises
-\* a unit's count and keeps its incarnation and lineage.  A property of
-\* steps, so a configuration lists it under PROPERTIES.
+\* own view places on it.  An answer is the one step that raises a unit's
+\* count and keeps its incarnation and lineage.  The rule is stated here
+\* again rather than through Admitted, so that a Serve whose guard is
+\* weakened does not weaken the property with it.  A property of steps, so
+\* a configuration lists it under PROPERTIES.
 AnswersByView ==
     [][\A m \in Machines, a \in Apps :
           (/\ unit[m][a] # NoUnit
            /\ unit'[m][a].inc = unit[m][a].inc
            /\ unit'[m][a].lineage = unit[m][a].lineage
            /\ unit'[m][a].count > unit[m][a].count)
-              => Admitted(m, a)]_vars
+              => /\ View(m).placement[a].node = m
+                 /\ View(m).placement[a].inc = unit[m][a].inc]_vars
 
 -----------------------------------------------------------------------------
 (* Liveness *)
