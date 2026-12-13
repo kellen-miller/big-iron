@@ -237,6 +237,11 @@ pub struct Status {
     /// Sorted by name.
     pub apps: Vec<AppStatusLine>,
     pub storage: StorageStatus,
+    /// The id of the last move begun; zero before the first. A status where this is at least a
+    /// move's id was read after that move began, so it says what became of it. It is for `bi`
+    /// to follow a move by, and is not part of the JSON.
+    #[serde(skip)]
+    pub last_move_id: u64,
 }
 
 /// One app in [`Status`].
@@ -513,6 +518,7 @@ impl State {
                 used: u64::try_from(self.apps_bytes()).unwrap_or(u64::MAX),
                 budget: u64::try_from(APPS_BUDGET).unwrap_or(u64::MAX),
             },
+            last_move_id: self.last_move_id,
         }
     }
 }

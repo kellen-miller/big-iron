@@ -4,10 +4,12 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use hyper::StatusCode;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::app_reply::Reply;
 use crate::app_requests::get;
@@ -21,26 +23,44 @@ pub(crate) type Answers = Vec<TestResult<Reply>>;
 pub(crate) struct Callers {
     stop: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<Answers>>,
+    /// The longest any request has taken, in milliseconds.
+    longest: Arc<AtomicU64>,
 }
 
 impl Callers {
     /// Starts `count` callers of `path` at `entrance`.
     pub(crate) fn start(entrance: SocketAddr, path: &'static str, count: usize) -> Callers {
         let stop = Arc::new(AtomicBool::new(false));
+        let longest = Arc::new(AtomicU64::new(0));
         let tasks = (0..count)
             .map(|_| {
-                let stop = Arc::clone(&stop);
+                let (stop, longest) = (Arc::clone(&stop), Arc::clone(&longest));
                 tokio::spawn(async move {
                     let mut answers = Answers::new();
                     while !stop.load(Ordering::SeqCst) {
+                        let asked = Instant::now();
                         answers.push(get(entrance, path).await);
+                        let took = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        longest.fetch_max(took, Ordering::SeqCst);
                     }
 
                     answers
                 })
             })
             .collect();
-        Callers { stop, tasks }
+        Callers {
+            stop,
+            tasks,
+            longest,
+        }
+    }
+
+    /// Like [`Callers::finish`], with the longest any request took.
+    pub(crate) async fn finish_timed(self) -> TestResult<(Vec<Reply>, Duration)> {
+        let longest = Arc::clone(&self.longest);
+        let replies = self.finish().await?;
+        let longest = Duration::from_millis(longest.load(Ordering::SeqCst));
+        Ok((replies, longest))
     }
 
     /// Stops the callers once their requests in flight are answered, and returns every answer,

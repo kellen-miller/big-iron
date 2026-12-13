@@ -48,11 +48,7 @@ async fn ask(operator: &Operator, app: &str, machine: &str) -> Result<u64, Box<d
 
             // The request may have reached a machine, so the move may have begun: its id is not
             // known and is not guessed.
-            Err(
-                error @ (OperatorError::Unreached { .. }
-                | OperatorError::Unavailable(_)
-                | OperatorError::Answer { .. }),
-            ) => {
+            Err(OperatorError::Unconfirmed(error)) => {
                 return Err(format!(
                     "{error}; the move of {app} may have begun: see bi mainframe status"
                 )
@@ -73,8 +69,11 @@ async fn follow(
 ) -> Result<(), Box<dyn Error>> {
     let followed = Instant::now();
     loop {
-        // A status that cannot be read now is read again, until the time is up.
-        if let Ok(status) = operator.status().await {
+        // A status that cannot be read now, or that was read before the move's begin was
+        // applied, says nothing about it: it is read again, until the time is up.
+        if let Ok(status) = operator.status().await
+            && status.status.last_move_id >= id
+        {
             let line = status
                 .status
                 .apps

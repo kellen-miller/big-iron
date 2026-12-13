@@ -138,6 +138,7 @@ impl TryFrom<Status> for proto::Status {
                 .map(proto::AppStatusLine::try_from)
                 .collect::<Result<_, _>>()?,
             storage: proto::StorageStatus::from(status.storage).into(),
+            last_move_id: status.last_move_id,
             ..Default::default()
         })
     }
@@ -160,6 +161,7 @@ impl TryFrom<proto::Status> for Status {
                 .map(AppStatusLine::try_from)
                 .collect::<Result<_, _>>()?,
             storage: present("Status.storage", message.storage.into_option())?.into(),
+            last_move_id: message.last_move_id,
         })
     }
 }

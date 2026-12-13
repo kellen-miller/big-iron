@@ -1713,6 +1713,11 @@ pub struct StatusView<'a> {
     pub storage: ::buffa::MessageFieldView<
         super::super::__buffa::view::StorageStatusView<'a>,
     >,
+    /// The id of the last move begun; zero before the first. A status where this is at least a
+    /// move's id was read after that move began.
+    ///
+    /// Field 5: `last_move_id`
+    pub last_move_id: u64,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for StatusView<'a> {
@@ -1765,6 +1770,13 @@ impl<'a> ::buffa::MessageView<'a> for StatusView<'a> {
                         );
                     }
                 }
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.last_move_id = ::buffa::types::decode_uint64(&mut cur)?;
             }
             1u32 => {
                 ::buffa::encoding::check_wire_type(
@@ -1867,6 +1879,7 @@ impl<'a> ::buffa::MessageView<'a> for StatusView<'a> {
                 }
                 None => ::buffa::MessageField::none(),
             },
+            last_move_id: self.last_move_id,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -1909,6 +1922,9 @@ impl<'a> ::buffa::ViewEncode<'a> for StatusView<'a> {
             size
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
+        }
+        if self.last_move_id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.last_move_id) as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
@@ -1955,6 +1971,9 @@ impl<'a> ::buffa::ViewEncode<'a> for StatusView<'a> {
                 buf,
             );
             self.storage.write_to(__cache, buf);
+        }
+        if self.last_move_id != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.last_move_id, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2077,6 +2096,14 @@ impl StatusOwnedView {
         &self,
     ) -> &::buffa::MessageFieldView<super::super::__buffa::view::StorageStatusView<'_>> {
         &self.0.reborrow().storage
+    }
+    /// The id of the last move begun; zero before the first. A status where this is at least a
+    /// move's id was read after that move began.
+    ///
+    /// Field 5: `last_move_id`
+    #[must_use]
+    pub fn last_move_id(&self) -> u64 {
+        self.0.reborrow().last_move_id
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<StatusView<'static>>> for StatusOwnedView {

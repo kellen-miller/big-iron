@@ -14,6 +14,8 @@ pub(crate) struct Relay {
     pub(crate) address: SocketAddr,
     /// Whether connections pass.
     passing: watch::Sender<bool>,
+    /// Changes each time a new connection is closed because the relay is cut.
+    refused: watch::Sender<()>,
 }
 
 impl Relay {
@@ -22,8 +24,14 @@ impl Relay {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let address = listener.local_addr()?;
         let (passing, passes) = watch::channel(true);
+        let (refused, _) = watch::channel(());
+        let refusing = refused.clone();
         tokio::spawn(async move {
             while let Ok((mut inbound, _)) = listener.accept().await {
+                if !*passes.borrow() {
+                    refusing.send_replace(());
+                }
+
                 let mut passes = passes.clone();
                 tokio::spawn(async move {
                     // Returning closes both ends.
@@ -39,12 +47,19 @@ impl Relay {
                 });
             }
         });
-        Ok(Relay { address, passing })
+        Ok(Relay {
+            address,
+            passing,
+            refused,
+        })
     }
 
-    /// Closes every connection through the relay, and each new one at once.
-    pub(crate) fn cut(&self) {
+    /// Closes every connection through the relay, and each new one at once. The receiver returned
+    /// changes when a machine next tries to open one.
+    pub(crate) fn cut(&self) -> watch::Receiver<()> {
+        let refused = self.refused.subscribe();
         self.passing.send_replace(false);
+        refused
     }
 
     /// Lets new connections pass again.

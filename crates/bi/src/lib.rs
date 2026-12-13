@@ -89,6 +89,9 @@ pub enum OperatorError {
     },
     #[error("cannot encode {what}: {reason}")]
     Encode { what: &'static str, reason: String },
+    /// A move was asked for, and nothing says whether it began.
+    #[error("{0}; the move may have begun")]
+    Unconfirmed(Box<OperatorError>),
     #[error("{0}")]
     Identity(#[from] IdentityError),
 }
@@ -438,36 +441,68 @@ impl Operator {
     /// the unit carries it out after that; the status shows the move in progress and, later, how
     /// it ended.
     ///
+    /// Asking twice could move the unit twice, so this is sent once, to one machine: the one
+    /// [`Operator::status_from`] chooses. Unlike the other commands it goes on to no other.
+    ///
     /// # Errors
     ///
     /// Fails when no machine answers, or the mainframe refuses: an invalid app name, no machine
     /// of that name that is up, an app that is not deployed or placed, one already on that
-    /// machine, or another move in progress.
+    /// machine, or another move in progress. `Unconfirmed` when the request was sent and its
+    /// answer does not say whether the move began.
     pub async fn move_app(&self, app: &str, machine: &str) -> Result<u64, OperatorError> {
         let request = proto::MoveRequest {
             app: app.to_owned(),
             machine: machine.to_owned(),
             ..Default::default()
         };
-        let (endpoint, answer) = self
-            .command(|client, options| {
-                let request = request.clone();
-                async move {
-                    let answer = client.move_with_options(request, options).await?;
-                    Ok(answer.into_owned())
-                }
-            })
-            .await?;
+        let (chosen, _) = self.status_from().await?;
+        let one = self
+            .clients
+            .iter()
+            .find(|(endpoint, _)| *endpoint == chosen)
+            .ok_or(OperatorError::NoEndpoint)?;
+        let unconfirmed = |error| OperatorError::Unconfirmed(Box::new(error));
+        let sent = client::first_answer(std::slice::from_ref(one), |client, options| {
+            let request = request.clone();
+            async move {
+                let answer = client.move_with_options(request, options).await?;
+                Ok(answer.into_owned())
+            }
+        })
+        .await
+        .map_err(unconfirmed)?;
+        let (endpoint, answer) = match sent {
+            (endpoint, Ok(answer)) => (endpoint, answer),
+            // The codes a machine refuses a move with before it proposes anything.
+            (_, Err(refused))
+                if matches!(
+                    refused.code,
+                    ErrorCode::InvalidArgument
+                        | ErrorCode::NotFound
+                        | ErrorCode::FailedPrecondition
+                        | ErrorCode::PermissionDenied
+                ) =>
+            {
+                return Err(refusal(refused));
+            }
+
+            (_, Err(broken)) => return Err(unconfirmed(refusal(broken))),
+        };
         let proto::MoveResponse {
             outcome, move_id, ..
         } = answer;
-        applied(
-            endpoint,
-            Outcome::try_from(outcome.into_option().unwrap_or_default()),
-        )?;
-        move_id.ok_or_else(|| OperatorError::Answer {
-            endpoint,
-            reason: "an applied move has no id".to_owned(),
+        let outcome = Outcome::try_from(outcome.into_option().unwrap_or_default())
+            .map_err(|error| unconfirmed(unreadable(endpoint, error)))?;
+        if let Outcome::Rejected { reason } = outcome {
+            return Err(OperatorError::Rejected(reason));
+        }
+
+        move_id.ok_or_else(|| {
+            unconfirmed(OperatorError::Answer {
+                endpoint,
+                reason: "an applied move has no id".to_owned(),
+            })
         })
     }
 

@@ -946,6 +946,11 @@ pub struct Status {
     pub apps: ::buffa::alloc::vec::Vec<AppStatusLine>,
     /// Field 4: `storage`
     pub storage: ::buffa::MessageField<StorageStatus, ::buffa::Inline<StorageStatus>>,
+    /// The id of the last move begun; zero before the first. A status where this is at least a
+    /// move's id was read after that move began.
+    ///
+    /// Field 5: `last_move_id`
+    pub last_move_id: u64,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -956,6 +961,7 @@ impl ::core::fmt::Debug for Status {
             .field("voters", &self.voters)
             .field("apps", &self.apps)
             .field("storage", &self.storage)
+            .field("last_move_id", &self.last_move_id)
             .finish()
     }
 }
@@ -1018,6 +1024,9 @@ impl ::buffa::Message for Status {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.last_move_id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.last_move_id) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -1062,6 +1071,9 @@ impl ::buffa::Message for Status {
                 buf,
             );
             self.storage.write_to(__cache, buf);
+        }
+        if self.last_move_id != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.last_move_id, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1151,6 +1163,13 @@ impl ::buffa::Message for Status {
                     ctx,
                 )?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.last_move_id = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1163,6 +1182,7 @@ impl ::buffa::Message for Status {
         self.voters.clear();
         self.apps.clear();
         self.storage = ::buffa::MessageField::none();
+        self.last_move_id = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }

@@ -283,6 +283,13 @@ impl State {
         self.last_move_id.saturating_add(1)
     }
 
+    /// The id of the last move begun; zero before the first. A state where this is at least a
+    /// move's id has applied that move's begin.
+    #[must_use]
+    pub fn last_move_id(&self) -> u64 {
+        self.last_move_id
+    }
+
     /// The move in progress of `app`.
     #[must_use]
     pub fn moving(&self, app: &AppName) -> Option<&Move> {

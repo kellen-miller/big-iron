@@ -336,6 +336,7 @@ async fn the_status_shows_a_move_in_progress_and_the_last_move() -> TestResult {
         voters: Vec::new(),
         apps,
         storage: StorageStatus { used: 0, budget: 1 },
+        last_move_id: 4,
     };
 
     let authority = Arc::new(Authority::create()?);

@@ -9,9 +9,9 @@
 //! when the state places the app here, and drops it when the state shows the move gone. A refusal
 //! is `FailedPrecondition`.
 //!
-//! Restores are one at a time, and each has [`RESTORE_LIMIT`]. A `Receive` is checked before it
-//! waits for its turn to restore, so a call that would be refused holds up no other, and checked
-//! again when the turn comes, as the move may have ended meanwhile.
+//! Restores are one at a time, and each has [`FROZEN_LIMIT`], so the turn is always released. A
+//! `Receive` is checked before it waits for its turn to restore, so a call that would be refused
+//! holds up no other, and checked again when the turn comes, as the move may have ended meanwhile.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use connectrpc::{
 use tokio::sync::{Mutex, watch};
 
 use crate::local::Local;
+use crate::moves::FROZEN_LIMIT;
 use crate::transport::{Access, Caller, DEFAULT_MESSAGE_LIMIT, GrpcMethod};
 
 /// The largest `Receive` message: a unit at its cap of 64 MiB, its code and the header.
@@ -36,9 +37,6 @@ pub(crate) const RECEIVE_LIMIT: usize = 96 * 1024 * 1024;
 /// How long a call waits for this machine's state to show the move: the caller may have read a
 /// newer state than this machine has.
 const STATE_WAIT: Duration = Duration::from_secs(2);
-/// How long a restore may take: the target's share of the 20 s a unit may stay frozen for a move,
-/// which is what is left after the source's 8 s of patience with the requests in flight.
-const RESTORE_LIMIT: Duration = Duration::from_secs(12);
 
 /// The methods of `UnitService`, both for machines only.
 pub(crate) const METHODS: [GrpcMethod; 2] = [
@@ -196,13 +194,17 @@ impl UnitService for Handover {
             ConnectError::invalid_argument(format!("the snapshot is unreadable: {error}"))
         })?;
 
-        // A restore given up is dropped, which unloads whatever it had started.
+        // The source's limit ends a move: its call has what is left of `FROZEN_LIMIT` after the
+        // capture. When that runs out, the call's deadline here, or the reset of its stream,
+        // drops this handler and the restore with it. So the limit below only releases the lock
+        // for a call whose deadline is later. A dropped restore unloads what it had started;
+        // a compilation, on a blocking thread, cannot be stopped and finishes unused.
         let restoring = self.units.restore(&snapshot, record.component.bytes());
-        let unit = tokio::time::timeout(RESTORE_LIMIT, restoring)
+        let unit = tokio::time::timeout(FROZEN_LIMIT, restoring)
             .await
             .map_err(|_| {
                 ConnectError::deadline_exceeded(format!(
-                    "this machine did not restore {app} within {RESTORE_LIMIT:?}"
+                    "this machine did not restore {app} within {FROZEN_LIMIT:?}"
                 ))
             })?
             .map_err(|error| {

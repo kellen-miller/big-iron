@@ -83,6 +83,9 @@ message Status {
   // Sorted by name.
   repeated AppStatusLine apps = 3;
   StorageStatus storage = 4;
+  // The id of the last move begun; zero before the first. A status where this is at least a
+  // move's id was read after that move began.
+  uint64 last_move_id = 5;
 }
 
 message GetStatusRequest {}
