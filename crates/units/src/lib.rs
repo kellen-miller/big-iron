@@ -16,13 +16,15 @@
 //!
 //! What a unit may take of the machine is bounded. A guest that asks for more linear memory than
 //! it may hold ends where it asks. Starting an instance, which runs the guest's start code, has
-//! [`START_LIMIT`]. And what the host holds for a guest is limited, to some twice the memory cap
-//! of a stateful unit: 256 resources such as requests, responses and header maps, 16,384 streams,
-//! futures and waitable sets, 32 KiB in one header map and 128 KiB passed in one call. A header
-//! map refuses a write past its size with an error; every other of these limits traps the guest.
-//! A stateless unit's next request starts afresh. A stateful unit keeps what it holds across
-//! requests, so it is restarted as after any trap, with [`RestartReason::Trapped`], also when it
-//! holds so much that the next request no longer fits beside it.
+//! [`START_LIMIT`]. And what the host holds for a guest is limited, to less than two and a half
+//! times the memory cap of a stateful unit: 256 resources such as requests, responses and header
+//! maps, 16,384 streams, futures and waitable sets, 32 KiB in one header map, 128 KiB passed in
+//! one call and, in a stateful unit, the bodies of 64 requests. A header map refuses a write past
+//! its size with an error; every other of these limits traps the guest or, for the bodies, ends
+//! it when it is handed one more. A stateless unit's next request starts afresh. A stateful unit
+//! keeps what it holds across requests, so it is restarted as after any trap, with
+//! [`RestartReason::Trapped`], also when it holds so much that the next request no longer fits
+//! beside it.
 //!
 //! A request is served in two steps. [`Units::admit`] waits at most [`ADMIT_LIMIT`] for a turn and
 //! [`Turn::handle`] runs the request, which has [`UNIT_DEADLINE`] from the turn to be answered. The
@@ -72,6 +74,7 @@ use limits::{
     UNIT_ASYNC_HANDLES, UNIT_BODY_CHUNK, UNIT_CALL_BYTES, UNIT_FIELD_BYTES, UNIT_HANDLES,
     UnitLimits,
 };
+use snapshot::rewritable;
 pub use snapshot::{CaptureError, RestoreError, Snapshot, SnapshotError};
 
 /// Requests that may run in stateless units at once, across all of them.
@@ -179,7 +182,12 @@ pub struct Restart {
     pub at: SystemTime,
 }
 
-/// Which unit a call means: one of its own for every unit [`Units`] starts, never given again.
+/// The id the next unit gets: one count for the process, because [`Units::install`] takes a unit
+/// of any [`Units`].
+static NEXT_UNIT: AtomicU64 = AtomicU64::new(1);
+
+/// Which unit a call means: one of its own for every unit any [`Units`] starts, never given again
+/// in the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnitId(u64);
 
@@ -231,8 +239,6 @@ pub struct Units {
     engine: Engine,
     linker: Linker<UnitState>,
     components: Mutex<HashMap<String, Arc<Loaded>>>,
-    /// The id the next unit gets.
-    next_id: AtomicU64,
     /// The places of stateless units.
     places: Arc<Semaphore>,
     /// One permit, which a capture of a stateful unit holds while Wizer runs for it.
@@ -379,7 +385,6 @@ impl Units {
             engine,
             linker,
             components: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
             places: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
             capturing: Arc::new(Semaphore::new(1)),
             ticks,
@@ -403,7 +408,7 @@ impl Units {
     pub async fn load(&self, component: &[u8]) -> Result<Unit, UnitError> {
         let digest: [u8; 32] = Sha256::digest(component).into();
         let deployed: Arc<[u8]> = Arc::from(component);
-        let compiled = compile_blocking(&self.engine, &self.linker, &deployed).await?;
+        let compiled = compile_blocking(&self.engine, &self.linker, &deployed, &deployed).await?;
         self.start_unit(digest, deployed, compiled, false).await
     }
 
@@ -435,7 +440,7 @@ impl Units {
         compiled: Compiled,
         restoring: bool,
     ) -> Result<Unit, UnitError> {
-        let id = UnitId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = UnitId(NEXT_UNIT.fetch_add(1, Ordering::Relaxed));
         let gone = Arc::new(Semaphore::new(0));
         let (kind, started) = match compiled {
             Compiled::Stateless(pre) => {
@@ -632,15 +637,19 @@ impl Turn {
 }
 
 /// Compiles `bytes` on a blocking thread, never on an async worker: it takes seconds of CPU.
+/// `deployed` is the component the unit was deployed from, which is `bytes` except for a unit
+/// restored from a snapshot.
 async fn compile_blocking(
     engine: &Engine,
     linker: &Linker<UnitState>,
     bytes: &Arc<[u8]>,
+    deployed: &Arc<[u8]>,
 ) -> Result<Compiled, UnitError> {
     let engine = engine.clone();
     let linker = linker.clone();
     let bytes = Arc::clone(bytes);
-    tokio::task::spawn_blocking(move || compile(&engine, &linker, &bytes))
+    let deployed = Arc::clone(deployed);
+    tokio::task::spawn_blocking(move || compile(&engine, &linker, &bytes, &deployed))
         .await
         .map_err(|error| UnitError::Host(format!("the compiling thread failed: {error}")))?
 }
@@ -651,18 +660,24 @@ async fn compile_blocking(
 /// that adds accessors for every memory and mutable global, at a cost of 3 to 4 % in speed. So
 /// the instrumented component is compiled and run. If Wizer refuses it, or what it makes does not
 /// compile, the original is compiled and run instead and the unit is not movable, for the reason
-/// Wizer gave. A stateless unit keeps no state to capture, and runs the original.
+/// Wizer gave. A capture rewrites `deployed`, so a component Wizer could rewrite only into one
+/// that cannot be restored is not movable either. A stateless unit keeps no state to capture, and
+/// runs the original.
 fn compile(
     engine: &Engine,
     linker: &Linker<UnitState>,
     bytes: &Arc<[u8]>,
+    deployed: &Arc<[u8]>,
 ) -> Result<Compiled, UnitError> {
     let invalid = |error: wasmtime::Error| UnitError::InvalidComponent(format!("{error:#}"));
     let instrumented = Wizer::new()
         .instrument_component(bytes)
         .and_then(|(_context, wasm)| Component::from_binary(engine, &wasm));
     let (mut component, movable) = match instrumented {
-        Ok(component) => (component, Ok(Arc::clone(bytes))),
+        Ok(component) => (
+            component,
+            rewritable(deployed).map(|()| Arc::clone(deployed)),
+        ),
         Err(refusal) => (
             Component::from_binary(engine, bytes).map_err(invalid)?,
             Err(format!("{refusal:#}")),

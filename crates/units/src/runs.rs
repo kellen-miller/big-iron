@@ -2,7 +2,7 @@
 //! host of every run of nonzero bytes, page by page, so a memory in many small pieces, such as a
 //! large array of small numbers, costs the host many times the guest's memory. [`BoundedReads`]
 //! stands between Wizer and the instance, counts the runs of each memory as Wizer reads it, and,
-//! past [`MAX_RUNS`], shows Wizer an empty memory instead.
+//! past [`MAX_RUNS`], shows Wizer a memory of zeros instead.
 
 use wasmtime_wizer::{ComponentInstanceState, WasmtimeWizerComponent};
 
@@ -25,7 +25,7 @@ pub(crate) struct BoundedReads<'a> {
     /// Runs seen in the memories read so far.
     runs: usize,
     /// The accessors of the memories read so far. Wizer reads a memory a second time to copy the
-    /// runs it found, which must then be there: only the first read is counted and can be empty.
+    /// runs it found, which must then be there: only the first read is counted and can be zeros.
     read: Vec<String>,
 }
 
@@ -38,7 +38,7 @@ impl<'a> BoundedReads<'a> {
         }
     }
 
-    /// Whether the memories hold more than [`MAX_RUNS`] runs, so that some were shown empty.
+    /// Whether the memories hold more than [`MAX_RUNS`] runs, so that some were shown as zeros.
     pub(crate) fn refused(&self) -> bool {
         self.runs > MAX_RUNS
     }
@@ -69,7 +69,11 @@ impl ComponentInstanceState for BoundedReads<'_> {
                         .count();
                     *runs = runs.saturating_add(found);
                     if *runs > MAX_RUNS {
-                        return contents(&[]);
+                        // Zeros of the same length, not nothing: Wizer takes the least size of
+                        // the memory it writes from the length, and checks in a debug build that
+                        // the component is still valid, which it is not if another module imports
+                        // the memory with a larger least size.
+                        return contents(&vec![0; memory.len()]);
                     }
                 }
 

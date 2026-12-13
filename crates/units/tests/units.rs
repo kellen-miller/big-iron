@@ -81,6 +81,25 @@ async fn unknown_apps_and_invalid_components_are_refused() {
 }
 
 #[tokio::test]
+async fn units_of_two_registries_have_different_ids() {
+    let hello = component("hello");
+    let (one, other) = (Units::start().unwrap(), Units::start().unwrap());
+
+    let first = one.load(&hello).await.unwrap();
+    let second = other.load(&hello).await.unwrap();
+
+    assert_ne!(first.id(), second.id());
+    // So a unit of one, installed in the other, is not taken for that one's own.
+    let (first_id, second_id) = (first.id(), second.id());
+    other.install("one", first);
+    other.install("other", second);
+    other.unload(second_id);
+    assert!(other.loaded("one", &Sha256::digest(&hello).into()));
+    other.unload(first_id);
+    assert!(!other.loaded("one", &Sha256::digest(&hello).into()));
+}
+
+#[tokio::test]
 async fn loaded_compares_digests() {
     let units = Units::start().unwrap();
     let first = install(&units, HELLO, &component("hello")).await.unwrap();

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use wasmparser::{DataKind, Instance, Payload};
 
-use appended::{payloads, with_modules};
+use appended::{leb, payloads, section, with_modules};
 use guests::{component, get, install, send};
 use moving::{BOUNDED, BOUNDED_PAGES, CAP_PAGES, PATIENCE, STATEFUL, ask, fill, restored, started};
 
@@ -97,6 +97,152 @@ fn with_instances(component: &[u8], instances: u8) -> Vec<u8> {
     );
     let created = u8::try_from(created).unwrap_or(instances);
     with_modules(component, EMPTY, instances - created)
+}
+
+/// Data segments a module may have for its component to be movable.
+const MOST_SEGMENTS: usize = 90_000;
+/// Pages of 64 KiB of the memory [`fragmented`] makes: enough for more runs of nonzero bytes than
+/// a capture takes on.
+const FRAGMENTED_PAGES: usize = 64;
+
+/// A core module: the header, then `sections`.
+fn module(sections: &[Vec<u8>]) -> Vec<u8> {
+    [EMPTY.to_vec(), sections.concat()].concat()
+}
+
+/// A data segment that writes `bytes` at `offset` of the memory when the module is instantiated.
+fn segment(offset: usize, bytes: &[u8]) -> Vec<u8> {
+    // The offset is an `i32.const`, which is signed: a LEB128 whose last byte has bit 6 set reads
+    // as negative, so such a one gets a byte more.
+    let mut at = leb(offset);
+    if at.last().is_some_and(|last| last & 0x40 != 0) {
+        if let Some(last) = at.last_mut() {
+            *last |= 0x80;
+        }
+
+        at.push(0);
+    }
+
+    [
+        vec![0, 0x41],
+        at,
+        vec![0x0b],
+        leb(bytes.len()),
+        bytes.to_vec(),
+    ]
+    .concat()
+}
+
+/// A module with a memory of `pages`, exported as `m`, and the data segments `data`. Wizer reads
+/// a memory only of a module with an export section.
+fn with_memory(pages: usize, data: &[Vec<u8>]) -> Vec<u8> {
+    let memory = [vec![1, 0], leb(pages)].concat();
+    let data = [leb(data.len()), data.concat()].concat();
+    module(&[
+        section(5, &memory),
+        section(7, &[1, 1, b'm', 2, 0]),
+        section(11, &data),
+    ])
+}
+
+/// A module with `count` data segments, each writing one byte, far enough apart that Wizer keeps
+/// them apart.
+fn segmented(count: usize) -> Vec<u8> {
+    let segments: Vec<_> = (0..count).map(|index| segment(index * 8, &[1])).collect();
+    with_memory(count * 8 / (64 * 1024) + 1, &segments)
+}
+
+/// A module in whose memory every other byte is nonzero.
+fn fragmented() -> Vec<u8> {
+    let bytes = [1, 0].repeat(FRAGMENTED_PAGES * 32 * 1024);
+    with_memory(FRAGMENTED_PAGES, &[segment(0, &bytes)])
+}
+
+/// `component` with [`fragmented`] added, and a second module that imports its memory, with the
+/// minimum the memory has.
+fn with_fragmented_memory_imported(component: &[u8]) -> Vec<u8> {
+    let exporter: usize = payloads(component)
+        .into_iter()
+        .filter_map(|payload| match payload {
+            Payload::InstanceSection(reader) => usize::try_from(reader.count()).ok(),
+            _ => None,
+        })
+        .sum();
+    let mut appended = with_modules(component, &fragmented(), 1);
+
+    // Imports `m` of `a`, a memory of at least as many pages.
+    let import = [vec![1, 1, b'a', 1, b'm', 2, 0], leb(FRAGMENTED_PAGES)].concat();
+    appended.extend(section(1, &module(&[section(2, &import)])));
+    let index = payloads(&appended)
+        .iter()
+        .filter(|payload| matches!(payload, Payload::ModuleSection { .. }))
+        .count()
+        - 1;
+    // Instantiated with the exporter's instance as `a`.
+    let instance = [
+        vec![1, 0],
+        leb(index),
+        vec![1, 1, b'a', 0x12],
+        leb(exporter),
+    ]
+    .concat();
+    appended.extend(section(2, &instance));
+    appended
+}
+
+/// Loads `component` as the unit of [`STATEFUL`] and counts once.
+async fn counting(component: &[u8]) -> (Units, UnitId) {
+    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let unit = install(&units, STATEFUL, component)
+        .await
+        .unwrap_or_else(|error| panic!("loading a component: {error}"));
+    assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
+    (units, unit)
+}
+
+/// Requires that `unit` is not movable for a reason that names `why`, and keeps its count.
+async fn assert_not_movable(units: &Units, unit: UnitId, why: &str) {
+    let refused = units.capture(unit, PATIENCE).await;
+    assert!(
+        matches!(&refused, Err(CaptureError::NotMovable(reason)) if reason.contains(why)),
+        "{refused:?}"
+    );
+    assert_eq!(ask(units, STATEFUL, "/").await, "counter=2\n");
+}
+
+#[tokio::test]
+async fn a_component_with_too_many_data_segments_serves_and_is_not_movable() {
+    let component = with_modules(&component(STATEFUL), &segmented(MOST_SEGMENTS + 1), 1);
+    let (units, unit) = counting(&component).await;
+
+    assert_not_movable(&units, unit, "data segments").await;
+}
+
+#[tokio::test]
+async fn a_component_with_as_many_data_segments_as_it_may_is_moved_twice() {
+    let component = with_modules(&component(STATEFUL), &segmented(MOST_SEGMENTS), 1);
+    let (mut units, mut unit) = counting(&component).await;
+
+    // The second capture is of a restored unit, whose own component has more.
+    for count in 2..=3 {
+        let snapshot = units.capture(unit, PATIENCE).await.unwrap();
+        let to = Units::start().unwrap();
+        unit = restored(&to, STATEFUL, &snapshot, &component).await;
+        to.resume(unit).await.unwrap();
+        units = to;
+        assert_eq!(
+            ask(&units, STATEFUL, "/").await,
+            format!("counter={count}\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_fragmented_memory_that_a_second_module_imports_is_refused_and_keeps_the_state() {
+    let component = with_fragmented_memory_imported(&component(STATEFUL));
+    let (units, unit) = counting(&component).await;
+
+    assert_not_movable(&units, unit, "runs of nonzero bytes").await;
 }
 
 #[tokio::test]

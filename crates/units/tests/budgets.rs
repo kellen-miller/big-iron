@@ -6,9 +6,13 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{Restart, RestartReason, Turn, UNIT_CONCURRENCY, UnitError, UnitId, Units};
+use big_iron_units::{
+    Restart, RestartReason, STATEFUL_TURNS, Turn, UNIT_CONCURRENCY, UnitError, UnitId, Units,
+};
+use bytes::Bytes;
+use http_body_util::Full;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use guests::{component, get, install, send, text};
 
@@ -135,6 +139,58 @@ async fn a_unit_that_keeps_creating_streams_is_restarted_without_them() {
     assert_restarted(refused, &mut restarts, RestartReason::Trapped).await;
 
     assert_eq!(ask(&units, "/streams?n=1000").await.unwrap(), "opened\n");
+}
+
+/// A `POST` for `path` to [`APP`] with a body of 64 KiB.
+async fn upload(units: &Units, path: &str) -> Result<String, UnitError> {
+    let body = Full::new(Bytes::from(vec![b'x'; 64 * 1024]));
+    let request = hyper::Request::post(format!("http://unit.test{path}"))
+        .body(body)
+        .unwrap_or_else(|error| panic!("a request for {path}: {error}"));
+    let response = send(units, APP, request).await?;
+    Ok(text(response.into_body()).await)
+}
+
+/// Bodies of requests a unit may have alive at once: four for each turn.
+const BODIES: usize = 4 * STATEFUL_TURNS;
+
+#[tokio::test]
+async fn a_unit_that_keeps_the_bodies_of_its_requests_is_restarted() {
+    let (units, mut restarts) = unit_of("stateful").await;
+    assert_eq!(ask(&units, "/").await.unwrap(), "counter=1\n");
+
+    // The request for `/` has dropped its body, so there is room for all of these.
+    for kept in 0..BODIES {
+        let answer = upload(&units, "/keep").await;
+        assert_eq!(answer.as_deref(), Ok("first=true\n"), "after {kept}");
+    }
+
+    let refused = upload(&units, "/keep").await;
+    let detail = assert_restarted(refused, &mut restarts, RestartReason::Trapped).await;
+    assert!(detail.contains("bodies"), "{detail}");
+
+    assert_eq!(ask(&units, "/").await.unwrap(), "counter=1\n");
+    assert_eq!(upload(&units, "/keep").await.unwrap(), "first=true\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_with_many_concurrent_requests_with_bodies_is_not_restarted() {
+    let (units, mut restarts) = unit_of("stateful").await;
+    let units = Arc::new(units);
+    let mut requests = JoinSet::new();
+    for _ in 0..2 * BODIES {
+        // Read whole, read in part and echoed, each many times over the turns.
+        for path in ["/read", "/first", "/echo"] {
+            let units = Arc::clone(&units);
+            requests.spawn(async move { upload(&units, path).await.map(drop) });
+        }
+    }
+
+    for answer in requests.join_all().await {
+        assert_eq!(answer, Ok(()));
+    }
+
+    assert!(restarts.try_recv().is_err(), "the unit restarted");
 }
 
 #[tokio::test]

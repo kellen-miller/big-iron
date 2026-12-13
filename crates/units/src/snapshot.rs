@@ -12,9 +12,10 @@
 //! snapshot: a rewrite keeps the data segments of its input and adds more, and a module may hold
 //! only so many, so rewriting snapshots would in time make a unit that moved often unloadable.
 //!
-//! What a snapshot cannot hold is a handle to a resource of the host: a guest that keeps one in a
-//! static would trap using it after a restore. The host's resource table has an entry for each
-//! such handle, so a capture finds them there and refuses.
+//! What a snapshot cannot hold is a handle to something of the host: a resource, a stream, a
+//! future or a waitable set. A guest that keeps one in a static would trap using it after a
+//! restore. The host's tables have an entry for each such handle, so a capture finds them there
+//! and refuses (see [`Handles`]).
 
 use std::fmt;
 use std::sync::Arc;
@@ -22,13 +23,14 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use wasmparser::{Parser, Payload};
 use wasmtime::Store;
 use wasmtime::component::Instance;
 use wasmtime_wizer::{WasmtimeWizerComponent, Wizer};
 
 use crate::limits::UNIT_CALL_BYTES;
 use crate::runs::{BoundedReads, MAX_RUNS};
-use crate::{Compiled, Kind, STATEFUL_MEMORY, Unit, UnitError, UnitId, UnitKind, UnitState, Units};
+use crate::{Kind, STATEFUL_MEMORY, Unit, UnitError, UnitId, UnitKind, UnitState, Units};
 
 /// What every snapshot starts with.
 const MAGIC: [u8; 8] = *b"BIGIRSNP";
@@ -51,6 +53,31 @@ const PAGE: usize = 64 * 1024;
 /// (`component/wasmtime.rs`). So this is exactly what a capture takes, with nothing to spare: a
 /// later Wizer that reads a memory once more has to raise it.
 const ACCESSOR_CALLS: usize = 2;
+
+/// Data segments a module of a deployed component may have for its unit to be movable.
+///
+/// Wizer 51.0.1 keeps every segment of the module it rewrites, those that fill memory as empty
+/// ones, and appends up to 10,000 for the memory as it is (`MAX_DATA_SEGMENTS` in `snapshot.rs`).
+/// wasmparser 0.263.0 reads no module with more than 100,000 (`MAX_WASM_DATA_SEGMENTS` in
+/// `limits.rs`), so a module past this could be captured into bytes no machine will restore.
+const MOVABLE_DATA_SEGMENTS: u32 = 90_000;
+
+/// Whether what Wizer would make of `component` can be restored, or why not.
+pub(crate) fn rewritable(component: &[u8]) -> Result<(), String> {
+    for payload in Parser::new(0).parse_all(component) {
+        if let Payload::DataSection(segments) = payload.map_err(|error| error.to_string())?
+            && segments.count() > MOVABLE_DATA_SEGMENTS
+        {
+            return Err(format!(
+                "a module of it has {} data segments, more than the {MOVABLE_DATA_SEGMENTS} a \
+                 snapshot of it could be restored with",
+                segments.count()
+            ));
+        }
+    }
+
+    Ok(())
+}
 
 /// Why a snapshot could not be read from bytes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -91,8 +118,12 @@ pub enum CaptureError {
     /// The unit is frozen already, by an earlier capture or a restore. It stays frozen.
     #[error("the unit is already frozen")]
     Frozen,
-    /// The guest holds a handle to a resource of the host, which a snapshot cannot carry.
-    #[error("the guest holds a handle to a resource of the host, which a snapshot cannot carry")]
+    /// The guest holds a handle to a resource of the host, a stream, a future or a waitable set,
+    /// which a snapshot cannot carry.
+    #[error(
+        "the guest holds a handle to a resource of the host, a stream, a future or a waitable \
+         set, which a snapshot cannot carry"
+    )]
     HoldsHandles,
     /// A memory of the guest has no room to grow by what capturing it takes.
     #[error("a memory of the guest has no room for what capturing it takes")]
@@ -274,11 +305,12 @@ impl Units {
     ///
     /// A stateful unit is captured only if it is movable (Wizer accepted its component, and its
     /// memory is not in too many small pieces), its guest holds no handle to a resource of the
-    /// host, and every memory has room for what capturing it takes: Wizer reads each memory
-    /// twice, each read grows it by a page, and a growth that fails kills the instance. So each
-    /// memory needs room for two pages, within its own maximum and, all together, within the
-    /// unit's limit. The pages stay: every capture of an instance that goes on serving leaves
-    /// each of its memories two pages larger. A snapshot does not carry them.
+    /// host, a stream, a future or a waitable set, and every memory has room for what capturing
+    /// it takes: Wizer reads each memory twice, each read grows it by a page, and a growth that
+    /// fails kills the instance. So each memory needs room for two pages, within its own maximum
+    /// and, all together, within the unit's limit. The pages stay: every capture of an instance
+    /// that goes on serving leaves each of its memories two pages larger. A snapshot does not
+    /// carry them.
     ///
     /// # Errors
     ///
@@ -380,29 +412,52 @@ impl Units {
             UnitKind::Stateless => &deployed,
             UnitKind::Stateful => &snapshot.component,
         };
-        let mut compiled = crate::compile_blocking(&self.engine, &self.linker, compiling).await?;
-        if compiled.kind() != snapshot.kind {
-            return Err(RestoreError::WrongComponent);
-        }
-
         // The next capture rewrites the deployed component, not this snapshot of it. The two
         // differ only in the data and the initial values of their modules, so the instance that
         // runs has the accessors Wizer expects of the deployed component.
-        if let Compiled::Stateful(build) = &mut compiled
-            && let Ok(basis) = &mut build.movable
-        {
-            *basis = Arc::clone(&deployed);
+        let compiled =
+            crate::compile_blocking(&self.engine, &self.linker, compiling, &deployed).await?;
+        if compiled.kind() != snapshot.kind {
+            return Err(RestoreError::WrongComponent);
         }
 
         Ok(self.start_unit(digest, deployed, compiled, true).await?)
     }
 }
 
+/// How many entries the host's two tables of one store hold for its guest.
+///
+/// A capture requires the counts of the idle store to be those of the instance that had just
+/// started: what a request brings into the tables is gone once the request has ended, so what is
+/// left over is what the guest holds on to. Handles to resources a guest defines itself, which
+/// one of the components it is made of can keep of another, live in the instance's own tables.
+/// The host cannot count them, and a capture does not see them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Handles {
+    /// Resources of the host: requests, responses, header maps and the like.
+    resources: usize,
+    /// Streams, futures, waitable sets and tasks, which Wasmtime keeps for the component model's
+    /// concurrency.
+    concurrent: usize,
+}
+
+impl Handles {
+    pub(crate) fn held(store: &mut Store<UnitState>) -> Handles {
+        Handles {
+            resources: store.data().table.len(),
+            // `None` only without concurrency support, which this engine has.
+            concurrent: store
+                .concurrent_resource_table()
+                .map_or(0, |table| table.len()),
+        }
+    }
+}
+
 /// Checks that an instance can be captured and captures it: the component Wizer makes, with the
 /// state of the instance baked in. Nothing is touched until every check has passed, in this order:
-/// the unit is movable, the guest holds no handle to a resource of the host (the resource table
-/// has the `handles` entries it had when the instance started), and every memory can grow by
-/// what the capture takes.
+/// the unit is movable, the guest holds no handle to something of the host (the host's tables
+/// hold what they held when the instance started, `handles`), and every memory can grow by what
+/// the capture takes.
 ///
 /// The store must be idle: Wizer reads the state through calls into the guest, which would run
 /// any guest task left in it, so a capture beside one could miss its change or tear it. The
@@ -412,12 +467,12 @@ pub(crate) async fn capture_instance(
     store: &mut Store<UnitState>,
     instance: Instance,
     movable: &Result<Arc<[u8]>, String>,
-    handles: usize,
+    handles: Handles,
 ) -> Result<Vec<u8>, CaptureError> {
     let basis = movable
         .as_ref()
         .map_err(|reason| CaptureError::NotMovable(reason.clone()))?;
-    if store.data().table.len() != handles {
+    if Handles::held(store) != handles {
         return Err(CaptureError::HoldsHandles);
     }
 

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use wasip3::http::types::Fields;
+use wstd::http::body::util::BodyExt;
 use wstd::http::{Body, Error, Request, Response, Uri};
 use wstd::task;
 use wstd::time::{Duration, Instant};
@@ -22,6 +23,8 @@ static HELD: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
 /// What `/hoard` holds on to.
 static HOARD: Mutex<Vec<Fields>> = Mutex::new(Vec::new());
+/// What `/keep` holds on to: the bodies of its requests.
+static KEPT: Mutex<Vec<Body>> = Mutex::new(Vec::new());
 
 /// Answers `/` by counting; every other route misbehaves:
 ///
@@ -43,16 +46,30 @@ static HOARD: Mutex<Vec<Fields>> = Mutex::new(Vec::new());
 /// - `/hoard?fields=N` creates N more header maps and keeps them; with `&later=MS` it answers at
 ///   once and creates them MS ms later.
 /// - `/streams?n=N` creates N streams and never drops them.
+/// - `/echo` answers with the request's body, as it comes.
+/// - `/read` reads the request's whole body and answers with its length.
+/// - `/first` reads the first piece of the request's body, answers and drops the rest.
+/// - `/keep` reads the first piece of the request's body and keeps the body after its answer,
+///   which an app may not do.
 /// - `/try-grow?pages=N` asks for N more pages of memory and carries on if it is refused.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
-    let uri = request.uri();
-    if uri.path() == "/big" {
-        let chunks = usize::try_from(number(uri, "mib"))? * MIB / CHUNK;
-        let body = futures_lite::stream::iter((0..chunks).map(|_| vec![b'x'; CHUNK]));
-        return Ok(Response::new(Body::from_stream(body)));
+    match request.uri().path() {
+        "/echo" | "/read" | "/first" | "/keep" => receiving(request).await,
+        "/big" => big(request.uri()),
+        _ => Ok(Response::new(Body::from(text(request.uri()).await?))),
     }
+}
 
+/// `/big`: an answer whose body is written as its reader takes it.
+fn big(uri: &Uri) -> Result<Response<Body>, Error> {
+    let chunks = usize::try_from(number(uri, "mib"))? * MIB / CHUNK;
+    let body = futures_lite::stream::iter((0..chunks).map(|_| vec![b'x'; CHUNK]));
+    Ok(Response::new(Body::from_stream(body)))
+}
+
+/// The routes that answer with a line of text.
+async fn text(uri: &Uri) -> Result<String, Error> {
     let content = match uri.path() {
         "/peek" => format!("counter={}\n", COUNT.load(Ordering::SeqCst)),
         "/pages" => format!("pages={}\n", core::arch::wasm32::memory_size::<0>()),
@@ -67,6 +84,26 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
         "/grow" | "/pin" | "/usepin" => holding(uri)?,
         "/pad" | "/hoard" | "/streams" | "/try-grow" => taking(uri)?,
         _ => count(),
+    };
+    Ok(content)
+}
+
+/// The routes that take the request's body.
+async fn receiving(request: Request<Body>) -> Result<Response<Body>, Error> {
+    let path = request.uri().path().to_owned();
+    let mut body = request.into_body();
+    let content = match path.as_str() {
+        "/echo" => return Ok(Response::new(body)),
+        "/read" => format!("read={}\n", body.contents().await?.len()),
+        _ => {
+            let mut body = body.into_boxed_body();
+            let first = body.frame().await.transpose()?;
+            if path == "/keep" {
+                lock(&KEPT).push(Body::from_http_body(body));
+            }
+
+            format!("first={}\n", first.is_some())
+        }
     };
     Ok(Response::new(Body::from(content)))
 }

@@ -9,19 +9,24 @@
 //! belong to no request.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
+use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use wasmtime::AsContextMut;
 use wasmtime::component::{Accessor, ResourceTableError, TaskGroupHook, TaskGroupId};
-use wasmtime_wasi_http::WasiHttpView;
 use wasmtime_wasi_http::handler::{Prepared, Proxy};
+use wasmtime_wasi_http::{WasiBody, WasiHttpView};
 
 use super::{CaptureOrder, Job, Started, Unit, Work};
-use crate::limits::OverMemory;
+use crate::limits::{OverMemory, UNIT_BODIES};
 use crate::snapshot::capture_instance;
 use crate::{CaptureError, Restart, RestartReason, UnitError, UnitState};
 
@@ -186,9 +191,37 @@ async fn serve_until_idle_capture(
     }
 }
 
+/// The body of a request while the instance has it, which counts it among the
+/// [`UNIT_BODIES`] until it is dropped.
+struct CountedBody {
+    body: WasiBody,
+    _alive: OwnedSemaphorePermit,
+}
+
+impl Body for CountedBody {
+    type Data = Bytes;
+    type Error = wasmtime_wasi_http::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, wasmtime_wasi_http::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// Runs one request in the store and hands its answer to the caller, if the caller is still there.
 /// Fails when the guest holds so many resources of the host that the request does not fit beside
-/// them: it could not be handed any later one either.
+/// them, or keeps so many bodies of requests that it may not have another: it could not be handed
+/// any later one either.
 async fn serve(
     accessor: &Accessor<UnitState>,
     proxy: &Proxy,
@@ -201,6 +234,16 @@ async fn serve(
         request,
         respond,
     } = job;
+    let Ok(alive) = Arc::clone(&unit.bodies).try_acquire_owned() else {
+        wasmtime::bail!("the unit keeps the bodies of {UNIT_BODIES} requests, as many as it may");
+    };
+    let request = request.map(|body| {
+        CountedBody {
+            body,
+            _alive: alive,
+        }
+        .boxed_unsync()
+    });
     let (sender, receiver) = futures::channel::oneshot::channel();
     let (prepared, started) = accessor.with(|mut store| {
         // The store's hook takes the id when the request's task starts, which it does here if
