@@ -47,41 +47,53 @@ pub(crate) enum Step {
     Resume,
     /// The held unit becomes the running unit under the placement's incarnation, and serves.
     Adopt,
-    /// Unload whatever is running, drop whatever is held, and load the deployed component fresh
-    /// under the placement's incarnation.
+    /// Unload whatever is running and load the deployed component fresh under the placement's
+    /// incarnation.
     Load,
-    /// The unit is not placed here. Unload the running unit, and drop the held one when no move
-    /// in progress is bringing it here.
-    Retire { unload: bool, drop_held: bool },
+    /// The unit is not placed here: unload the running unit.
+    Retire,
+}
+
+/// What the rule makes of one app: the step to take, and whether to drop the unit held for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Decision {
+    pub(crate) step: Step,
+    /// Drop the held unit, which stops it: it will never be adopted.
+    pub(crate) drop_held: bool,
 }
 
 /// What `node` does with the unit of an app, given only the latest state's placement and move in
-/// progress for it, and the units this machine has. An app that is gone has no placement.
+/// progress for it, and the units this machine has. An app that is gone has no placement. A held
+/// unit is kept only to be adopted now, or while the move that carried it is still bringing the
+/// app here.
 pub(crate) fn decide(
     node: NodeId,
     placement: Option<&Placement>,
     moving: Option<&Move>,
     running: Option<&Running>,
     held: Option<&Held>,
-) -> Step {
-    match placement {
-        Some(placement) if placement.node == node => placed_here(placement, moving, running, held),
+) -> Decision {
+    let (step, wanted) = match placement {
+        Some(placement) if placement.node == node => {
+            let step = placed_here(placement, moving, running, held);
+            (step, step == Step::Adopt)
+        }
+
         _ => {
-            let unload = running.is_some();
-            let wanted = held.is_some_and(|held| {
+            let step = running.map_or(Step::Keep, |_| Step::Retire);
+            let coming = held.is_some_and(|held| {
                 moving.is_some_and(|moving| moving.id == held.move_id && moving.to == node)
             });
-            let drop_held = held.is_some() && !wanted;
-            if unload || drop_held {
-                Step::Retire { unload, drop_held }
-            } else {
-                Step::Keep
-            }
+            (step, coming)
         }
+    };
+    Decision {
+        step,
+        drop_held: held.is_some() && !wanted,
     }
 }
 
-/// [`decide`] for an app placed here.
+/// The step [`decide`] takes for an app placed here.
 fn placed_here(
     placement: &Placement,
     moving: Option<&Move>,
@@ -196,7 +208,6 @@ impl Local {
             shown,
             running: BTreeMap::new(),
             held: BTreeMap::new(),
-            early: BTreeMap::new(),
             loads: BTreeMap::new(),
             loading: JoinSet::new(),
             failed: BTreeMap::new(),
@@ -285,9 +296,6 @@ pub(crate) struct Reconciler {
     shown: watch::Sender<Arc<Serving>>,
     running: BTreeMap<AppName, Recorded>,
     held: BTreeMap<AppName, Holding>,
-    /// A freeze noted for a unit the table does not record yet, by app, kept while a load of the
-    /// app is under way: applied if that load gives the unit, dropped otherwise.
-    early: BTreeMap<AppName, Freeze>,
     loads: BTreeMap<AppName, Load>,
     /// Aborts every load when dropped. Each ends with the app, the incarnation it loaded under
     /// and the unit, which nothing can reach yet.
@@ -304,16 +312,7 @@ impl Reconciler {
     /// app and publishes what is running.
     pub(crate) async fn run(mut self) {
         loop {
-            // The state first, then every note waiting for the reconciler, and only then the
-            // rule. A note is always queued before any state that depends on it can be
-            // published: `Receive` holds its unit before it answers, and the source proposes the
-            // move's completion only after that answer; the source notes a freeze before it
-            // sends the snapshot. So the rule never sees such a state without its note.
-            let state = Arc::clone(&self.state.borrow_and_update());
-            while let Ok(change) = self.changes.try_recv() {
-                self.note(change);
-            }
-
+            let state = self.take_notes();
             self.reconcile(&state).await;
             self.publish();
             if self.again {
@@ -343,6 +342,30 @@ impl Reconciler {
         }
     }
 
+    /// Takes every waiting note and gives the latest state, the one to apply the rule to.
+    ///
+    /// The rule must see no state without the notes queued before it, and no note without the
+    /// state it depends on. A note is always queued before any state that depends on it can be
+    /// published: `Receive` holds its unit before it answers, and the source proposes the move's
+    /// completion only after that answer; the source notes a freeze before it sends the
+    /// snapshot. The state is read before the notes are taken, so every note queued before it is
+    /// taken with it. A note also depends on the state its sender saw, as a held unit depends on
+    /// one that shows its move, and that may be newer than the state just read. So both are done
+    /// again for as long as the watch changed across the taking: then every note taken was queued
+    /// while the latest state was the one returned, or an older one.
+    fn take_notes(&mut self) -> Arc<State> {
+        loop {
+            let state = Arc::clone(&self.state.borrow_and_update());
+            while let Ok(change) = self.changes.try_recv() {
+                self.note(change);
+            }
+
+            if !self.state.has_changed().unwrap_or(false) {
+                return state;
+            }
+        }
+    }
+
     fn note(&mut self, change: Change) {
         match change {
             Change::Frozen { app, freeze } => match self.running.get_mut(&app) {
@@ -350,10 +373,9 @@ impl Reconciler {
                     recorded.running.frozen_for = Some(freeze.move_id);
                 }
 
-                _ if self.loads.contains_key(&app) => {
-                    self.early.insert(app, freeze);
-                }
-
+                // The source takes the id of the unit it freezes from [`Local::running`], so a
+                // unit that is not the running one now was replaced or unloaded since, and there
+                // is nothing left for the note to apply to.
                 _ => {
                     tracing::debug!(%app, unit = %freeze.unit, "the unit frozen for a move is gone")
                 }
@@ -386,7 +408,7 @@ impl Reconciler {
             .collect();
         for app in apps {
             let placement = state.app(&app).and_then(|_| state.placement(&app));
-            let step = decide(
+            let decision = decide(
                 node,
                 placement,
                 state.moving(&app),
@@ -394,7 +416,7 @@ impl Reconciler {
                 self.held.get(&app).map(|holding| &holding.held),
             );
             let loading = placement
-                .filter(|_| step == Step::Load)
+                .filter(|_| decision.step == Step::Load)
                 .map(|placement| placement.incarnation);
             if let Some(load) = self.loads.get(&app)
                 && Some(load.incarnation) != loading
@@ -403,17 +425,18 @@ impl Reconciler {
                 self.loads.remove(&app);
             }
 
-            if !self.loads.contains_key(&app) {
-                self.early.remove(&app);
-            }
-
-            self.carry_out(state, &app, step).await;
+            self.carry_out(state, &app, decision).await;
         }
     }
 
-    /// Does `step` to `app`'s unit.
-    async fn carry_out(&mut self, state: &State, app: &AppName, step: Step) {
-        match step {
+    /// Does what the rule decided to `app`'s units.
+    async fn carry_out(&mut self, state: &State, app: &AppName, decision: Decision) {
+        // Dropping the held unit stops it.
+        if decision.drop_held {
+            self.held.remove(app);
+        }
+
+        match decision.step {
             Step::Keep => {}
             Step::Resume => {
                 if let Some(recorded) = self.running.get_mut(app) {
@@ -425,14 +448,9 @@ impl Reconciler {
 
             Step::Adopt => self.adopt(state, app).await,
             Step::Load => self.start_load(state, app),
-            Step::Retire { unload, drop_held } => {
-                if unload && let Some(recorded) = self.running.remove(app) {
+            Step::Retire => {
+                if let Some(recorded) = self.running.remove(app) {
                     self.units.unload(recorded.unit);
-                }
-
-                // Dropping the held unit stops it.
-                if drop_held {
-                    self.held.remove(app);
                 }
             }
         }
@@ -459,8 +477,8 @@ impl Reconciler {
         self.resume(app).await;
     }
 
-    /// Unloads whatever `app` has and starts loading its deployed component under the placement's
-    /// incarnation, unless that load is under way or has failed.
+    /// Unloads the running unit of `app` and starts loading its deployed component under the
+    /// placement's incarnation, unless that load is under way or has failed.
     fn start_load(&mut self, state: &State, app: &AppName) {
         let (Some(record), Some(placement)) = (state.app(app), state.placement(app)) else {
             return;
@@ -475,9 +493,6 @@ impl Reconciler {
         if let Some(recorded) = self.running.remove(app) {
             self.units.unload(recorded.unit);
         }
-
-        // Dropping the held unit stops it.
-        self.held.remove(app);
 
         // Compiling takes seconds on a slow machine, so it runs beside this loop and the request
         // handlers. The unit it gives is out of reach until it is recorded.
@@ -506,10 +521,9 @@ impl Reconciler {
 
     /// Records how the load of `app` under `incarnation` ended, once the latest state agrees the
     /// unit is still wanted. A unit that is wanted is installed under the app's name and recorded
-    /// as running in the same step, frozen if a freeze was noted for it early. A load that
-    /// finished for an incarnation that is no longer placed here is thrown away, and so is one
-    /// given up, which may still have finished: nothing could reach its unit, and dropping the
-    /// unit stops it.
+    /// as running in the same step. A load that finished for an incarnation that is no longer
+    /// placed here is thrown away, and so is one given up, which may still have finished: nothing
+    /// could reach its unit, and dropping the unit stops it.
     fn loaded(&mut self, app: &AppName, incarnation: u64, result: Result<Unit, UnitError>) {
         let wanted = self
             .loads
@@ -524,15 +538,10 @@ impl Reconciler {
             Ok(unit) if counts => {
                 let id = unit.id();
                 tracing::info!(%app, incarnation, kind = ?unit.kind(), unit = %id, "unit loaded");
-                let frozen_for = self
-                    .early
-                    .remove(app)
-                    .filter(|freeze| freeze.unit == id)
-                    .map(|freeze| freeze.move_id);
                 self.units.install(app.as_str(), unit);
                 let running = Running {
                     incarnation,
-                    frozen_for,
+                    frozen_for: None,
                 };
                 self.running
                     .insert(app.clone(), Recorded { unit: id, running });

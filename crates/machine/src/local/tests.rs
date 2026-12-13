@@ -7,14 +7,6 @@ use super::*;
 use crate::two_machines::{OTHER, THIS};
 
 const THIRD: NodeId = 3;
-const UNLOAD: Step = Step::Retire {
-    unload: true,
-    drop_held: false,
-};
-const DROP: Step = Step::Retire {
-    unload: false,
-    drop_held: true,
-};
 
 /// One situation of one app on this machine (node 1) and what the rule makes of it.
 struct Case {
@@ -23,7 +15,23 @@ struct Case {
     moving: Option<Move>,
     running: Option<Running>,
     held: Option<Held>,
-    expected: Step,
+    expected: Decision,
+}
+
+/// The step, with no held unit to drop.
+fn just(step: Step) -> Decision {
+    Decision {
+        step,
+        drop_held: false,
+    }
+}
+
+/// The step, with the held unit dropped.
+fn dropping(step: Step) -> Decision {
+    Decision {
+        step,
+        drop_held: true,
+    }
 }
 
 fn placed(node: NodeId, incarnation: u64, carried: Option<u64>) -> Option<Placement> {
@@ -57,7 +65,7 @@ fn case(
     name: &'static str,
     (placement, moving): (Option<Placement>, Option<Move>),
     (running, held): (Option<Running>, Option<Held>),
-    expected: Step,
+    expected: Decision,
 ) -> Case {
     Case {
         name,
@@ -76,143 +84,155 @@ fn the_rule_decides_from_the_latest_state_and_the_units_alone() {
             "a fresh placement loads",
             (placed(THIS, 1, None), None),
             (None, None),
-            Step::Load,
+            just(Step::Load),
         ),
         case(
             "the unit of the placement's incarnation stays",
             (placed(THIS, 1, None), None),
             (running(1, None), None),
-            Step::Keep,
+            just(Step::Keep),
         ),
         case(
             "a redeploy, the same node under a new incarnation, reloads",
             (placed(THIS, 2, None), None),
             (running(1, None), None),
-            Step::Load,
+            just(Step::Load),
         ),
         case(
             "a placement that moved away unloads",
             (placed(OTHER, 2, Some(1)), None),
             (running(1, None), None),
-            UNLOAD,
+            just(Step::Retire),
         ),
         case(
             "an app that is gone unloads",
             (None, None),
             (running(1, None), None),
-            UNLOAD,
+            just(Step::Retire),
         ),
         case(
             "an app that is gone and has nothing here has nothing to do",
             (None, None),
             (None, None),
-            Step::Keep,
+            just(Step::Keep),
         ),
         case(
             "a frozen source resumes when its move is gone",
             (placed(THIS, 1, None), None),
             (running(1, Some(3)), None),
-            Step::Resume,
+            just(Step::Resume),
         ),
         case(
             "a frozen source stays frozen while its move is in progress",
             (placed(THIS, 1, None), moving(3, OTHER)),
             (running(1, Some(3)), None),
-            Step::Keep,
+            just(Step::Keep),
         ),
         case(
             "a frozen source resumes when another move is in progress",
             (placed(THIS, 1, None), moving(4, OTHER)),
             (running(1, Some(3)), None),
-            Step::Resume,
+            just(Step::Resume),
         ),
         case(
             "a frozen source unloads when the placement left",
             (placed(OTHER, 2, Some(3)), None),
             (running(1, Some(3)), None),
-            UNLOAD,
+            just(Step::Retire),
         ),
         case(
             "a target keeps its held unit while the move is in progress",
             (placed(OTHER, 1, None), moving(3, THIS)),
             (None, held(3)),
-            Step::Keep,
+            just(Step::Keep),
         ),
         case(
             "a target adopts its held unit when the placement carries the move",
             (placed(THIS, 2, Some(3)), None),
             (None, held(3)),
-            Step::Adopt,
+            just(Step::Adopt),
         ),
         case(
             "a target drops its held unit when the move is gone",
             (placed(OTHER, 1, None), None),
             (None, held(3)),
-            DROP,
+            dropping(Step::Keep),
         ),
         case(
             "a target drops its held unit when the move in progress is another's",
             (placed(OTHER, 1, None), moving(4, THIS)),
             (None, held(3)),
-            DROP,
+            dropping(Step::Keep),
         ),
         case(
             "a target drops its held unit when the move goes to another machine",
             (placed(OTHER, 1, None), moving(3, THIRD)),
             (None, held(3)),
-            DROP,
+            dropping(Step::Keep),
         ),
         case(
             "an app that is gone drops its held unit",
             (None, None),
             (None, held(3)),
-            DROP,
+            dropping(Step::Keep),
         ),
         case(
             "B adopts a unit when its move to B completed and B's move to C began",
             (placed(THIS, 2, Some(1)), moving(2, THIRD)),
             (None, held(1)),
-            Step::Adopt,
+            just(Step::Adopt),
         ),
         case(
             "B is then the source of the move that began",
             (placed(THIS, 2, Some(1)), moving(2, THIRD)),
             (running(2, None), None),
-            Step::Keep,
+            just(Step::Keep),
         ),
         case(
             "a move there and back adopts the returning snapshot, not the stale frozen unit",
             (placed(THIS, 3, Some(2)), None),
             (running(1, Some(1)), held(2)),
-            Step::Adopt,
+            just(Step::Adopt),
         ),
         case(
             "a held unit of an older move does not serve a newer one",
             (placed(THIS, 5, Some(4)), None),
             (None, held(2)),
-            Step::Load,
+            dropping(Step::Load),
         ),
         case(
-            "a held unit does not serve a placement that carried nothing",
+            "a held unit is dropped with none running: a load is under way or has failed",
             (placed(THIS, 2, None), None),
             (None, held(2)),
-            Step::Load,
+            dropping(Step::Load),
         ),
         case(
             "a placement that carries a move with no unit held loads",
             (placed(THIS, 2, Some(1)), None),
             (None, None),
-            Step::Load,
+            just(Step::Load),
+        ),
+        case(
+            "the placement's running unit drops a unit held for another move",
+            (placed(THIS, 2, None), None),
+            (running(2, None), held(1)),
+            dropping(Step::Keep),
+        ),
+        case(
+            "a frozen source that resumes drops a unit held for another move",
+            (placed(THIS, 1, None), None),
+            (running(1, Some(3)), held(2)),
+            dropping(Step::Resume),
         ),
     ];
     for case in cases {
-        let step = decide(
+        let decision = decide(
             THIS,
             case.placement.as_ref(),
             case.moving.as_ref(),
             case.running.as_ref(),
             case.held.as_ref(),
         );
-        assert_eq!(step, case.expected, "{}", case.name);
+        assert_eq!(decision, case.expected, "{}", case.name);
     }
 }

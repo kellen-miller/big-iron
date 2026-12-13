@@ -6,8 +6,8 @@ use std::process::Command as Cargo;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use big_iron_mainframe::{Command, MoveCommand, NodeId, State};
-use big_iron_units::{Snapshot, Units};
+use big_iron_mainframe::{AppCommand, Command, MachineCommand, MoveCommand, NodeId, State};
+use big_iron_units::{Snapshot, Unit, UnitError, Units};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use tokio::sync::watch;
@@ -96,7 +96,7 @@ async fn ask(units: &Units, path: &str) -> String {
         .expect("a request");
     let answered = tokio::time::timeout(ANSWER_WITHIN, async {
         let response = units.admit(APP).await?.handle(request).await?;
-        Ok::<_, big_iron_units::UnitError>(response.into_body().collect().await?.to_bytes())
+        Ok::<_, UnitError>(response.into_body().collect().await?.to_bytes())
     })
     .await
     .expect("an answer in time")
@@ -178,62 +178,169 @@ async fn a_unit_held_before_the_completed_move_is_published_is_adopted_with_its_
     }
 }
 
-/// A redeploy while the first incarnation still loads: the counter, which Wizer instruments and
-/// which keeps state, loads more slowly than the demo app that keeps none, so the load that was
-/// given up ends after the one that is wanted.
+/// How many tasks the runtime has. A stateful unit runs tasks of its own, which end once it is
+/// dropped, and nothing else shows what became of a unit that was never installed.
+fn alive_tasks() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+}
+
+/// Waits until the runtime has no more than `most` tasks.
+async fn tasks_fall_to(most: usize) {
+    let fallen = tokio::time::timeout(ANSWER_WITHIN, async {
+        while alive_tasks() > most {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(fallen.is_ok(), "{} tasks, not {most}", alive_tasks());
+}
+
+/// Move 1 was bringing the counter here when its source was marked down, which aborted the move,
+/// and the app, with `component` deployed, was placed here afresh.
+fn placed_afresh(component: &[u8]) -> State {
+    let mut state = placed_on(OTHER, counter());
+    begin(&mut state, 1, THIS);
+    let down = MachineCommand::MarkDown { node: OTHER };
+    apply(&mut state, &Command::Machine(down));
+    deploy(&mut state, component);
+    let place = AppCommand::Place {
+        app: app(),
+        node: THIS,
+    };
+    apply(&mut state, &Command::App(place));
+    state
+}
+
+/// The handoff of move 1 arrives late: its restored unit is held, and must be dropped.
+async fn hold_late_and_see_it_dropped(units: &Units, local: &Local, snapshot: &Snapshot) {
+    let tasks = alive_tasks();
+    let unit = units.restore(snapshot, counter()).await.expect("restored");
+    assert!(alive_tasks() > tasks, "a restored counter runs tasks");
+    local.hold(&app(), 1, unit);
+    tasks_fall_to(tasks).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_unit_of_the_newer_incarnation_serves_when_two_loads_end_in_the_wrong_order() {
-    let mut state = placed_on(THIS, counter());
+async fn a_unit_held_for_an_aborted_move_is_dropped_beside_the_fresh_running_unit() {
+    let snapshot = captured_counter(3).await;
+    tasks_fall_to(0).await;
+    let state = placed_afresh(counter());
     let ThisMachine {
         units,
         local,
         reconciler,
-        publish,
+        publish: _publish,
     } = ThisMachine::new(&state);
     let reconciling = tokio::spawn(reconciler.run());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    deploy(&mut state, hello());
-    publish.send_replace(Arc::new(state.clone()));
     ready(&local, incarnation(&state)).await;
-    // Another load of the counter, begun after the first, ends after it.
-    drop(units.load(counter()).await.expect("the counter loads"));
 
-    assert_eq!(ask(&units, "/").await, "hello from big iron\n");
-    let serving = local.serving();
-    let shown = serving.borrow().readiness(&app(), incarnation(&state));
-    assert!(matches!(shown, Readiness::Running));
+    hold_late_and_see_it_dropped(&units, &local, &snapshot).await;
+    assert_eq!(ask(&units, "/").await, "counter=1\n");
     reconciling.abort();
 }
 
-/// The source of a move captured the unit, a redeploy ended the move, and the freeze is noted
-/// while the new incarnation loads. The note is of a unit that is gone; the new unit serves.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_freeze_noted_while_a_redeploy_loads_leaves_the_new_unit_serving() {
-    let mut state = placed_on(THIS, counter());
+async fn a_unit_held_for_an_aborted_move_is_dropped_after_the_fresh_load_failed() {
+    let snapshot = captured_counter(3).await;
+    tasks_fall_to(0).await;
+    let state = placed_afresh(b"not a component");
     let ThisMachine {
         units,
         local,
         reconciler,
-        publish,
+        publish: _publish,
     } = ThisMachine::new(&state);
     let reconciling = tokio::spawn(reconciler.run());
-    ready(&local, incarnation(&state)).await;
-    assert_eq!(ask(&units, "/").await, "counter=1\n");
-    let captured = local.running(&app()).expect("the counter runs").unit;
+    let wanted = incarnation(&state);
+    let mut serving = local.serving();
+    let failed = serving
+        .wait_for(|serving| matches!(serving.readiness(&app(), wanted), Readiness::Failed(_)));
+    // What the wait gives holds the channel's lock, so it is not kept: the reconciler could not
+    // publish again.
+    assert!(
+        matches!(tokio::time::timeout(READY_WITHIN, failed).await, Ok(Ok(_))),
+        "the load did not fail"
+    );
 
-    begin(&mut state, 1, OTHER);
-    publish.send_replace(Arc::new(state.clone()));
-    units
-        .capture(captured, PATIENCE)
-        .await
-        .expect("the counter is captured");
-    deploy(&mut state, counter());
-    publish.send_replace(Arc::new(state.clone()));
-    local.mark_frozen(&app(), captured, 1);
-
-    ready(&local, incarnation(&state)).await;
-    assert_eq!(ask(&units, "/").await, "counter=1\n");
-    assert_eq!(ask(&units, "/").await, "counter=2\n");
+    hold_late_and_see_it_dropped(&units, &local, &snapshot).await;
     reconciling.abort();
+}
+
+/// What [`redeployed`] leaves for [`Reconciler::loaded`].
+struct Redeployed {
+    machine: ThisMachine,
+    older: u64,
+    newer: u64,
+    /// The load of the newer incarnation, ended and not yet recorded.
+    wanted: Result<Unit, UnitError>,
+}
+
+/// This machine after the counter was redeployed as the demo app that keeps no state, with the
+/// reconciler, which is not running, expecting the load of the newer incarnation.
+async fn redeployed() -> Redeployed {
+    let mut state = placed_on(THIS, counter());
+    let older = incarnation(&state);
+    deploy(&mut state, hello());
+    let mut machine = ThisMachine::new(&state);
+    machine.reconciler.reconcile(&state).await;
+    let (_, newer, wanted) = machine
+        .reconciler
+        .loading
+        .join_next()
+        .await
+        .expect("a load is under way")
+        .expect("the load ends");
+    assert_eq!(newer, incarnation(&state));
+    Redeployed {
+        machine,
+        older,
+        newer,
+        wanted,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_unit_of_an_older_incarnation_is_unloaded_and_the_newer_still_awaited() {
+    let Redeployed {
+        mut machine,
+        older,
+        newer,
+        wanted,
+    } = redeployed().await;
+    let tasks = alive_tasks();
+    let superseded = machine
+        .units
+        .load(counter())
+        .await
+        .expect("the counter loads");
+    assert!(alive_tasks() > tasks, "the counter runs tasks");
+
+    machine.reconciler.loaded(&app(), older, Ok(superseded));
+    let installed = machine.units.admit(APP).await;
+    assert!(matches!(installed, Err(UnitError::NotLoaded)));
+    assert!(machine.reconciler.running.is_empty());
+    tasks_fall_to(tasks).await;
+
+    machine.reconciler.loaded(&app(), newer, wanted);
+    assert_eq!(ask(&machine.units, "/").await, "hello from big iron\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_unit_of_the_wanted_incarnation_is_installed_and_recorded() {
+    let Redeployed {
+        mut machine,
+        newer,
+        wanted,
+        ..
+    } = redeployed().await;
+    let unit = wanted.as_ref().expect("hello loads").id();
+
+    machine.reconciler.loaded(&app(), newer, wanted);
+    machine.reconciler.publish();
+
+    let recorded = machine.local.running(&app()).expect("it is recorded");
+    assert_eq!((recorded.unit, recorded.running.incarnation), (unit, newer));
+    assert_eq!(ask(&machine.units, "/").await, "hello from big iron\n");
 }
