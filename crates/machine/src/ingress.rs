@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -62,6 +63,8 @@ use crate::transport::{
 const UNIT_PATH: &str = "/unit/";
 /// The answer to every app request while this machine is out of contact with the mainframe.
 const DISCONNECTED: &str = "machine is disconnected from the mainframe\n";
+/// The answer to a request that waited as long as it may for a turn at a busy unit.
+const BUSY: &str = "machine is busy\n";
 /// Names the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
 /// Every header a machine sets on a request it passes on begins with this, and every such header
@@ -353,7 +356,7 @@ impl Ingress {
             // and the state may already have moved on.
             Ok(Err(UnitError::Gone | UnitError::NotLoaded)) => Next::Wait("unit is starting\n"),
             Ok(Err(error)) => Next::Answer(unit_failure(app, &error)),
-            Err(_) => Next::Answer(unavailable("machine is busy\n")),
+            Err(_) => Next::Answer(unavailable(BUSY)),
         }
     }
 
@@ -432,19 +435,41 @@ impl Ingress {
     }
 }
 
+/// The restart reports that wait to be proposed: the latest of each app, taken from the apps in
+/// turn by name, so one that restarts in a loop does not keep another's report waiting.
+#[derive(Default)]
+struct Reports {
+    waiting: BTreeMap<AppName, Command>,
+    /// The app whose report was taken last.
+    last: Option<AppName>,
+}
+
+impl Reports {
+    /// Takes the report of the first app after the last one taken, wrapping round.
+    fn take_next(&mut self) -> Option<(AppName, Command)> {
+        let after = self.last.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+        let next = self.waiting.range((after, Bound::Unbounded)).next();
+        let app = next.or_else(|| self.waiting.first_key_value())?.0.clone();
+        let note = self.waiting.remove(&app)?;
+        self.last = Some(app.clone());
+        Some((app, note))
+    }
+}
+
 /// Logs every restart of a stateful unit and tells the mainframe about it, until the units are
 /// gone. A restart is told as the incarnation of the unit that restarted, which the reconciler's
 /// table gives for the unit's id, and the time the restart happened. A restart of a unit that is
 /// not the app's running unit any more is not told: it belongs to a unit already replaced.
 ///
 /// One report is proposed through the leader at a time. While it is, the feed is still read, and
-/// only the latest report of each app waits: the status keeps only the latest restart. A report
-/// the mainframe does not take, or cannot be asked about, is logged and dropped.
+/// only the latest report of each app waits, as the status keeps only the latest restart, and
+/// the apps are taken in turn. A report the mainframe does not take, or cannot be asked about, is
+/// logged and dropped.
 pub(crate) async fn report_restarts(
     ingress: Arc<Ingress>,
     mut restarts: UnboundedReceiver<(UnitId, Restart)>,
 ) {
-    let mut waiting: BTreeMap<AppName, Command> = BTreeMap::new();
+    let mut reports = Reports::default();
     let mut proposing = JoinSet::new();
     loop {
         tokio::select! {
@@ -453,14 +478,14 @@ pub(crate) async fn report_restarts(
                     return;
                 };
                 if let Some((app, note)) = restart_note(&ingress.local, unit, &restart) {
-                    waiting.insert(app, note);
+                    reports.waiting.insert(app, note);
                 }
             }
             Some(_proposed) = proposing.join_next(), if !proposing.is_empty() => {}
         }
 
         if proposing.is_empty()
-            && let Some((app, note)) = waiting.pop_first()
+            && let Some((app, note)) = reports.take_next()
         {
             let consensus = Arc::clone(&ingress.consensus);
             proposing.spawn(async move {
@@ -599,6 +624,9 @@ impl Listeners {
 fn unit_failure(app: &AppName, error: &UnitError) -> Response<ResponseBody> {
     tracing::warn!(%app, %error, "the unit did not answer");
     match error {
+        // The units limit the wait for a turn too. When that limit and the request's end at
+        // once, it is theirs that is heard.
+        UnitError::Busy => unavailable(BUSY),
         UnitError::Trapped(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "unit crashed\n"),
         UnitError::DeadlineExceeded => {
             plain(StatusCode::GATEWAY_TIMEOUT, "unit missed its deadline\n")
@@ -693,3 +721,6 @@ fn unavailable(line: &str) -> Response<ResponseBody> {
         .insert(RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
+
+#[cfg(test)]
+mod tests;
