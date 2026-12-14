@@ -2,9 +2,9 @@
 //! one hub, form one mainframe; an app is deployed and answers through every machine; a second app
 //! that keeps a count is deployed and counts through every machine, and starts again from 1 when
 //! deployed again; the counter is moved with its state between CPU types and back while callers
-//! keep requests in flight; the machine running the first app, with the counter moved onto it, is
-//! killed, the first app answers again from another machine and the counter starts from 1. The
-//! rig plays the
+//! keep requests in flight, and reads its held memory back after each move; the machine running
+//! the first app, with the counter moved onto it and still counting there, is killed, the first
+//! app answers again from another machine and the counter starts from 1. The rig plays the
 //! operator: it runs the `bi` binary the way a person would and reads each new machine's join
 //! code off that machine's console. No secret is passed to any machine.
 
@@ -158,9 +158,9 @@ pub(crate) fn run(root: &Path, keep: bool) -> Result<()> {
 fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) -> Result<()> {
     let mut formed = form_mainframe(root, run_dir, progress)?;
     deploy_app(root, &formed, progress)?;
-    counter_steps(root, &formed, progress)?;
-    movement::move_steps(&formed, progress)?;
-    let killed = fail_over(&mut formed, progress)?;
+    let last_count = counter_steps(root, &formed, progress)?;
+    let last_count = movement::move_steps(&formed, last_count, progress)?;
+    let killed = fail_over(&mut formed, last_count, progress)?;
 
     // 17. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
     //     socket. With `keep`, the pass is reported first and both stay until a signal.
@@ -280,21 +280,22 @@ fn deploy(
 
 /// Steps 9 to 11: deploys the counter app beside the demo app, calls it once through each machine
 /// and requires the count to rise by one each time, then deploys it again and requires it to start
-/// from 1.
-fn counter_steps(root: &Path, formed: &Formed, progress: &mut Progress) -> Result<()> {
+/// from 1. Returns the count it answered last.
+fn counter_steps(root: &Path, formed: &Formed, progress: &mut Progress) -> Result<u64> {
     progress.step("9. build the counter app");
     let component = build_component(root, app::COUNTER)?;
-    deploy(formed, 9, COUNTER_NAME, &component, COUNTER_PORT, progress)?;
+    let placed_on = deploy(formed, 9, COUNTER_NAME, &component, COUNTER_PORT, progress)?;
 
     let mut counts = Vec::new();
     let mut machines = Vec::new();
     for (index, app_endpoint) in formed.app_endpoints.iter().enumerate() {
-        let count = index + 1;
+        let count = index as u64 + 1;
         progress.step(format!(
             "10. call {COUNTER_NAME} through {}",
             app_endpoint.machine
         ));
-        expect_count(app_endpoint, count, Instant::now(), formed.answer_limit())?;
+        let limit = formed.answer_limit();
+        expect_count(app_endpoint, count, &placed_on, Instant::now(), limit)?;
         counts.push(count.to_string());
         machines.push(app_endpoint.machine.as_str());
     }
@@ -305,22 +306,23 @@ fn counter_steps(root: &Path, formed: &Formed, progress: &mut Progress) -> Resul
         machines.join(", ")
     );
 
-    deploy(formed, 11, COUNTER_NAME, &component, COUNTER_PORT, progress)?;
+    let placed_on = deploy(formed, 11, COUNTER_NAME, &component, COUNTER_PORT, progress)?;
     let first = &formed.app_endpoints[0];
     progress.step(format!(
         "11. call {COUNTER_NAME} through {} again",
         first.machine
     ));
-    expect_count(first, 1, Instant::now(), formed.answer_limit())?;
+    expect_count(first, 1, &placed_on, Instant::now(), formed.answer_limit())?;
     println!("acceptance: {COUNTER_NAME} starts again from 1 when deployed again");
-    Ok(())
+    Ok(1)
 }
 
 /// Step 16, after the kill: calls the counter, which ran on the killed machine, through the first
-/// survivor and requires it to start again from 1.
+/// survivor and requires it to start again from 1 on `placed_on`, where it is placed now.
 fn counter_after_kill(
     formed: &Formed,
     killed_index: usize,
+    placed_on: &str,
     killed_at: Instant,
     limit: Duration,
     progress: &mut Progress,
@@ -336,35 +338,37 @@ fn counter_after_kill(
         "16. call {COUNTER_NAME} through {} after the kill",
         survivor.machine
     ));
-    expect_count(survivor, 1, killed_at, limit)?;
+    expect_count(survivor, 1, placed_on, killed_at, limit)?;
     println!("acceptance: {COUNTER_NAME} restarted from 1 after its machine was killed");
 
     Ok(())
 }
 
-/// Calls the counter through `app_endpoint`, waiting until it answers 200, and requires it to
-/// answer `counter=<count>`. Fails once `limit` has passed since `started`.
+/// Calls the counter through `app_endpoint`, waiting until it answers 200, and requires the unit
+/// on `placed_on` to answer `counter=<count>`. Fails once `limit` has passed since `started`.
 fn expect_count(
     app_endpoint: &AppEndpoint,
-    count: usize,
+    count: u64,
+    placed_on: &str,
     started: Instant,
     limit: Duration,
 ) -> Result<()> {
     let machine = &app_endpoint.machine;
     let answer = poll_until_ok(machine, app_endpoint.counter_endpoint, started, limit)?;
     let expected = format!("counter={count}\n");
-    if answer.body != expected {
-        bail!("{machine} answered the counter with {answer:?}, not {expected:?}");
+    if answer.body != expected || answer.machine.as_deref() != Some(placed_on) {
+        bail!("{machine} answered the counter with {answer:?}, not {expected:?} from {placed_on}");
     }
 
     Ok(())
 }
 
-/// Steps 15 and 16: moves the counter onto the machine that runs the app, kills that machine, like
-/// pulling its power, and waits until the mainframe marks it down, places the apps on another
-/// machine, and the app answers from there through every surviving machine, while the counter
-/// starts again from 1. Returns the index of the killed machine.
-fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
+/// Steps 15 and 16: moves the counter onto the machine that runs the app, requires it to count on
+/// there from `last_count`, kills that machine, like pulling its power, and waits until the
+/// mainframe marks it down, places the apps on another machine, and the app answers from there
+/// through every surviving machine, while the counter starts again from 1. Returns the index of
+/// the killed machine.
+fn fail_over(formed: &mut Formed, last_count: u64, progress: &mut Progress) -> Result<usize> {
     progress.step(format!("15. find the machine that runs {APP_NAME}"));
     let status = formed.bi.status(&formed.endpoints)?;
     let killed = status
@@ -379,6 +383,14 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
         .with_context(|| {
             format!("{APP_NAME} is placed on {killed}, which the rig did not start")
         })?;
+
+    // What the kill must erase: the count, held on the machine about to be killed.
+    progress.step(format!("15. call {COUNTER_NAME} through {killed}"));
+    let count = last_count + 1;
+    let app_endpoint = &formed.app_endpoints[killed_index];
+    let limit = formed.answer_limit();
+    expect_count(app_endpoint, count, &killed, Instant::now(), limit)?;
+    println!("acceptance: {COUNTER_NAME} answered {count} on {killed} before the kill");
 
     progress.step(format!("15. kill {killed}"));
     formed.machines[killed_index].kill()?;
@@ -457,7 +469,17 @@ fn fail_over(formed: &mut Formed, progress: &mut Progress) -> Result<usize> {
         names.push(app_endpoint.machine.as_str());
     }
 
-    counter_after_kill(formed, killed_index, killed_at, recovery_limit, progress)?;
+    let counter_on = status
+        .placement(COUNTER_NAME)
+        .context("the placement vanished from the status")?;
+    counter_after_kill(
+        formed,
+        killed_index,
+        counter_on,
+        killed_at,
+        recovery_limit,
+        progress,
+    )?;
 
     let recovered = killed_at.elapsed();
     println!(

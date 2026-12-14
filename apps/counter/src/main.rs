@@ -17,11 +17,15 @@ const HISTORY_LEN: usize = 16;
 
 const MIB: usize = 1024 * 1024;
 
+/// How many bytes one word of the held memory is.
+const WORD: usize = size_of::<u64>();
+
 /// Everything the app remembers between requests.
 struct State {
     count: u64,
     history: VecDeque<String>,
-    held: Vec<Vec<u8>>,
+    /// The blocks `/grow` made, which together hold [`pattern`] from position 0 on.
+    held: Vec<Vec<u64>>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -31,8 +35,9 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 
 /// Answers every `GET`: `/history` with the last 16 request paths, `/grow?mib=N` by holding N
-/// more MiB, `/slow?ms=N` and `/spin?ms=N` by waiting or computing N ms before counting, and any
-/// other path by counting. `POST /hold` counts once its body has ended.
+/// more MiB (with N = 0 by checking every held byte), `/slow?ms=N` and `/spin?ms=N` by waiting or
+/// computing N ms before counting, and any other path by counting. `POST /hold` counts once its
+/// body has ended.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
     let (head, body) = request.into_parts();
@@ -86,19 +91,52 @@ fn history() -> String {
         .collect()
 }
 
-/// `/grow?mib=N`: allocates N MiB and keeps it. Every byte is written, so every page is really
-/// held.
+/// `/grow?mib=N`: allocates N MiB, keeps it, and answers how many MiB are held. Every byte is
+/// written, so every page is really held. `/grow?mib=0` allocates nothing: it reads every held
+/// byte back and also answers `intact`, or `corrupt at byte <offset>` with the first wrong one.
 fn grow(uri: &Uri) -> (StatusCode, String) {
-    let Some(bytes) = query_number(uri, "mib")
+    let Some(words) = query_number(uri, "mib")
         .and_then(|mib| usize::try_from(mib).ok())
         .and_then(|mib| mib.checked_mul(MIB))
+        .map(|bytes| bytes / WORD)
     else {
         return bad_query("mib");
     };
     let mut state = state();
-    state.held.push(vec![1; bytes]);
-    let held: usize = state.held.iter().map(Vec::len).sum();
-    (StatusCode::OK, format!("held={}\n", held / MIB))
+    let before: usize = state.held.iter().map(Vec::len).sum();
+    // Divides first: the number of bytes asked for may not fit in a `usize` here.
+    let mib = (before + words) / (MIB / WORD);
+    if words > 0 {
+        let block = (before..before + words).map(|position| pattern(position as u64));
+        state.held.push(block.collect());
+        return (StatusCode::OK, format!("held={mib}\n"));
+    }
+
+    let found = match first_wrong_byte(&state.held) {
+        None => "intact".to_owned(),
+        Some(offset) => format!("corrupt at byte {offset}"),
+    };
+    (StatusCode::OK, format!("held={mib} {found}\n"))
+}
+
+/// The word the held memory has at `position`, counted in words. It differs from position to
+/// position, so bytes lost or put in the wrong place show, and none of its bytes is zero: zeroes
+/// would break the memory into many runs of nonzero bytes, which changes what a capture costs.
+fn pattern(position: u64) -> u64 {
+    position.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 0x0101_0101_0101_0101
+}
+
+/// The offset in the held bytes of the first one that is not as [`pattern`] has it, comparing a
+/// word at a time.
+fn first_wrong_byte(held: &[Vec<u64>]) -> Option<u64> {
+    held.iter()
+        .flatten()
+        .zip(0_u64..)
+        .find_map(|(word, position)| {
+            let differs = word ^ pattern(position);
+            // WebAssembly is little-endian: the lowest byte of a word comes first in memory.
+            (differs != 0).then(|| position * WORD as u64 + u64::from(differs.trailing_zeros() / 8))
+        })
 }
 
 /// `/slow?ms=N`: waits N ms, then counts.
