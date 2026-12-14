@@ -34,19 +34,22 @@ this (which machine gets the app, and the time, vary):
     acceptance: mainframe formed, 3 voters
     acceptance: app hello placed on machine-2
     acceptance: hello answered through machine-1, machine-2, machine-3
-    acceptance: app counter placed on machine-1
+    acceptance: app counter placed on machine-3
     acceptance: counter answered 1, 2, 3 through machine-1, machine-2, machine-3
-    acceptance: app counter placed on machine-1
+    acceptance: app counter placed on machine-3
     acceptance: counter starts again from 1 when deployed again
-    acceptance: moved counter from machine-1 (aarch64) to machine-3 (x86_64), frozen 2.9 s
-    acceptance: 60 calls across the move, 0 failed, counts unbroken, answered by machine-1 then machine-3
-    acceptance: moved counter from machine-3 (x86_64) to machine-1 (aarch64), frozen 0.9 s
-    acceptance: 24 calls across the move, 0 failed, counts unbroken, answered by machine-3 then machine-1
+    acceptance: moved counter from machine-3 (x86_64) to machine-1 (aarch64), frozen 1.1 s
+    acceptance: 28 calls across the move, 0 failed, counts unbroken, answered by machine-3 then machine-1, longest wait 0.9 s
+    acceptance: counter holds 16 MiB intact on machine-1
+    acceptance: moved counter from machine-1 (aarch64) to machine-3 (x86_64), frozen 3.1 s
+    acceptance: 68 calls across the move, 0 failed, counts unbroken, answered by machine-1 then machine-3, longest wait 3.1 s
+    acceptance: counter holds 16 MiB intact on machine-3
+    acceptance: counter answered 100 on machine-2 before the kill
     acceptance: killed machine-2
-    acceptance: app hello placed on machine-3
-    acceptance: hello answered through machine-1, machine-3
+    acceptance: app hello placed on machine-1
     acceptance: counter restarted from 1 after its machine was killed
-    acceptance: recovered in 21 s
+    acceptance: hello answered through machine-1, machine-3
+    acceptance: recovered in 17 s
     acceptance: passed
 
 The second app, `counter`, keeps a count in memory. It shows that a unit
@@ -60,9 +63,23 @@ machine of one CPU type to a machine of the other and back, with `bi app move`.
 Four callers send `/slow?ms=200` back to back through the third machine, so a
 request is always in flight. The run requires every call to be answered 200,
 the counts to run on with no repeat and no gap, the answering machine to change
-once per move, and the 16 MiB to still be held. The frozen time is how long the
-counter stood still. One of the machines is emulated on any host, which makes
-the move toward or from it the slow one.
+once per move, and at least one request to have arrived while the old machine
+still served, waited through the move and run on the new one. After each move
+the counter reads all 16 MiB back on the new machine and requires every byte to
+be what was put there.
+
+Each move prints two times. `frozen` runs from the start of the counter's
+capture to the new machine's acknowledgement of the snapshot; it does not cover
+what follows, which is the mainframe committing the move, the new machine
+starting to serve and requests being sent its way. The run requires it to be
+above 0 and at most the 20 s limit. `longest wait` is the longest any caller
+waited for an answer during the move, less the 200 ms the call itself takes.
+One of the machines is emulated on any host, which makes the move toward or
+from it the slow one.
+
+Before the run kills a machine, it has the counter count once more on that
+machine, so the restart from 1 shows that the kill erased a count that was
+there.
 
 Each run has its own directory, `target/acceptance/<time>/`. Machine
 consoles and every `bi` command with its output are in `logs/`; the
