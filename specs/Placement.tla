@@ -1,8 +1,8 @@
 ----------------------------- MODULE Placement -----------------------------
 (***************************************************************************)
 (* Placement of app units on machines, restart after a machine fails,     *)
-(* moving a unit with its state, and the change of voters that follows   *)
-(* a failure.                                                              *)
+(* moving a unit with its state, draining a machine before it goes down,  *)
+(* and the change of voters that follows a failure.                        *)
 (*                                                                         *)
 (* Every machine is a member of the mainframe from the start.  Some        *)
 (* members are voters; the rest receive the state and run units but do    *)
@@ -49,6 +49,15 @@
 (* only as the code admits a request: when the machine's view places the *)
 (* app here under the incarnation of the unit that runs it.               *)
 (*                                                                         *)
+(* A machine is drained before it is retired: Drain marks it draining and *)
+(* ends any move towards it.  A draining machine keeps running and        *)
+(* serving its units, still votes and can still fail, but nothing is      *)
+(* placed on it or moved to it; moves away from it go on.  FinishDrain    *)
+(* marks it down once the record shows nothing placed on it and no move   *)
+(* to or from it, checked when it applies, not on any machine's view.     *)
+(* Which unit moves off a draining machine, and when, is left to the      *)
+(* operator's BeginMove, so no drain is bound to finish.                  *)
+(*                                                                         *)
 (* `alive` is the environment's truth.  The leader never reads it: a dead  *)
 (* machine stays eligible until it is detected, and a live machine that    *)
 (* was silent for too long can be marked down by mistake (Suspect).        *)
@@ -72,9 +81,12 @@
 (* of the least loaded machine, its requirement that every voter          *)
 (* acknowledged recently before growing, its Prepare call, its routing of *)
 (* requests between machines and its serving lease (beyond SelfStop) are  *)
-(* left out; they only remove behaviours.  The model stops once the       *)
-(* bounds are used up and every duty is done; that is correct, so the     *)
-(* model configurations turn deadlock checking off.                       *)
+(* left out; they only remove behaviours.  A drain's record of the next   *)
+(* move id and of the apps it held is left out too: no rule reads it.  A  *)
+(* leader that marks a draining machine down at its time limit does what  *)
+(* Suspect does.  The model stops once the bounds are used up and every   *)
+(* duty is done; that is correct, so the model configurations turn        *)
+(* deadlock checking off.                                                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -88,6 +100,7 @@ CONSTANTS
     MaxMoves,       \* bound on moves begun; keeps the model finite
     MaxCount,       \* bound on a unit's counter; keeps the model finite
     MaxRestarts,    \* bound on units restarted on their machine; keeps the model finite
+    MaxDrains,      \* bound on machines drained; keeps the model finite
     ServeByView     \* TRUE: a unit answers only as the code admits a request
 
 ASSUME MachinesAssumption == IsFiniteSet(Machines) /\ Machines # {}
@@ -101,6 +114,7 @@ ASSUME MaxRedeploysAssumption == MaxRedeploys \in Nat
 ASSUME MaxMovesAssumption == MaxMoves \in Nat
 ASSUME MaxCountAssumption == MaxCount \in Nat
 ASSUME MaxRestartsAssumption == MaxRestarts \in Nat
+ASSUME MaxDrainsAssumption == MaxDrains \in Nat
 ASSUME ServeByViewAssumption == ServeByView \in BOOLEAN
 
 VARIABLES
@@ -121,11 +135,16 @@ VARIABLES
     redeploys,    \* number of times an app was deployed again
     restarts,     \* number of Restart steps so far; also the last restart's number
     continued,    \* continued[a]: history, the lineage a's current placement continues
-    answered      \* answered[a]: history, the highest count answered from continued[a]
+    answered,     \* answered[a]: history, the highest count answered from continued[a]
+    draining,     \* the machines the record shows draining, or down after draining
+    finished      \* history: the machines that went down by FinishDrain
 
 vars == <<alive, voters, down, deployed, incarnations, moves, log, view, unit,
           held, copies, replaced, crashes, suspicions, redeploys, restarts,
-          continued, answered>>
+          continued, answered, draining, finished>>
+
+\* What only Drain and FinishDrain change.
+drainVars == <<draining, finished>>
 
 \* An app that is not placed, including one that is not deployed yet.
 NoMachine == "none"
@@ -205,6 +224,9 @@ TypeOK ==
     /\ restarts \in 0..MaxRestarts
     /\ continued \in [Apps -> {NoLineage} \cup Lineages]
     /\ answered \in [Apps -> Counts]
+    /\ draining \subseteq Machines
+    /\ Cardinality(draining) <= MaxDrains
+    /\ finished \subseteq draining \cap down
 
 \* More than half of the machines in s are alive.
 MajorityAlive(s) == 2 * Cardinality(s \cap alive) > Cardinality(s)
@@ -250,6 +272,8 @@ Init ==
     /\ restarts = 0
     /\ continued = [a \in Apps |-> NoLineage]
     /\ answered = [a \in Apps |-> 0]
+    /\ draining = {}
+    /\ finished = {}
 
 -----------------------------------------------------------------------------
 (* The record: apps, placements and moves *)
@@ -281,31 +305,38 @@ Deploy(a) ==
             /\ UNCHANGED deployed
     /\ UNCHANGED <<alive, voters, down, moves, view, unit, held, copies,
                    replaced, crashes, suspicions, restarts>>
+    /\ UNCHANGED drainVars
 
 \* The leader places an app that has no placement on a machine that is not
-\* marked down, under a new incarnation.  The machine need not be a voter,
-\* and need not be alive: the leader cannot know about a crash it has not
-\* detected yet.  Any eligible machine may be chosen, which covers every
-\* placement policy.  The unit starts fresh there, a new lineage.
+\* marked down and not draining, under a new incarnation.  The machine need
+\* not be a voter, and need not be alive: the leader cannot know about a
+\* crash it has not detected yet.  Any eligible machine may be chosen, which
+\* covers every placement policy.  The unit starts fresh there, a new
+\* lineage.
 Place(a, m) ==
     /\ CanCommit
     /\ a \in deployed
     /\ placement[a] = NoPlacement
     /\ m \notin down
+    /\ m \notin draining
     /\ incarnations' = [incarnations EXCEPT ![a] = @ + 1]
     /\ Commit([placement EXCEPT ![a] = [node |-> m, inc |-> incarnations'[a], carried |-> NoMove]],
               moving)
     /\ Continue(a, <<incarnations'[a], 0>>)
     /\ UNCHANGED <<alive, voters, down, deployed, moves, view, unit, held, copies,
                    replaced, crashes, suspicions, redeploys, restarts>>
+    /\ UNCHANGED drainVars
 
 \* An operator moves a placed app to another machine that is not marked
-\* down.  One move at a time in the whole mainframe (MOVES_AT_ONCE).
+\* down and not draining.  One move at a time in the whole mainframe
+\* (MOVES_AT_ONCE).  The app's own machine may be draining: this is how a
+\* unit leaves a draining machine.
 BeginMove(a, m) ==
     /\ CanCommit
     /\ placement[a] # NoPlacement
     /\ placement[a].node # m
     /\ m \notin down
+    /\ m \notin draining
     /\ \A b \in Apps : moving[b] = NotMoving
     /\ moves < MaxMoves
     /\ moves' = moves + 1
@@ -313,6 +344,7 @@ BeginMove(a, m) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, view, unit, held,
                    copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 \* The source proposes completing the move once the target holds its copy
 \* (the target's acknowledgement).  The app is placed on the target under a
@@ -331,6 +363,7 @@ CompleteMove(a, id) ==
     /\ UNCHANGED <<alive, voters, down, deployed, moves, view, unit, held, copies,
                    replaced, crashes, suspicions, redeploys, restarts, continued,
                    answered>>
+    /\ UNCHANGED drainVars
 
 \* A move is given up: a step failed, or the leader's time limit passed.
 \* It may happen at any time while the move is in progress.  The placement
@@ -343,6 +376,7 @@ AbortMove(a, id) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, view, unit,
                    held, copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 -----------------------------------------------------------------------------
 (* What a machine runs *)
@@ -358,6 +392,7 @@ Observe(m) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, unit, held,
                    copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 \* The local rule: the running and held unit of a that m should have, from
 \* m's view and m's own units only.
@@ -401,6 +436,7 @@ Align(m, a) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 \* A running unit that is not frozen answers a request, and its count
 \* increases: the client is answered with the new count.  With ServeByView
@@ -420,6 +456,7 @@ Serve(m, a) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    held, copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued>>
+    /\ UNCHANGED drainVars
 
 \* A unit that can answer dies on its machine (a trap, a request stuck past
 \* its deadline, memory exhausted), and the machine starts it again from
@@ -439,6 +476,7 @@ Restart(m, a) ==
        ELSE UNCHANGED <<continued, answered>>
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    held, copies, replaced, crashes, suspicions, redeploys>>
+    /\ UNCHANGED drainVars
 
 -----------------------------------------------------------------------------
 (* Carrying a move out *)
@@ -461,6 +499,7 @@ Freeze(m, a) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    held, copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 \* The source hands a copy of a unit frozen for a move it still sees in
 \* progress to the target.  The copy stays in flight.
@@ -477,6 +516,7 @@ Send(m, a) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    unit, held, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 \* The target holds a copy only if its view shows that move in progress
 \* towards it.  A copy for a move it already holds changes nothing.
@@ -490,6 +530,7 @@ Accept(m, c) ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    unit, copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 -----------------------------------------------------------------------------
 (* Failure *)
@@ -511,9 +552,11 @@ Crash(m) ==
     /\ crashes' = crashes + 1
     /\ UNCHANGED <<voters, down, deployed, incarnations, moves, copies, replaced,
                    suspicions, redeploys, restarts, continued, answered>>
+    /\ UNCHANGED drainVars
 
-\* The shared effect of Detect and Suspect: the record marks m down, clears
-\* every placement on it, and ends every move to it or from it.
+\* The shared effect of Detect, Suspect and FinishDrain: the record marks m
+\* down, clears every placement on it, and ends every move to it or from
+\* it.  A machine that drained stays in draining: its record keeps the drain.
 MarkDown(m) ==
     /\ CanCommit
     /\ m \notin down
@@ -523,13 +566,15 @@ MarkDown(m) ==
                               THEN NotMoving
                               ELSE moving[a]])
 
-\* The leader marks a dead machine down.  This is the correct case.
+\* The leader marks a dead machine down.  This is the correct case.  A
+\* draining machine is detected as any other.
 Detect(m) ==
     /\ m \notin alive
     /\ MarkDown(m)
     /\ UNCHANGED <<alive, voters, deployed, incarnations, moves, view, unit, held,
                    copies, replaced, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 \* The leader marks a live machine down: it was silent for too long.
 Suspect(m) ==
@@ -540,6 +585,7 @@ Suspect(m) ==
     /\ UNCHANGED <<alive, voters, deployed, incarnations, moves, view, unit, held,
                    copies, replaced, crashes, redeploys, restarts, continued,
                    answered>>
+    /\ UNCHANGED drainVars
 
 \* A live machine that is marked down stops, losing what it was running.
 \* In the implementation it stops when it sees itself marked down, or when
@@ -551,6 +597,38 @@ SelfStop(m) ==
     /\ Halt(m)
     /\ UNCHANGED <<voters, down, deployed, incarnations, moves, copies, replaced,
                    crashes, suspicions, redeploys, restarts, continued, answered>>
+    /\ UNCHANGED drainVars
+
+-----------------------------------------------------------------------------
+(* Draining *)
+
+\* A machine that is not marked down and not draining starts to drain: an
+\* operator decommissions it.  Any move towards it ends; a move away from
+\* it goes on.  It keeps its units, its view and its vote.
+Drain(m) ==
+    /\ CanCommit
+    /\ m \notin down
+    /\ m \notin draining
+    /\ Cardinality(draining) < MaxDrains
+    /\ draining' = draining \cup {m}
+    /\ Commit(placement, [a \in Apps |-> IF moving[a].to = m THEN NotMoving ELSE moving[a]])
+    /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, view, unit,
+                   held, copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered, finished>>
+
+\* A draining machine is marked down once the record shows nothing placed on
+\* it and no move to it or from it (a move from it is of a unit placed on
+\* it).  The guard reads the record as the command applies, not the view of
+\* the machine that proposed it.  It may apply after the machine has died;
+\* its effect is then Detect's.
+FinishDrain(m) ==
+    /\ m \in draining
+    /\ \A a \in Apps : placement[a].node # m /\ moving[a].to # m
+    /\ MarkDown(m)
+    /\ finished' = finished \cup {m}
+    /\ UNCHANGED <<alive, voters, deployed, incarnations, moves, view, unit, held,
+                   copies, replaced, crashes, suspicions, redeploys, restarts,
+                   continued, answered, draining>>
 
 -----------------------------------------------------------------------------
 (* Who votes *)
@@ -559,7 +637,9 @@ SelfStop(m) ==
 \* for s, which is not a voter and not marked down.  The implementation
 \* requires that d has stopped acknowledging the leader, which is what the
 \* leader can see of "not alive".  s need not be alive: the leader last
-\* heard from it a moment ago and it may have died since.
+\* heard from it a moment ago and it may have died since.  s may be
+\* draining, as in the implementation, where only a machine marked down is
+\* never made a voter.
 Replace(d, s) ==
     /\ CanCommit
     /\ replaced = NoChange
@@ -573,6 +653,7 @@ Replace(d, s) ==
     /\ UNCHANGED <<alive, down, deployed, incarnations, moves, log, view, unit, held,
                    copies, crashes, suspicions, redeploys, restarts, continued,
                    answered>>
+    /\ UNCHANGED drainVars
 
 \* The leader starts adding two non-voters at once.  As with Replace, they
 \* need not be alive.
@@ -587,6 +668,7 @@ Grow(s1, s2) ==
     /\ UNCHANGED <<alive, down, deployed, incarnations, moves, log, view, unit, held,
                    copies, crashes, suspicions, redeploys, restarts, continued,
                    answered>>
+    /\ UNCHANGED drainVars
 
 \* The leader completes a change of voters.  CanCommit here means both the
 \* old and the new majority.
@@ -597,6 +679,7 @@ Finish ==
     /\ UNCHANGED <<alive, voters, down, deployed, incarnations, moves, log, view,
                    unit, held, copies, crashes, suspicions, redeploys, restarts,
                    continued, answered>>
+    /\ UNCHANGED drainVars
 
 \* Nothing removes a voter without putting another in its place.  A down
 \* voter with no replacement stays a voter: with three voters and one dead,
@@ -613,22 +696,25 @@ Next ==
     \/ \E a \in Apps, id \in MoveIds : CompleteMove(a, id) \/ AbortMove(a, id)
     \/ \E m \in Machines, c \in copies : Accept(m, c)
     \/ \E m \in Machines : Observe(m) \/ Crash(m) \/ Detect(m) \/ Suspect(m) \/ SelfStop(m)
+    \/ \E m \in Machines : Drain(m) \/ FinishDrain(m)
     \/ \E d, s \in Machines : Replace(d, s) \/ Grow(d, s)
     \/ Finish
 
 Spec == Init /\ [][Next]_vars
 
 \* Fairness is on the leader's and the machines' own duties, never on the
-\* environment (Crash, Suspect, Restart), the operator (Deploy, BeginMove)
-\* or the clients (Serve), and not on Grow, which the implementation may
-\* decline to do forever.
+\* environment (Crash, Suspect, Restart), the operator (Deploy, BeginMove,
+\* Drain) or the clients (Serve), and not on Grow, which the implementation
+\* may decline to do forever.  FinishDrain is not fair either: nothing here
+\* moves a draining machine's units off it, so a drain need not finish.
 \*
 \* Weak fairness is enough for each of them.  Once CanCommit is false it
 \* stays false, because machines never come back, so no duty that needs it
 \* can be enabled again and again by CanCommit flickering.  Every other way
 \* a duty is disabled is either doing it, or a step that can happen only
-\* finitely often (Crash, Suspect, Restart, Deploy and BeginMove are
-\* bounded, down and the voters only grow, and a view only moves forward).
+\* finitely often (Crash, Suspect, Restart, Deploy, BeginMove and Drain are
+\* bounded, down, draining and the voters only grow, and a view only moves
+\* forward).
 \*
 \* - Place is fair per app, over any machine: the property is that the app
 \*   gets some placement, not a particular one.
@@ -665,12 +751,13 @@ PlacedOnEligible ==
     \A a \in Apps : placement[a] # NoPlacement => placement[a].node \notin down
 
 \* At most one move is in progress, of a placed app, to another machine
-\* that is not marked down.
+\* that is not marked down and not draining.
 OneMoveAtATime ==
     \A a \in Apps : moving[a] # NotMoving =>
         /\ placement[a] # NoPlacement
         /\ placement[a].node # moving[a].to
         /\ moving[a].to \notin down
+        /\ moving[a].to \notin draining
         /\ \A b \in Apps \ {a} : moving[b] = NotMoving
 
 \* A machine that is not alive runs and holds nothing.
@@ -738,11 +825,23 @@ AnswersByView ==
               => /\ View(m).placement[a].node = m
                  /\ View(m).placement[a].inc = unit[m][a].inc]_vars
 
+\* A machine never goes down by FinishDrain while a unit is placed on it or
+\* a move goes to it or from it: a drain marks down only a machine that has
+\* nothing left to lose.  Stated on the record before the step, apart from
+\* FinishDrain's guard, so that a weaker guard does not weaken it.  A
+\* property of steps, so a configuration lists it under PROPERTIES.
+FinishDrainLeavesNothing ==
+    [][\A m \in finished' \ finished, a \in Apps :
+          /\ placement[a].node # m
+          /\ moving[a].to # m
+          /\ moving[a] # NotMoving => placement[a].node # m]_vars
+
 -----------------------------------------------------------------------------
 (* Liveness *)
 
-\* The record can change and some machine can still take a unit.
-Healthy == CanCommit /\ (alive \ down) # {}
+\* The record can change and some machine can still take a unit: one that
+\* is alive, not marked down and not draining.
+Healthy == CanCommit /\ (alive \ (down \cup draining)) # {}
 
 \* Some live machine runs a unit of a's current incarnation that is not
 \* frozen.

@@ -16,7 +16,8 @@ use crate::api::{
 };
 use crate::app::{Component, digest_from_hex, digest_to_hex};
 use crate::state::{
-    AppStatusLine, LastMoveStatus, MachineStatusLine, Outcome, Status, StorageStatus, UnitRestart,
+    AppStatusLine, DrainRecord, LastMoveStatus, MachineStatusLine, Outcome, Status, StorageStatus,
+    UnitRestart,
 };
 
 impl From<MachineStatusLine> for proto::MachineStatusLine {
@@ -28,6 +29,7 @@ impl From<MachineStatusLine> for proto::MachineStatusLine {
             arch: line.arch,
             status: proto::MachineStatus::from(line.status).into(),
             voter: line.voter,
+            drain: line.drain.map(proto::DrainRecord::from).into(),
             ..Default::default()
         }
     }
@@ -45,6 +47,11 @@ impl TryFrom<proto::MachineStatusLine> for MachineStatusLine {
             arch: message.arch,
             status: machine_status("MachineStatusLine.status", message.status)?,
             voter: message.voter,
+            drain: message
+                .drain
+                .into_option()
+                .map(DrainRecord::try_from)
+                .transpose()?,
         })
     }
 }

@@ -1,10 +1,11 @@
-//! The commands about machines to and from the messages of `proto/bigiron/v1/state.proto`.
+//! The commands about machines, and the record of a drain, to and from the messages of
+//! `proto/bigiron/v1/state.proto`.
 
 use big_iron_proto::generated::bigiron::v1 as proto;
 use proto::__buffa::oneof::command;
 
-use super::{WireError, WireFault, identity, present};
-use crate::state::MachineCommand;
+use super::{WireError, WireFault, app_name, ascending_set, identity, present};
+use crate::state::{DrainRecord, MachineCommand};
 
 impl From<MachineCommand> for command::Kind {
     fn from(command: MachineCommand) -> Self {
@@ -39,6 +40,18 @@ impl From<MachineCommand> for command::Kind {
                     ..Default::default()
                 })
             }
+
+            MachineCommand::Drain { node } => command::Kind::from(proto::DrainMachineCommand {
+                node,
+                ..Default::default()
+            }),
+
+            MachineCommand::FinishDrain { node } => {
+                command::Kind::from(proto::FinishDrainCommand {
+                    node,
+                    ..Default::default()
+                })
+            }
         }
     }
 }
@@ -66,10 +79,43 @@ impl TryFrom<command::Kind> for MachineCommand {
                 Ok(MachineCommand::MarkDown { node: down.node })
             }
 
+            command::Kind::DrainMachine(drain) => Ok(MachineCommand::Drain { node: drain.node }),
+            command::Kind::FinishDrain(finish) => {
+                Ok(MachineCommand::FinishDrain { node: finish.node })
+            }
+
             _ => Err(WireError {
                 field: "Command.kind",
                 fault: WireFault::UnknownValue,
             }),
         }
+    }
+}
+
+/// The apps in ascending order, as the set holds them.
+impl From<DrainRecord> for proto::DrainRecord {
+    fn from(drain: DrainRecord) -> Self {
+        proto::DrainRecord {
+            first_move_id: drain.first_move_id,
+            apps: drain.apps.into_iter().map(String::from).collect(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Refuses an app name outside the rule, and apps out of strictly ascending order.
+impl TryFrom<proto::DrainRecord> for DrainRecord {
+    type Error = WireError;
+
+    fn try_from(message: proto::DrainRecord) -> Result<Self, Self::Error> {
+        let apps = message
+            .apps
+            .into_iter()
+            .map(|app| app_name("DrainRecord.apps", app))
+            .collect::<Result<Vec<_>, WireError>>()?;
+        Ok(DrainRecord {
+            first_move_id: message.first_move_id,
+            apps: ascending_set("DrainRecord.apps", apps)?,
+        })
     }
 }

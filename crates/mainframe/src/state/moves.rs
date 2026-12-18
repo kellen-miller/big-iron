@@ -86,7 +86,7 @@ pub enum MoveFailure {
     /// The move took too long.
     TimedOut,
     /// The unit's placement changed under the move: its machine was marked down, or the app was
-    /// deployed again.
+    /// deployed again. Or the target began to drain.
     Superseded,
 }
 
@@ -187,6 +187,7 @@ impl State {
             return Outcome::rejected("the app is already placed on this machine");
         }
 
+        // A draining machine is not `Up`: nothing moves to it.
         if self.machines.get(&to).map(|record| record.status) != Some(MachineStatus::Up) {
             return Outcome::rejected("the machine is not up");
         }
@@ -248,22 +249,16 @@ impl State {
         Outcome::Applied
     }
 
-    /// Ends every move that the machine `node` going down breaks: one whose target it is
-    /// (`TargetFailed`) and one whose unit is placed on it (`Superseded`). The state is not given a
-    /// time, so each move ends at its start. Called before the placements on `node` are cleared.
-    pub(super) fn end_moves_broken_by(&mut self, node: NodeId) {
+    /// Ends every move for which `failure` names a reason, given the unit's placement and the
+    /// move: a machine going down or starting to drain ends the moves it breaks. The state is not
+    /// given a time, so each move ends at its start. Called before any placement changes.
+    pub(super) fn end_moves(&mut self, failure: impl Fn(&Placement, &Move) -> Option<MoveFailure>) {
         let broken: Vec<(AppName, Placement, Move, MoveFailure)> = self
             .placements
             .iter()
             .filter_map(|(app, placement)| {
                 let moving = self.moves.get(app)?;
-                let failure = if moving.to == node {
-                    MoveFailure::TargetFailed
-                } else if placement.node == node {
-                    MoveFailure::Superseded
-                } else {
-                    return None;
-                };
+                let failure = failure(placement, moving)?;
                 Some((app.clone(), *placement, *moving, failure))
             })
             .collect();

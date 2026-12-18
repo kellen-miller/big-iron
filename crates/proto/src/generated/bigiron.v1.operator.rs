@@ -18,6 +18,11 @@ pub struct MachineStatusLine {
     ///
     /// Field 6: `voter`
     pub voter: bool,
+    /// What the machine held when its drain began: while it drains and after it went down from
+    /// draining.
+    ///
+    /// Field 7: `drain`
+    pub drain: ::buffa::MessageField<DrainRecord, ::buffa::Inline<DrainRecord>>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -30,6 +35,7 @@ impl ::core::fmt::Debug for MachineStatusLine {
             .field("arch", &self.arch)
             .field("status", &self.status)
             .field("voter", &self.voter)
+            .field("drain", &self.drain)
             .finish()
     }
 }
@@ -86,6 +92,14 @@ impl ::buffa::Message for MachineStatusLine {
         if self.voter {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if self.drain.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.drain.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -121,6 +135,14 @@ impl ::buffa::Message for MachineStatusLine {
         }
         if self.voter {
             ::buffa::types::put_bool_field(6u32, self.voter, buf);
+        }
+        if self.drain.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                7u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.drain.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -183,6 +205,17 @@ impl ::buffa::Message for MachineStatusLine {
                 )?;
                 self.voter = ::buffa::types::decode_bool(buf)?;
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.drain.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -197,6 +230,7 @@ impl ::buffa::Message for MachineStatusLine {
         self.arch.clear();
         self.status = ::buffa::EnumValue::from(0);
         self.voter = false;
+        self.drain = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }

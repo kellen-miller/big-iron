@@ -5,7 +5,7 @@ use big_iron_proto::generated::bigiron::v1 as proto;
 use buffa::{EnumValue, Message as _};
 
 use super::apps::{deploy, incarnation_of, mainframe, name, place};
-use super::{FOUNDER, NOW, assert_rejected_without_change, mark_down};
+use super::{FOUNDER, NOW, assert_rejected_for, assert_rejected_without_change, mark_down};
 use crate::state::{
     Command, LastMove, LastMoveStatus, MOVES_AT_ONCE, Move, MoveCommand, MoveEnd, MoveFailure,
     MoveStatus, NodeId, Outcome, Placement, STALE_MOVE_ID, State,
@@ -21,7 +21,7 @@ const JOINER: NodeId = 21;
 /// A machine marked down.
 const GONE: NodeId = 22;
 /// When the moves of these tests end.
-const LATER: u64 = NOW + 5;
+pub(super) const LATER: u64 = NOW + 5;
 const FAILURES: [MoveFailure; 7] = [
     MoveFailure::Busy,
     MoveFailure::HoldsHandles,
@@ -38,7 +38,7 @@ struct Refusal {
     reason: &'static str,
 }
 
-fn begin(id: u64, app: &str, to: NodeId) -> Command {
+pub(super) fn begin(id: u64, app: &str, to: NodeId) -> Command {
     Command::Move(MoveCommand::Begin {
         id,
         app: name(app),
@@ -47,7 +47,7 @@ fn begin(id: u64, app: &str, to: NodeId) -> Command {
     })
 }
 
-fn complete(app: &str, id: u64) -> Command {
+pub(super) fn complete(app: &str, id: u64) -> Command {
     Command::Move(MoveCommand::Complete {
         app: name(app),
         id,
@@ -56,7 +56,7 @@ fn complete(app: &str, id: u64) -> Command {
     })
 }
 
-fn abort(app: &str, id: u64, reason: MoveFailure) -> Command {
+pub(super) fn abort(app: &str, id: u64, reason: MoveFailure) -> Command {
     Command::Move(MoveCommand::Abort {
         app: name(app),
         id,
@@ -65,7 +65,7 @@ fn abort(app: &str, id: u64, reason: MoveFailure) -> Command {
     })
 }
 
-fn applied(state: &mut State, command: &Command) {
+pub(super) fn applied(state: &mut State, command: &Command) {
     assert_eq!(state.apply(command), Outcome::Applied, "{command}");
 }
 
@@ -75,7 +75,7 @@ fn placement_of(state: &State, app: &str) -> Option<Placement> {
 
 /// The mainframe of the apps tests with the apps `web` and `api` placed on the founder, and `idle`
 /// deployed and not placed.
-fn placed() -> State {
+pub(super) fn placed() -> State {
     let mut state = mainframe();
     for (app, port) in [("web", 8080), ("api", 8081), ("idle", 8082)] {
         applied(&mut state, &deploy(app, port, b"wasm"));
@@ -95,7 +95,7 @@ fn moving() -> State {
     state
 }
 
-fn read_back(state: &State) -> State {
+pub(super) fn read_back(state: &State) -> State {
     let bytes = proto::State::from(state.clone()).encode_to_vec();
     State::try_from(proto::State::decode_from_slice(&bytes).expect("decode")).expect("state")
 }
@@ -163,18 +163,7 @@ fn a_move_that_cannot_begin_is_rejected_for_its_reason_and_changes_nothing() {
     ];
 
     for Refusal { command, reason } in refusals {
-        let before = encode_state(&state);
-        assert_eq!(
-            state.apply(&command),
-            Outcome::Rejected {
-                reason: reason.to_owned()
-            },
-            "{command}"
-        );
-        assert!(
-            encode_state(&state) == before,
-            "{command} changed the state"
-        );
+        assert_rejected_for(&mut state, &command, reason);
     }
 }
 

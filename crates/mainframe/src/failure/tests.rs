@@ -3,6 +3,7 @@ use std::time::Duration;
 use super::{FAILURE_GRACE, suspects};
 use crate::membership::Observation;
 use crate::membership::tests::{LEADER, gone, mainframe, mark_down, ready, seen, set, silent};
+use crate::state::{Command, MachineCommand, MachineStatus, Outcome};
 
 #[test]
 fn nobody_silent_marks_nobody_down() {
@@ -65,6 +66,27 @@ fn a_down_machine_is_never_marked_down_again() {
             &seen(&[(2, ready()), (3, gone()), (4, gone())])
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn a_draining_machine_silent_past_the_grace_is_marked_down_as_any_other() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[], &[]);
+    let drain = Command::Machine(MachineCommand::Drain { node: 3 });
+    assert_eq!(state.apply(&drain), Outcome::Applied);
+    assert!(
+        suspects(&state, LEADER, &seen(&[(2, ready()), (3, silent())])).is_empty(),
+        "a drain is not a verdict"
+    );
+
+    assert_eq!(
+        suspects(&state, LEADER, &seen(&[(2, ready()), (3, gone())])),
+        vec![3]
+    );
+    mark_down(&mut state, 3);
+    assert_eq!(
+        state.machine(3).map(|record| record.status),
+        Some(MachineStatus::Down)
     );
 }
 

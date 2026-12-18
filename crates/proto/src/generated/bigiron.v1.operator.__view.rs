@@ -20,6 +20,13 @@ pub struct MachineStatusLineView<'a> {
     ///
     /// Field 6: `voter`
     pub voter: bool,
+    /// What the machine held when its drain began: while it drains and after it went down from
+    /// draining.
+    ///
+    /// Field 7: `drain`
+    pub drain: ::buffa::MessageFieldView<
+        super::super::__buffa::view::DrainRecordView<'a>,
+    >,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for MachineStatusLineView<'a> {
@@ -110,6 +117,27 @@ impl<'a> ::buffa::MessageView<'a> for MachineStatusLineView<'a> {
                 )?;
                 view.voter = ::buffa::types::decode_bool(&mut cur)?;
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                match view.drain.as_mut() {
+                    Some(existing) => {
+                        ::buffa::MessageView::merge_into_view(existing, sub, __sub_ctx)?
+                    }
+                    None => {
+                        view.drain = ::buffa::MessageFieldView::set(
+                            <super::super::__buffa::view::DrainRecordView as ::buffa::MessageView>::decode_view_ctx(
+                                sub,
+                                __sub_ctx,
+                            )?,
+                        );
+                    }
+                }
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -146,6 +174,15 @@ impl<'a> ::buffa::MessageView<'a> for MachineStatusLineView<'a> {
             arch: self.arch.to_string(),
             status: self.status,
             voter: self.voter,
+            drain: match self.drain.as_option() {
+                Some(v) => {
+                    ::buffa::MessageField::<
+                        super::super::DrainRecord,
+                        ::buffa::Inline<super::super::DrainRecord>,
+                    >::some(v.to_owned_from_source(__buffa_src)?)
+                }
+                None => ::buffa::MessageField::none(),
+            },
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -183,6 +220,14 @@ impl<'a> ::buffa::ViewEncode<'a> for MachineStatusLineView<'a> {
         if self.voter {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if self.drain.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.drain.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -219,6 +264,14 @@ impl<'a> ::buffa::ViewEncode<'a> for MachineStatusLineView<'a> {
         }
         if self.voter {
             ::buffa::types::put_bool_field(6u32, self.voter, buf);
+        }
+        if self.drain.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                7u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.drain.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -348,6 +401,16 @@ impl MachineStatusLineOwnedView {
     #[must_use]
     pub fn voter(&self) -> bool {
         self.0.reborrow().voter
+    }
+    /// What the machine held when its drain began: while it drains and after it went down from
+    /// draining.
+    ///
+    /// Field 7: `drain`
+    #[must_use]
+    pub fn drain(
+        &self,
+    ) -> &::buffa::MessageFieldView<super::super::__buffa::view::DrainRecordView<'_>> {
+        &self.0.reborrow().drain
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<MachineStatusLineView<'static>>>

@@ -122,6 +122,14 @@ pub use self::__buffa::view::MarkMachineDownCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::MarkMachineDownCommandOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::DrainMachineCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainMachineCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::FinishDrainCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::FinishDrainCommandOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::DeployAppCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::DeployAppCommandOwnedView;
@@ -177,6 +185,10 @@ pub use self::__buffa::view::RejectedOwnedView;
 pub use self::__buffa::view::MachineRecordView;
 #[doc(inline)]
 pub use self::__buffa::view::MachineRecordOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainRecordView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainRecordOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::AppRecordView;
 #[doc(inline)]

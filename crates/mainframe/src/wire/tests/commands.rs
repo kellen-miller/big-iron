@@ -43,6 +43,10 @@ fn every_command_round_trips() {
             }),
         Command::Machine(MachineCommand::MarkDown { .. }) =>
             Command::Machine(MachineCommand::MarkDown { node: 2 }),
+        Command::Machine(MachineCommand::Drain { .. }) =>
+            Command::Machine(MachineCommand::Drain { node: 3 }),
+        Command::Machine(MachineCommand::FinishDrain { .. }) =>
+            Command::Machine(MachineCommand::FinishDrain { node: 4 }),
         Command::App(AppCommand::Deploy { .. }) =>
             Command::App(AppCommand::Deploy {
                 name: app("web"),

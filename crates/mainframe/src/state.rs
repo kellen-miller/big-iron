@@ -110,6 +110,20 @@ pub enum MachineStatus {
     Up,
     /// Marked down. It never comes back; a machine that boots again joins under a new id.
     Down,
+    /// Up and giving up its units before it goes down: it still serves them and still votes, but
+    /// nothing is placed on it or moved to it.
+    Draining,
+}
+
+/// What a machine held when its drain began, kept while it drains and after it went down from
+/// draining. No time is recorded: the leader counts a drain's limit on its own clock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DrainRecord {
+    /// [`State::next_move_id`] when the drain began: a move of the drain has this id or a larger
+    /// one, so a move of a unit that ended before the drain is not taken for one of the drain's.
+    pub first_move_id: u64,
+    /// The apps placed on the machine when the drain began.
+    pub apps: BTreeSet<AppName>,
 }
 
 /// What a key asks to be admitted as, and what it was admitted as.
@@ -182,6 +196,8 @@ impl Outcome {
 pub struct MachineRecord {
     pub info: MachineInfo,
     pub status: MachineStatus,
+    /// Present while the machine drains, and after it went down from draining.
+    pub drain: Option<DrainRecord>,
 }
 
 /// A deployed app.
@@ -283,6 +299,9 @@ pub struct MachineStatusLine {
     pub status: MachineStatus,
     /// Whether the node is in the newest voter set.
     pub voter: bool,
+    /// What the machine held when its drain began, while it drains and after it went down from
+    /// draining.
+    pub drain: Option<DrainRecord>,
 }
 
 /// The replicated state. Every machine holds an equal copy, changed only by [`State::apply`] and
@@ -488,6 +507,7 @@ impl State {
                 arch: record.info.arch.clone(),
                 status: record.status,
                 voter: self.voters.contains(&node),
+                drain: record.drain.clone(),
             })
             .collect();
         machines.sort_by(|a, b| a.name.cmp(&b.name).then(a.node.cmp(&b.node)));

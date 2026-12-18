@@ -63,6 +63,7 @@ fn placements_the_counter_and_restarts_survive_a_snapshot() {
         MachineRecord {
             info: info("alpha"),
             status: MachineStatus::Up,
+            drain: None,
         },
     );
     state.last_move_id = 5;

@@ -54,6 +54,10 @@ pub mod command {
             ::buffa::alloc::boxed::Box<super::super::super::CompleteMoveCommand>,
         ),
         AbortMove(::buffa::alloc::boxed::Box<super::super::super::AbortMoveCommand>),
+        DrainMachine(
+            ::buffa::alloc::boxed::Box<super::super::super::DrainMachineCommand>,
+        ),
+        FinishDrain(::buffa::alloc::boxed::Box<super::super::super::FinishDrainCommand>),
     }
     impl ::buffa::Oneof for Kind {}
     impl From<super::super::super::FoundCommand> for Kind {
@@ -157,6 +161,27 @@ pub mod command {
     }
     impl From<super::super::super::AbortMoveCommand> for ::core::option::Option<Kind> {
         fn from(v: super::super::super::AbortMoveCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::DrainMachineCommand> for Kind {
+        fn from(v: super::super::super::DrainMachineCommand) -> Self {
+            Self::DrainMachine(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::DrainMachineCommand>
+    for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::DrainMachineCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::FinishDrainCommand> for Kind {
+        fn from(v: super::super::super::FinishDrainCommand) -> Self {
+            Self::FinishDrain(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::FinishDrainCommand> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::FinishDrainCommand) -> Self {
             Self::Some(Kind::from(v))
         }
     }

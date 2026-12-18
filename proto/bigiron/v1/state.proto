@@ -43,6 +43,8 @@ enum MachineStatus {
   MACHINE_STATUS_UP = 2;
   // Marked down for good.
   MACHINE_STATUS_DOWN = 3;
+  // Giving up its units before it goes down: nothing is placed on it or moved to it.
+  MACHINE_STATUS_DRAINING = 4;
 }
 
 // What a key asks to be admitted as, and what it was admitted as.
@@ -81,6 +83,8 @@ message Command {
     BeginMoveCommand begin_move = 8;
     CompleteMoveCommand complete_move = 9;
     AbortMoveCommand abort_move = 10;
+    DrainMachineCommand drain_machine = 11;
+    FinishDrainCommand finish_drain = 12;
   }
 }
 
@@ -109,6 +113,17 @@ message AdmitMachineCommand {
 
 // Marks a machine down for good.
 message MarkMachineDownCommand {
+  uint64 node = 1;
+}
+
+// Starts draining a machine that is up: records what it holds and ends any move towards it.
+message DrainMachineCommand {
+  uint64 node = 1;
+}
+
+// Marks a draining machine down. Applied only while nothing is placed on it and no move is in
+// progress to or from it.
+message FinishDrainCommand {
   uint64 node = 1;
 }
 
@@ -242,6 +257,17 @@ message Rejected {
 message MachineRecord {
   MachineInfo info = 1;
   MachineStatus status = 2;
+  // Present while the machine drains, and after it went down from draining.
+  DrainRecord drain = 3;
+}
+
+// What a machine held when its drain began.
+message DrainRecord {
+  // The id the next move had when the drain began: every move the drain begins has this id or a
+  // larger one.
+  uint64 first_move_id = 1;
+  // The apps placed on the machine when the drain began, in strictly ascending order.
+  repeated string apps = 2;
 }
 
 // A deployed app.
