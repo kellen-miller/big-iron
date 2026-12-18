@@ -14,9 +14,9 @@ use anyhow::{Context, Result, bail};
 
 use super::bi::Bi;
 use super::{
-    AppEndpoint, BOOT_LIMIT, COUNTER_PORT, FOUNDED_LINE, Formed, JOIN_CODE_SYMBOLS, JOIN_LIMIT,
-    MACHINE_PORT, MACHINES, Progress, READY_LINE, UNCOMMISSIONED_WAIT, UNIT_PORT, USER_NET_GATEWAY,
-    USER_NET_PREFIX, WAITING_LINE,
+    AppEndpoint, BOOT_LIMIT, COUNTER_PORT, FOUNDED_LINE, FRONT_PORT, Formed, JOIN_CODE_SYMBOLS,
+    JOIN_LIMIT, MACHINE_PORT, MACHINES, Progress, READY_LINE, UNCOMMISSIONED_WAIT, UNIT_PORT,
+    USER_NET_GATEWAY, USER_NET_PREFIX, WAITING_LINE,
 };
 use crate::hub::Hub;
 use crate::image::{self, Arch, ImagePaths};
@@ -171,7 +171,7 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
     progress.step("3. start the hub and choose the machines");
     let hub = Hub::start(&env::temp_dir().join(format!("big-iron-hub-{}.sock", process::id())))?;
     println!("acceptance: hub listening on {}", hub.socket().display());
-    let listeners = (0..MACHINES * 3)
+    let listeners = (0..MACHINES * 4)
         .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
         .collect::<io::Result<Vec<_>>>()
         .context("cannot find free local ports")?;
@@ -183,7 +183,7 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
     drop(listeners);
 
     // Each machine's spec, with the host endpoint forwarded to its machine port, and the host
-    // endpoints forwarded to its two unit ports.
+    // endpoints forwarded to its three unit ports.
     let mut specs: Vec<(VmSpec, SocketAddr)> = Vec::new();
     let mut app_endpoints: Vec<AppEndpoint> = Vec::new();
     for (index, (arch, image)) in [
@@ -199,8 +199,9 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
         let mac = format!("52:54:00:00:01:{number:02x}");
         app_endpoints.push(AppEndpoint {
             machine: name.clone(),
-            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[3 * index + 1])),
-            counter_endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[3 * index + 2])),
+            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[4 * index + 1])),
+            counter_endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[4 * index + 2])),
+            front_endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, ports[4 * index + 3])),
         });
         let spec = VmSpec {
             kernel_arguments: vec![
@@ -209,16 +210,20 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
             ],
             host_forwards: vec![
                 HostForward {
-                    host_port: ports[3 * index],
+                    host_port: ports[4 * index],
                     guest_port: MACHINE_PORT,
                 },
                 HostForward {
-                    host_port: ports[3 * index + 1],
+                    host_port: ports[4 * index + 1],
                     guest_port: UNIT_PORT,
                 },
                 HostForward {
-                    host_port: ports[3 * index + 2],
+                    host_port: ports[4 * index + 2],
                     guest_port: COUNTER_PORT,
+                },
+                HostForward {
+                    host_port: ports[4 * index + 3],
+                    guest_port: FRONT_PORT,
                 },
             ],
             peer_network: Some(PeerNetwork {
@@ -233,7 +238,7 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
         };
         specs.push((
             spec,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, ports[3 * index])),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, ports[4 * index])),
         ));
     }
 

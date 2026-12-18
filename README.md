@@ -46,7 +46,10 @@ this (which machine gets the app, and the time, vary):
     acceptance: moved counter from machine-1 (aarch64) to machine-3 (x86_64), frozen 3.1 s
     acceptance: 68 calls across the move, 0 failed, counts unbroken, answered by machine-1 then machine-3, longest wait 3.1 s
     acceptance: counter holds 16 MiB intact on machine-3
-    acceptance: counter answered 100 on machine-2 before the kill
+    acceptance: app front placed on machine-2
+    acceptance: front on machine-2 called counter on machine-3: counter=101
+    acceptance: a call outside the mainframe was refused
+    acceptance: counter answered 102 on machine-2 before the kill
     acceptance: killed machine-2
     acceptance: app hello placed on machine-1
     acceptance: counter restarted from 1 after its machine was killed
@@ -59,6 +62,13 @@ keeps its state between requests, through whichever machine they enter, that
 deploying it again starts it from 1, and that a counter whose machine is
 killed starts from 1 on another machine. The run moves the counter onto the
 machine it then kills, so that last line appears every time.
+
+The third app, `front`, answers `GET /` with what `http://counter.internal/`
+says, an ordinary HTTP call by name. The run puts `front` on a different
+machine from the counter (moving it with `bi app move` if it was placed
+beside it), calls it through the machine that runs neither, and requires it
+to answer with the next count. Its `/outside` calls a host that is not an
+app, which must be refused.
 
 The two `moved` lines show the counter moving, with 16 MiB of state, from a
 machine of one CPU type to a machine of the other and back, with `bi app move`.
