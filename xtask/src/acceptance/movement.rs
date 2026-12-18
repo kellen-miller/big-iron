@@ -112,7 +112,7 @@ fn move_counter(
         target.name
     ));
     let move_started = Instant::now();
-    let frozen = run_move(&formed.bi, &target.name)?;
+    let frozen = run_move(&formed.bi, COUNTER_NAME, &target.name)?;
     callers.wait_for_more(CALLS_AFTER_MOVE, formed.calls_limit())?;
     let mut calls = callers.stop()?;
 
@@ -183,7 +183,7 @@ pub(super) fn move_counter_onto(
     }
 
     progress.step(format!("15. bi app move {COUNTER_NAME} {machine}"));
-    run_move(&formed.bi, machine)?;
+    run_move(&formed.bi, COUNTER_NAME, machine)?;
     formed.bi.poll_status(
         &formed.endpoints,
         &format!("{COUNTER_NAME} placed on {machine}"),
@@ -194,11 +194,11 @@ pub(super) fn move_counter_onto(
     Ok(())
 }
 
-/// Runs `bi app move counter <machine>`, requires the `moved` line with a frozen time that passes
+/// Runs `bi app move <app> <machine>`, requires the `moved` line with a frozen time that passes
 /// [`check_frozen`], and returns that time in seconds as it prints it.
-fn run_move(bi: &Bi, machine: &str) -> Result<String> {
-    let output = bi.run(&["app", "move", COUNTER_NAME, machine])?;
-    let prefix = format!("moved {COUNTER_NAME} to {machine} with its state (frozen ");
+pub(super) fn run_move(bi: &Bi, app: &str, machine: &str) -> Result<String> {
+    let output = bi.run(&["app", "move", app, machine])?;
+    let prefix = format!("moved {app} to {machine} with its state (frozen ");
     let frozen = output
         .lines()
         .find_map(|line| {

@@ -2,13 +2,16 @@
 //! one hub, form one mainframe; an app is deployed and answers through every machine; a second app
 //! that keeps a count is deployed and counts through every machine, and starts again from 1 when
 //! deployed again; the counter is moved with its state between CPU types and back while callers
-//! keep requests in flight, and reads its held memory back after each move; the machine running
-//! the first app, with the counter moved onto it and still counting there, is killed, the first
-//! app answers again from another machine and the counter starts from 1. The rig plays the
-//! operator: it runs the `bi` binary the way a person would and reads each new machine's join
-//! code off that machine's console. No secret is passed to any machine.
+//! keep requests in flight, and reads its held memory back after each move; a third app, deployed
+//! on a machine other than the counter's, calls the counter by name, and is refused a call outside
+//! the mainframe; the machine running the first app, with the counter moved onto it and still
+//! counting there, is killed, the first app answers again from another machine and the counter
+//! starts from 1. The rig plays the operator: it runs the `bi` binary the way a person would and
+//! reads each new machine's join code off that machine's console. No secret is passed to any
+//! machine.
 
 mod bi;
+mod calls;
 mod formation;
 mod http;
 mod movement;
@@ -84,6 +87,10 @@ const APP_GREETING: &str = "hello from big iron\n";
 const COUNTER_PORT: u16 = 8081;
 /// The name the counter app is deployed as.
 const COUNTER_NAME: &str = "counter";
+/// The port the front app answers on inside every machine.
+const FRONT_PORT: u16 = 8082;
+/// The name the front app is deployed as.
+const FRONT_NAME: &str = "front";
 /// The response header naming the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
 
@@ -92,11 +99,13 @@ const MACHINES: usize = 3;
 /// The symbols in a join code, without its dashes.
 const JOIN_CODE_SYMBOLS: usize = 20;
 
-/// A machine's name and the host endpoints forwarded to its [`UNIT_PORT`] and [`COUNTER_PORT`].
+/// A machine's name and the host endpoints forwarded to its [`UNIT_PORT`], [`COUNTER_PORT`] and
+/// [`FRONT_PORT`].
 struct AppEndpoint {
     machine: String,
     endpoint: SocketAddr,
     counter_endpoint: SocketAddr,
+    front_endpoint: SocketAddr,
 }
 
 /// The rig once the mainframe is formed. `machines[i]`, `endpoints[i]` (forwarded to its
@@ -160,6 +169,7 @@ fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) ->
     deploy_app(root, &formed, progress)?;
     let last_count = counter_steps(root, &formed, progress)?;
     let last_count = movement::move_steps(&formed, last_count, progress)?;
+    let last_count = calls::front_steps(root, &formed, last_count, progress)?;
     let killed = fail_over(&mut formed, last_count, progress)?;
 
     // 17. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
