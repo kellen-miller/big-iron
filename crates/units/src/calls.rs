@@ -17,6 +17,12 @@
 //! the callee's write. The callee finishes on its own. A store holds at most [`UNIT_CALLS`] calls
 //! open, from the moment they are sent until their answer body is dropped; one more is refused
 //! with an error the guest can handle.
+//!
+//! A caller that drops a stateless unit's request, or its response body, ends it: the task that
+//! runs the guest is told to stop, and once it has, which is just after the drop and not at once,
+//! the store goes with the request's calls, and the request's turn, place and spot in the unit's
+//! line are free again. A stateful unit's request does not end when its caller leaves: its calls
+//! go when it ends, as above, and its turn once the guest's task for it has exited.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};

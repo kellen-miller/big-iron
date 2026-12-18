@@ -13,7 +13,7 @@ use big_iron_units::{
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full};
-use tokio::sync::{Barrier, oneshot};
+use tokio::sync::{Barrier, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -23,8 +23,11 @@ use guests::{component, get, install, send, start_units, text};
 const STATEFUL: &str = "stateful";
 /// The WASI 0.2 guest, whose store serves one request.
 const MISBEHAVE: &str = "misbehave";
-/// How long the tests let a capture wait.
+/// How long the tests let a capture wait, or a request reach its call.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How soon a request that has ended, or whose caller has dropped it, gives back its turn and
+/// gives up its calls. Neither happens at once: the guest's task lets go of them, just after.
+const GIVEN_BACK: Duration = Duration::from_secs(1);
 /// Every header the machine keeps to itself begins with this.
 const INTERNAL_PREFIX: &str = "x-big-iron-";
 
@@ -41,7 +44,7 @@ struct Made {
 /// was given, once `together` calls are waiting for their answers; never answers a call to
 /// `hold.internal`, and tells `dropped` when it gives that up; and refuses every other call.
 struct Record {
-    made: Mutex<Vec<Made>>,
+    made: watch::Sender<Vec<Made>>,
     together: Arc<Barrier>,
     dropped: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -61,17 +64,29 @@ impl Drop for Held {
 impl Record {
     fn new(together: usize) -> Arc<Record> {
         Arc::new(Record {
-            made: Mutex::new(Vec::new()),
+            made: watch::Sender::new(Vec::new()),
             together: Arc::new(Barrier::new(together)),
             dropped: Mutex::new(None),
         })
     }
 
     fn made(&self) -> Vec<Made> {
-        self.made
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.made.borrow().clone()
+    }
+
+    /// Waits until `count` calls have been made, at most [`PATIENCE`].
+    async fn made_at_least(&self, count: usize) {
+        let mut calls = self.made.subscribe();
+        let enough = calls.wait_for(|made| made.len() >= count);
+        let waited = tokio::time::timeout(PATIENCE, enough)
+            .await
+            .is_ok_and(|seen| seen.is_ok());
+        assert!(
+            waited,
+            "{} of {count} calls were made: {:?}",
+            self.made().len(),
+            self.made()
+        );
     }
 
     /// Hears when the next call to `hold.internal` is given up.
@@ -90,14 +105,13 @@ impl Outbound for Record {
             .map(|name| name.as_str().to_owned())
             .filter(|name| name.starts_with(INTERNAL_PREFIX))
             .collect();
-        self.made
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Made {
+        self.made.send_modify(|made| {
+            made.push(Made {
                 target: request.uri().to_string(),
                 from: from.clone(),
                 internal,
             });
+        });
         let host = request.uri().host().unwrap_or_default().to_owned();
         let together = Arc::clone(&self.together);
         let held = Held(
@@ -166,6 +180,24 @@ fn made_by(made: &Made, app: &str, hops: u32, before: Instant, after: Instant) {
         "the guest set {:?}",
         made.internal
     );
+}
+
+/// Requires each of the `count` turns of `app` to come back within [`GIVEN_BACK`] of the requests
+/// that held them having ended, waiting for them as a request from outside does, and then gives
+/// them back.
+async fn every_turn_given_back(units: &Units, app: &str, count: usize) {
+    let deadline = Instant::now() + GIVEN_BACK;
+    let mut turns = Vec::new();
+    while turns.len() < count {
+        let Ok(turn) = tokio::time::timeout_at(deadline, units.admit(app, Queue::Wait)).await
+        else {
+            panic!(
+                "{app}: {} of {count} turns came back within {GIVEN_BACK:?}",
+                turns.len()
+            );
+        };
+        turns.push(turn.unwrap_or_else(|error| panic!("{app}: no turn: {error}")));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -252,6 +284,9 @@ async fn a_call_queued_only_while_frozen_waits_out_the_freeze() {
             turn.handle(get("/")).await
         })
     };
+    // Nothing shows that the call waits rather than being on its way. The pause is time in which
+    // a turn the frozen unit gave would have been used: a late machine can make the check below
+    // miss such a turn, never fail when there was none.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "a frozen unit gave a turn");
 
@@ -262,31 +297,38 @@ async fn a_call_queued_only_while_frozen_waits_out_the_freeze() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_queued_only_while_frozen_is_refused_when_every_turn_is_taken() {
-    let (units, _) = recording(STATEFUL, &Record::new(1)).await;
+    // No call is answered until every request has made one and the test lets them go.
+    let record = Record::new(STATEFUL_TURNS + 1);
+    let (units, _) = recording(STATEFUL, &record).await;
     let busy: Vec<_> = (0..STATEFUL_TURNS)
-        .map(|_| asking(&units, STATEFUL, "/late?ms=1000", 0))
+        .map(|_| asking(&units, STATEFUL, "/call/peer.internal/x", 0))
         .collect();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A request holds its turn while its call waits for an answer.
+    record.made_at_least(STATEFUL_TURNS).await;
 
     let refused = units.admit(STATEFUL, Queue::OnlyWhileFrozen).await;
     assert_eq!(refused.err(), Some(UnitError::Full));
 
+    record.together.wait().await;
     for request in busy {
-        assert!(request.await.unwrap().starts_with("counter="));
+        assert_eq!(request.await.unwrap(), "status=200 hops=1\n");
     }
 
+    // A request keeps its turn until the guest's task for it has exited, after its answer.
+    every_turn_given_back(&units, STATEFUL, STATEFUL_TURNS).await;
     let admitted = units.admit(STATEFUL, Queue::OnlyWhileFrozen).await;
     assert!(admitted.is_ok(), "no turn once they were free");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_queued_only_while_frozen_is_refused_when_a_stateless_unit_is_full() {
-    let (units, _) = recording(MISBEHAVE, &Record::new(1)).await;
-    // Each waits for a call that is never answered.
+    let record = Record::new(1);
+    let (units, _) = recording(MISBEHAVE, &record).await;
+    // Each holds its turn while it waits for a call that is never answered.
     let busy: Vec<_> = (0..UNIT_CONCURRENCY)
         .map(|_| asking(&units, MISBEHAVE, "/call/hold.internal/", 0))
         .collect();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    record.made_at_least(UNIT_CONCURRENCY).await;
 
     let refused = units.admit(MISBEHAVE, Queue::OnlyWhileFrozen).await;
     assert_eq!(refused.err(), Some(UnitError::Full));
@@ -296,23 +338,26 @@ async fn a_call_queued_only_while_frozen_is_refused_when_a_stateless_unit_is_ful
         assert!(request.await.unwrap_err().is_cancelled());
     }
 
+    // Dropping a request only tells the task that runs its guest to stop; its turn comes back once
+    // that task has.
+    every_turn_given_back(&units, MISBEHAVE, UNIT_CONCURRENCY).await;
     let admitted = units.admit(MISBEHAVE, Queue::OnlyWhileFrozen).await;
     assert!(admitted.is_ok(), "no turn once the requests were gone");
 }
 
 /// Starts a call from `app` that is never answered, and ends it with `ending`, which must give
-/// the call up within a second.
+/// the call up within [`GIVEN_BACK`].
 async fn given_up(app: &'static str, ending: impl AsyncFnOnce(&Arc<Units>, JoinHandle<String>)) {
     let record = Record::new(1);
     let (units, _) = recording(app, &record).await;
     let dropped = record.when_dropped();
 
     let request = asking(&units, app, "/call/hold.internal/", 0);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    record.made_at_least(1).await;
     assert_eq!(record.made().len(), 1, "{app}");
     ending(&units, request).await;
 
-    let given_up = tokio::time::timeout(Duration::from_secs(1), dropped).await;
+    let given_up = tokio::time::timeout(GIVEN_BACK, dropped).await;
     assert!(
         matches!(given_up, Ok(Ok(()))),
         "{app}: the call outlived its request"
