@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use big_iron_units::{Snapshot, UnitId, Units};
 
-use crate::guests::{component, get, install, send, text};
+use crate::guests::{component, get, install, send, start_units, text};
 
 /// A guest that counts, grows its memory and holds handles on request.
 pub(crate) const STATEFUL: &str = "stateful";
@@ -28,7 +28,7 @@ pub(crate) async fn ask(units: &Units, app: &str, path: &str) -> String {
 
 /// Starts units with the guest `app` installed under its own name, and says which unit it is.
 pub(crate) async fn started(app: &str) -> (Units, UnitId) {
-    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let units = start_units();
     let unit = install(&units, app, &component(app))
         .await
         .unwrap_or_else(|error| panic!("loading {app}: {error}"));

@@ -11,13 +11,13 @@ use big_iron_identity::{
 use big_iron_mainframe::{
     Command, InvalidInfo, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome,
 };
-use big_iron_units::{UnitError, Units};
+use big_iron_units::{Outbound, UnitError, Units};
 use hyper::header::HeaderValue;
 use tokio::task::JoinHandle;
 
 use crate::config::{ConfigError, MachineConfig};
 use crate::consensus::{Consensus, ConsensusError};
-use crate::ingress::Ingress;
+use crate::ingress::{Calls, Ingress};
 pub use crate::join::JoinError;
 use crate::local::Local;
 use crate::transport::{BoundListener, Listener, Peers, RouteTable, Services, TransportError};
@@ -258,8 +258,10 @@ impl Prepared {
         };
 
         // 2. The engine that runs units, with nothing loaded yet. Restarts of stateful units
-        //    queue in `restarts` until step 7 starts the task that reports them.
-        let units = Arc::new(Units::start()?);
+        //    queue in `restarts` until step 7 starts the task that reports them. The calls units
+        //    make go to the ingress, which needs the units: it is connected once it is made.
+        let calls = Arc::new(Calls::default());
+        let units = Arc::new(Units::start(Arc::clone(&calls) as Arc<dyn Outbound>)?);
         let restarts = units.restarts();
 
         // 3. Consensus, empty until it is initialized or the leader adds this machine. Its
@@ -290,6 +292,7 @@ impl Prepared {
             peers,
             local,
         ));
+        calls.connect(&ingress);
 
         // 4. Accepting connections, with the complete route table: `/unit/` for machines and the
         //    gRPC services. App ports listen on the same address as the mainframe's port.
@@ -380,7 +383,7 @@ mod tests {
 
     use super::services;
     use crate::consensus::Consensus;
-    use crate::ingress::Ingress;
+    use crate::ingress::{Calls, Ingress};
     use crate::local::Local;
     use crate::transport::{Access, Peers};
     use crate::unit_service::Handover;
@@ -413,7 +416,7 @@ mod tests {
                 .await
                 .expect("consensus"),
         );
-        let units = Arc::new(Units::start().expect("units"));
+        let units = Arc::new(Units::start(Arc::new(Calls::default())).expect("units"));
         let (local, _reconciler) = Local::new(1, Arc::clone(&units), consensus.state());
         let handover = Arc::new(Handover::new(
             1,

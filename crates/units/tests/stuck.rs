@@ -9,12 +9,14 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{RestartReason, STATEFUL_TURNS, STUCK_GRACE, UNIT_DEADLINE, UnitError, Units};
+use big_iron_units::{
+    Queue, RestartReason, STATEFUL_TURNS, STUCK_GRACE, UNIT_DEADLINE, UnitError, Units,
+};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use tokio::time::Instant;
 
-use guests::{component, get, install, send, text};
+use guests::{component, get, install, send, start_units, text};
 
 const HANGS: &str = "hangs";
 const SPINS: &str = "spins";
@@ -41,7 +43,7 @@ async fn ask(units: &Units, app: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_that_wait_forever_or_compute_forever_get_their_unit_restarted() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     let hangs = install(&units, HANGS, &component("stateful"))
         .await
         .unwrap();
@@ -95,7 +97,7 @@ async fn requests_that_wait_forever_or_compute_forever_get_their_unit_restarted(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_restarted() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     let lingers = install(&units, LINGERS, &component("stateful"))
         .await
         .unwrap();
@@ -108,7 +110,11 @@ async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_res
         assert_eq!(text(response.into_body()).await, "answered\n");
     }
 
-    let next = tokio::time::timeout(Duration::from_millis(500), units.admit(LINGERS)).await;
+    let next = tokio::time::timeout(
+        Duration::from_millis(500),
+        units.admit(LINGERS, Queue::Wait),
+    )
+    .await;
     assert!(next.is_err(), "a request got a turn beside the work");
 
     let (unit, restart) = restarts.recv().await.unwrap();
@@ -123,7 +129,7 @@ async fn a_guest_that_answers_and_never_finishes_holds_its_turns_until_it_is_res
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_that_answers_or_fails_after_the_deadline_is_not_heard() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     let late_unit = install(&units, LATE, &component("stateful")).await.unwrap();
     let after = (UNIT_DEADLINE + Duration::from_secs(1)).as_millis();
 
@@ -131,7 +137,13 @@ async fn a_guest_that_answers_or_fails_after_the_deadline_is_not_heard() {
     // answered, after the deadline: with a response, or with an error.
     let mut handling = Vec::new();
     for path in [format!("/late?ms={after}"), format!("/fail?ms={after}")] {
-        let mut handled = Box::pin(units.admit(LATE).await.unwrap().handle(get(&path)));
+        let mut handled = Box::pin(
+            units
+                .admit(LATE, Queue::Wait)
+                .await
+                .unwrap()
+                .handle(get(&path)),
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut handled)
                 .await
@@ -157,7 +169,7 @@ async fn a_guest_that_answers_or_fails_after_the_deadline_is_not_heard() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turns_never_used_are_failed_at_their_deadline_and_restart_nothing() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, IDLE, &component("stateful")).await.unwrap();
     let mut restarts = units.restarts();
     assert_eq!(ask(&units, IDLE).await, "counter=1\n");
@@ -166,13 +178,13 @@ async fn turns_never_used_are_failed_at_their_deadline_and_restart_nothing() {
     let started = Instant::now();
     let mut unused = Vec::new();
     for _ in 0..STATEFUL_TURNS {
-        unused.push(units.admit(IDLE).await.unwrap());
+        unused.push(units.admit(IDLE, Queue::Wait).await.unwrap());
     }
 
     // A request that waits for a turn from 20 s on gets one at the deadline of the unused turns,
     // 30 s; turns kept past it would leave it waiting until its admission limit, at 45 s.
     tokio::time::sleep(UNIT_DEADLINE - Duration::from_secs(10)).await;
-    let turn = units.admit(IDLE).await.unwrap();
+    let turn = units.admit(IDLE, Queue::Wait).await.unwrap();
     let freed = started.elapsed();
     assert!(
         (30..=35).contains(&freed.as_secs()),
@@ -195,7 +207,7 @@ async fn turns_never_used_are_failed_at_their_deadline_and_restart_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_caller_that_stops_reading_a_big_body_cannot_get_its_unit_restarted() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, BIG, &component("stateful")).await.unwrap();
     let mut restarts = units.restarts();
     assert_eq!(ask(&units, BIG).await, "counter=1\n");

@@ -8,7 +8,7 @@ members = [
     "crates/bi",
     "xtask",
 ]
-exclude = ["apps/hello", "apps/counter"]
+exclude = ["apps/hello", "apps/counter", "apps/front"]
 resolver = "3"
 
 [workspace.package]

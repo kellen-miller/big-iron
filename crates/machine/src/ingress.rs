@@ -23,6 +23,12 @@
 //! limit is accepted: a request that began in time may still finish after its machine has lost
 //! contact, and even after it was marked down. WASI 0.3 cannot cancel it, and the state of a
 //! machine that goes down is lost by decision, so its answer cannot fork a state that continues.
+//!
+//! A unit's call to another app is routed the same way (see [`calls`]), except that it waits for
+//! a turn only while the callee is frozen for a move. How it waits, how many calls deep it is
+//! and who calls travel with it when it is passed on.
+
+mod calls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -36,8 +42,8 @@ use big_iron_mainframe::{
     AppCommand, AppName, Command, NodeId, Outcome, Placement, RestartReason, State,
 };
 use big_iron_units::{
-    ADMIT_LIMIT, Restart, RestartReason as UnitRestartReason, Turn, UnitBody, UnitError, UnitId,
-    Units,
+    ADMIT_LIMIT, Queue, Restart, RestartReason as UnitRestartReason, Turn, UnitBody, UnitError,
+    UnitId, Units,
 };
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Incoming};
@@ -53,6 +59,8 @@ use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
+pub(crate) use calls::Calls;
+
 use crate::consensus::Consensus;
 use crate::local::{Local, Readiness, Serving, placed_under};
 use crate::transport::{
@@ -65,6 +73,8 @@ const UNIT_PATH: &str = "/unit/";
 const DISCONNECTED: &str = "machine is disconnected from the mainframe\n";
 /// The answer to a request that waited as long as it may for a turn at a busy unit.
 const BUSY: &str = "machine is busy\n";
+/// The answer to a call from a unit that found no turn free at the app it called.
+const APP_BUSY: &str = "app is busy\n";
 /// Names the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
 /// Every header a machine sets on a request it passes on begins with this, and every such header
@@ -79,6 +89,19 @@ const FORWARDS_HEADER: &str = "x-big-iron-forwards";
 /// two machines cannot be compared, so a request can wait longer than [`WAIT_LIMIT`] by that much
 /// for each time it is passed on.
 const WAIT_HEADER: &str = "x-big-iron-wait-ms";
+/// Present, with [`ONLY_WHILE_FROZEN`], on a call from a unit, which waits for a turn only while
+/// the callee is frozen.
+const QUEUE_HEADER: &str = "x-big-iron-queue";
+const ONLY_WHILE_FROZEN: &str = "only-while-frozen";
+/// The headers that say how a request was routed, which a machine removes from one passed on to
+/// it once it has read them. The others that begin `x-big-iron-`, which say how many calls deep
+/// a request is and which app called, go on with it to its unit.
+const ROUTING_HEADERS: [&str; 4] = [
+    INCARNATION_HEADER,
+    FORWARDS_HEADER,
+    WAIT_HEADER,
+    QUEUE_HEADER,
+];
 /// How many times a request is passed from machine to machine.
 const MAX_FORWARDS: u64 = 4;
 /// How long a request may wait, in all, from its arrival at the first machine: for a machine's
@@ -122,6 +145,8 @@ struct Hop {
     forwards: u64,
     /// When the request has waited long enough.
     deadline: Instant,
+    /// How it waits for a turn at the unit.
+    queue: Queue,
 }
 
 impl Hop {
@@ -131,21 +156,28 @@ impl Hop {
             incarnation: None,
             forwards: 0,
             deadline: Instant::now() + WAIT_LIMIT,
+            queue: Queue::Wait,
         }
     }
 
     /// A request another machine passed on, as its headers say. `None` when one of the headers
-    /// is not a number.
+    /// is not a number, or says no known way to wait.
     fn passed_on(headers: &HeaderMap) -> Option<Hop> {
         let incarnation = number(headers, INCARNATION_HEADER)?;
         let forwards = number(headers, FORWARDS_HEADER)?.unwrap_or(0);
         let wait = number(headers, WAIT_HEADER)?.map_or(WAIT_LIMIT, |millis| {
             Duration::from_millis(millis).min(WAIT_LIMIT)
         });
+        let queue = match headers.get(QUEUE_HEADER) {
+            None => Queue::Wait,
+            Some(value) if value == ONLY_WHILE_FROZEN => Queue::OnlyWhileFrozen,
+            Some(_) => return None,
+        };
         Some(Hop {
             incarnation,
             forwards,
             deadline: Instant::now() + wait,
+            queue,
         })
     }
 }
@@ -240,7 +272,9 @@ impl Ingress {
                     let Some(hop) = Hop::passed_on(request.headers()) else {
                         return plain(StatusCode::BAD_REQUEST, "malformed forwarding headers\n");
                     };
-                    remove_internal(request.headers_mut());
+                    for name in ROUTING_HEADERS {
+                        request.headers_mut().remove(name);
+                    }
                     ingress.answer(&app, hop, request).await
                 }
             },
@@ -335,7 +369,7 @@ impl Ingress {
                 Next::Answer(unavailable(&format!("unit failed to load: {reason}\n")))
             }
 
-            Readiness::Running => self.admit(app, placement.incarnation, hop.deadline).await,
+            Readiness::Running => self.admit(app, placement.incarnation, hop).await,
         }
     }
 
@@ -348,13 +382,16 @@ impl Ingress {
             && matches!(running.readiness(app, incarnation), Readiness::Running)
     }
 
-    /// Waits for a turn at `app`'s unit, running as `incarnation`, until `deadline`.
-    async fn admit(&self, app: &AppName, incarnation: u64, deadline: Instant) -> Next {
-        match tokio::time::timeout_at(deadline, self.units.admit(app.as_str())).await {
+    /// Waits for a turn at `app`'s unit, running as `incarnation`, until `hop`'s deadline and as
+    /// its queue says. A call that finds no turn free is answered that the app is busy.
+    async fn admit(&self, app: &AppName, incarnation: u64, hop: &Hop) -> Next {
+        let admitting = self.units.admit(app.as_str(), hop.queue);
+        match tokio::time::timeout_at(hop.deadline, admitting).await {
             Ok(Ok(turn)) => Next::Serve(turn, incarnation),
             // The unit left while the request waited, or is going: the units say so in a moment,
             // and the state may already have moved on.
             Ok(Err(UnitError::Gone | UnitError::NotLoaded)) => Next::Wait("unit is starting\n"),
+            Ok(Err(UnitError::Full)) => Next::Answer(unavailable(APP_BUSY)),
             Ok(Err(error)) => Next::Answer(unit_failure(app, &error)),
             Err(_) => Next::Answer(unavailable(BUSY)),
         }
@@ -382,8 +419,8 @@ impl Ingress {
     }
 
     /// Passes `request` to the machine `placement` names, with the incarnation it was routed by,
-    /// one more pass and the time left to wait, unless it has been passed on [`MAX_FORWARDS`]
-    /// times already.
+    /// one more pass, the time left to wait and, for a call, how it waits, unless it has been
+    /// passed on [`MAX_FORWARDS`] times already.
     async fn pass_on<B>(
         &self,
         state: &State,
@@ -415,6 +452,9 @@ impl Ingress {
             WAIT_HEADER,
             HeaderValue::from(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
         );
+        if hop.queue == Queue::OnlyWhileFrozen {
+            headers.insert(QUEUE_HEADER, HeaderValue::from_static(ONLY_WHILE_FROZEN));
+        }
 
         let original = request
             .uri()

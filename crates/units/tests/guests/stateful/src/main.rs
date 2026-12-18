@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use wasip3::http::types::Fields;
 use wstd::http::body::util::BodyExt;
-use wstd::http::{Body, Error, Request, Response, Uri};
+use wstd::http::{Body, Client, Error, ErrorCode, Request, Response, Uri};
 use wstd::task;
 use wstd::time::{Duration, Instant};
 
@@ -25,6 +25,8 @@ static PINNED: Mutex<Option<Fields>> = Mutex::new(None);
 static HOARD: Mutex<Vec<Fields>> = Mutex::new(Vec::new());
 /// What `/keep` holds on to: the bodies of its requests.
 static KEPT: Mutex<Vec<Body>> = Mutex::new(Vec::new());
+/// What `/keep-call` holds on to: the answers to its calls.
+static KEPT_CALLS: Mutex<Vec<Response<Body>>> = Mutex::new(Vec::new());
 
 /// Answers `/` by counting; every other route misbehaves:
 ///
@@ -52,13 +54,49 @@ static KEPT: Mutex<Vec<Body>> = Mutex::new(Vec::new());
 /// - `/keep` reads the first piece of the request's body and keeps the body after its answer,
 ///   which an app may not do.
 /// - `/try-grow?pages=N` asks for N more pages of memory and carries on if it is refused.
+/// - `/call/<host>/<path>` calls `http://<host>/<path>`, trying to set headers that are the
+///   machine's, and answers with the status and body it got, or the error.
+/// - `/keep-call/<host>/<path>` makes the same call and keeps its answer, body and all, after its
+///   own answer, which an app may not do.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
     match request.uri().path() {
         "/echo" | "/read" | "/first" | "/keep" => receiving(request).await,
         "/big" => big(request.uri()),
+        path if path.starts_with("/call/") || path.starts_with("/keep-call/") => {
+            Ok(Response::new(Body::from(calling(path).await?)))
+        }
         _ => Ok(Response::new(Body::from(text(request.uri()).await?))),
     }
+}
+
+/// `/call/<host>/<path>` and `/keep-call/<host>/<path>`.
+async fn calling(path: &str) -> Result<String, Error> {
+    let (keep, target) = match path.strip_prefix("/keep-call/") {
+        Some(target) => (true, target),
+        None => (false, path.strip_prefix("/call/").unwrap_or_default()),
+    };
+    let request = Request::get(format!("http://{target}"))
+        .header("x-big-iron-hops", "0")
+        .header("x-big-iron-caller", "forged")
+        .body(Body::empty())?;
+    let answer = match Client::new().send(request).await {
+        Ok(response) if keep => {
+            lock(&KEPT_CALLS).push(response);
+            "kept\n".to_owned()
+        }
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let mut body = response.into_body();
+            let content = String::from_utf8_lossy(body.contents().await?).into_owned();
+            format!("status={status} {content}")
+        }
+        Err(error) => match error.downcast_ref::<ErrorCode>() {
+            Some(code) => format!("error={code:?}\n"),
+            None => format!("error={error}\n"),
+        },
+    };
+    Ok(answer)
 }
 
 /// `/big`: an answer whose body is written as its reader takes it.

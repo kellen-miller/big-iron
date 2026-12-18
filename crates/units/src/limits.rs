@@ -23,9 +23,21 @@
 //! forbids, so a stateful unit may have only [`UNIT_BODIES`] bodies of requests alive: 26 MiB.
 //! (A stateless unit's bodies go with the store, at the end of the request.)
 //!
-//! Together some 150 MiB at the very most: less than two and a half times what a stateful unit
-//! may hold of linear memory ([`STATEFUL_MEMORY`](crate::STATEFUL_MEMORY)) and five times what a
-//! request of a stateless one may ([`UNIT_MEMORY`](crate::UNIT_MEMORY)).
+//! A call the guest makes holds two bodies, the one it writes and the one it reads the answer
+//! from, and a store may have [`UNIT_CALLS`] calls open. Every body the guest writes, to a call
+//! or as an answer, is cut into pieces of at most [`UNIT_BODY_CHUNK`], and the host holds the
+//! piece being sent and one more; the answer holds what is left of the piece it last read,
+//! which comes from a guest on this machine, also cut into such pieces, or from a frame of the
+//! connection to another machine, which is smaller. That is four pieces, 256 KiB, a call, and
+//! 8 MiB for all of them. What another machine's answers have sent and nobody has read yet is
+//! held by the connection to that machine, at most its window of 5 MiB for every unit of this
+//! machine together, and counted here for none.
+//!
+//! Together some 158 MiB at the very most (96 + 16 + 12 + 26 + 8): less than two and a half
+//! times what a stateful unit may hold of linear memory
+//! ([`STATEFUL_MEMORY`](crate::STATEFUL_MEMORY)), 160 MiB, and, for a stateless one, whose bodies
+//! of requests are not counted, some 132 MiB, less than five times what one of its requests may
+//! ([`UNIT_MEMORY`](crate::UNIT_MEMORY)).
 
 use wasmtime::ResourceLimiter;
 
@@ -51,9 +63,15 @@ pub(crate) const UNIT_FIELD_BYTES: usize = 32 * 1024;
 /// that have no limit of their own. A call that passes more traps. Bytes of a WASI 0.3 body do
 /// not count, and a WASI 0.2 body is written in [`UNIT_BODY_CHUNK`] pieces at most.
 pub(crate) const UNIT_CALL_BYTES: usize = 128 * 1024;
-/// Bytes a WASI 0.2 guest may write to a body in one call, which the host buffers until the body
-/// is read. A guest may start bodies that nobody will read, so each holds up to two of these.
+/// Bytes a guest's body is cut into, which the host buffers until the body is read: what a WASI
+/// 0.2 guest may write in one call, and the pieces a WASI 0.3 guest's writes are cut into. A
+/// guest may start bodies that nobody will read, so each holds up to two of these.
 pub(crate) const UNIT_BODY_CHUNK: usize = 64 * 1024;
+/// Calls a store may have open at once, from when the guest sends one until it drops the call's
+/// answer: on a stateful unit across all its requests, on a stateless one for its request. A call
+/// past it is refused with an error the guest can handle. A request's calls go when it ends, so a
+/// guest that keeps to the contract for apps holds them only while it runs.
+pub(crate) const UNIT_CALLS: usize = 2 * crate::STATEFUL_TURNS;
 
 /// Core instances one component may create.
 const UNIT_INSTANCES: usize = 16;
