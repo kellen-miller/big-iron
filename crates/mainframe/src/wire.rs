@@ -27,8 +27,8 @@ use proto::__buffa::oneof::{claim, command, outcome};
 
 use crate::app::{AppName, Component};
 use crate::state::{
-    AppRecord, Claim, Command, MachineInfo, MachineRecord, MachineStatus, NodeId, OperatorGrant,
-    Outcome, Placement, State, UnitRestart,
+    AppRecord, Claim, Command, DrainRecord, MachineInfo, MachineRecord, MachineStatus, NodeId,
+    OperatorGrant, Outcome, Placement, State, UnitRestart,
 };
 
 mod api;
@@ -136,19 +136,19 @@ pub(crate) fn ascending<K: Ord, V>(
     Ok(entries.into_iter().collect())
 }
 
-/// A set of node ids written in strictly ascending order.
-pub(crate) fn node_set(
+/// A set, such as of node ids, written in strictly ascending order.
+pub(crate) fn ascending_set<T: Ord>(
     field: &'static str,
-    nodes: Vec<NodeId>,
-) -> Result<BTreeSet<NodeId>, WireError> {
-    if !nodes.is_sorted_by(|before, after| before < after) {
+    items: Vec<T>,
+) -> Result<BTreeSet<T>, WireError> {
+    if !items.is_sorted_by(|before, after| before < after) {
         return Err(WireError {
             field,
             fault: WireFault::NotAscending,
         });
     }
 
-    Ok(nodes.into_iter().collect())
+    Ok(items.into_iter().collect())
 }
 
 /// The IP bytes, the port, and for IPv6 the flow information and scope id: all a `SocketAddr`
@@ -213,6 +213,7 @@ impl From<MachineStatus> for proto::MachineStatus {
             MachineStatus::Joining => proto::MachineStatus::MACHINE_STATUS_JOINING,
             MachineStatus::Up => proto::MachineStatus::MACHINE_STATUS_UP,
             MachineStatus::Down => proto::MachineStatus::MACHINE_STATUS_DOWN,
+            MachineStatus::Draining => proto::MachineStatus::MACHINE_STATUS_DRAINING,
         }
     }
 }
@@ -230,6 +231,10 @@ fn machine_status(
         EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_UP) => return Ok(MachineStatus::Up),
         EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_DOWN) => {
             return Ok(MachineStatus::Down);
+        }
+
+        EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_DRAINING) => {
+            return Ok(MachineStatus::Draining);
         }
 
         EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_UNSPECIFIED) => {
@@ -272,6 +277,7 @@ impl From<MachineRecord> for proto::MachineRecord {
         proto::MachineRecord {
             info: proto::MachineInfo::from(record.info).into(),
             status: proto::MachineStatus::from(record.status).into(),
+            drain: record.drain.map(proto::DrainRecord::from).into(),
             ..Default::default()
         }
     }
@@ -284,6 +290,11 @@ impl TryFrom<proto::MachineRecord> for MachineRecord {
         Ok(MachineRecord {
             info: present("MachineRecord.info", message.info.into_option())?.try_into()?,
             status: machine_status("MachineRecord.status", message.status)?,
+            drain: message
+                .drain
+                .into_option()
+                .map(DrainRecord::try_from)
+                .transpose()?,
         })
     }
 }
@@ -412,7 +423,9 @@ impl TryFrom<proto::Command> for Command {
 
             kind @ (command::Kind::Commission(_)
             | command::Kind::AdmitMachine(_)
-            | command::Kind::MarkMachineDown(_)) => Command::Machine(kind.try_into()?),
+            | command::Kind::MarkMachineDown(_)
+            | command::Kind::DrainMachine(_)
+            | command::Kind::FinishDrain(_)) => Command::Machine(kind.try_into()?),
             kind @ (command::Kind::DeployApp(_)
             | command::Kind::PlaceUnit(_)
             | command::Kind::NoteUnitRestart(_)) => Command::App(kind.try_into()?),
@@ -612,7 +625,7 @@ impl TryFrom<proto::State> for State {
         let replaced_voters = message
             .replaced_voters
             .into_option()
-            .map(|voters| node_set("State.replaced_voters", voters.nodes))
+            .map(|voters| ascending_set("State.replaced_voters", voters.nodes))
             .transpose()?;
 
         let state = State {
@@ -620,9 +633,9 @@ impl TryFrom<proto::State> for State {
             commissions: ascending("State.commissions", commissions)?,
             admissions: ascending("State.admissions", admissions)?,
             machines: ascending("State.machines", machines)?,
-            voters: node_set("State.voters", message.voters)?,
+            voters: ascending_set("State.voters", message.voters)?,
             replaced_voters,
-            learners: node_set("State.learners", message.learners)?,
+            learners: ascending_set("State.learners", message.learners)?,
             apps: ascending("State.apps", apps)?,
             placements: ascending("State.placements", placements)?,
             last_incarnation: message.last_incarnation,

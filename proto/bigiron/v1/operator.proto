@@ -28,6 +28,9 @@ message MachineStatusLine {
   MachineStatus status = 5;
   // Whether the node is in the newest voter set.
   bool voter = 6;
+  // What the machine held when its drain began: while it drains and after it went down from
+  // draining.
+  DrainRecord drain = 7;
 }
 
 // One app in the status.

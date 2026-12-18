@@ -104,11 +104,12 @@ A move is carried out by machines; an operator only asks for it.
 ## Commands and the status
 
 A command is what `Propose` carries and the log replicates (`Command` in `state.proto`):
-`Found`, `Commission`, `AdmitMachine`, `MarkMachineDown`, `DeployApp`, `PlaceUnit`,
-`NoteUnitRestart`, `BeginMove`, `CompleteMove` and `AbortMove`. Operators reach only
-`Commission`, `Deploy`, `Decommission` and `Move` (which proposes `BeginMove`); the leader
-proposes `PlaceUnit`, `MarkMachineDown` and the `AbortMove` of a move that took too long, and a
-machine proposes `NoteUnitRestart` and, as the source of a move, `CompleteMove` or `AbortMove`.
+`Found`, `Commission`, `AdmitMachine`, `MarkMachineDown`, `DrainMachine`, `FinishDrain`,
+`DeployApp`, `PlaceUnit`, `NoteUnitRestart`, `BeginMove`, `CompleteMove` and `AbortMove`.
+Operators reach only `Commission`, `Deploy`, `Decommission` and `Move` (which proposes
+`BeginMove`); the leader proposes `PlaceUnit`, `MarkMachineDown` and the `AbortMove` of a move
+that took too long, and a machine proposes `NoteUnitRestart` and, as the source of a move,
+`CompleteMove` or `AbortMove`. Nothing proposes `DrainMachine` or `FinishDrain` yet.
 
 - A placement is a machine and an *incarnation*, a number from a counter in the state that only
   grows. `PlaceUnit`, and `DeployApp` of an app that is already placed, take the next one. A
@@ -122,6 +123,22 @@ machine proposes `NoteUnitRestart` and, as the source of a move, `CompleteMove` 
 - The status (`AppStatusLine` in `operator.proto`) carries that last restart as `last_restart`,
   absent when there is none. `bi mainframe status` prints it as a time of day in UTC and plain
   words; `--json` carries `incarnation`, `reason` and `at`.
+- `DrainMachine { node }` is applied only to a machine that is `Up`. The machine becomes
+  `DRAINING` and its `MachineRecord` gains a `DrainRecord`: `first_move_id`, the id the next move
+  had then, and `apps`, the apps placed on it then. A move towards it ends `Superseded`; a move
+  away from it goes on. A draining machine still runs its units and still votes, and the failure
+  detector marks it down as any other, but nothing is placed on it and `BeginMove` towards it is
+  rejected. No time is recorded: the leader counts a drain's limit on its own clock. Anything
+  else is rejected with the reason.
+- `FinishDrain { node }` is applied only while the machine is `DRAINING`, no unit is placed on it
+  and no move is in progress to or from it; it then does what `MarkMachineDown` does. The check
+  is made when the command is applied, not by its proposer, because a move may end between the
+  two. `MarkMachineDown` of a draining machine works as on any other. A machine that went down
+  from draining keeps its `DrainRecord`.
+- The status (`MachineStatusLine` in `operator.proto`) carries the `DrainRecord` as `drain`,
+  absent for a machine that never drained. `bi mainframe status` prints `draining` and, for a
+  machine that drained, the apps and the first move id, such as `api, web from move 3`;
+  `--json` carries `drain` with `first_move_id` and `apps`.
 
 ## The gate
 

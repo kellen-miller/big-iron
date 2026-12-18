@@ -181,6 +181,33 @@ fn a_machine_marked_down_is_never_chosen_and_its_units_are_placed_again() {
 }
 
 #[test]
+fn a_draining_machine_is_never_chosen_and_its_units_do_not_count() {
+    let mut state = mainframe(&[3, 7], &[3, 7], &[]);
+    deploy(&mut state, &["alpha", "bravo", "charlie"]);
+    apply(
+        &mut state,
+        &Command::App(AppCommand::Place {
+            app: name("alpha"),
+            node: 3,
+        }),
+    );
+    apply(
+        &mut state,
+        &Command::Machine(MachineCommand::Drain { node: 3 }),
+    );
+
+    // 3 is the lowest node id and would otherwise take a unit; its own unit stays where it is.
+    assert_eq!(
+        decided(&state),
+        pairs(&[("bravo", 7), ("charlie", FOUNDER)])
+    );
+    assert_eq!(
+        state.placement(&name("alpha")).map(|placed| placed.node),
+        Some(3)
+    );
+}
+
+#[test]
 fn with_no_machine_up_nothing_is_decided() {
     let mut state = mainframe(&[3], &[], &[]);
     deploy(&mut state, &["alpha"]);

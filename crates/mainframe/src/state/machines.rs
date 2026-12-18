@@ -1,12 +1,13 @@
-//! The replicated rules for the machines in the mainframe: how one is commissioned, admitted
-//! and marked down.
+//! The replicated rules for the machines in the mainframe: how one is commissioned, admitted,
+//! drained and marked down.
 
 use std::fmt;
 
 use big_iron_identity::{JoinCode, KeyDigest};
 
 use super::{
-    Claim, MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus, NodeId, Outcome, State,
+    Claim, DrainRecord, MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus, MoveFailure,
+    NodeId, Outcome, State,
 };
 
 /// A change to the machines of the mainframe.
@@ -27,8 +28,15 @@ pub enum MachineCommand {
     },
     /// Marks a machine down for good, clears every placement on it and ends every move that has
     /// it as its target or its source. Marking one that is already down is applied and changes
-    /// nothing.
+    /// nothing. A draining machine keeps the record of its drain.
     MarkDown { node: NodeId },
+    /// Starts draining an `Up` machine: records the next move id and the apps placed on it, and
+    /// ends any move towards it as `Superseded`. It keeps serving its units and voting.
+    Drain { node: NodeId },
+    /// Marks a draining machine down as `MarkDown` does, applied only while nothing is placed on
+    /// it and no move is in progress to or from it. Checked here, when it is applied, because a
+    /// move that completed after the proposer looked may have put a unit on the machine.
+    FinishDrain { node: NodeId },
 }
 
 impl fmt::Display for MachineCommand {
@@ -37,6 +45,8 @@ impl fmt::Display for MachineCommand {
             MachineCommand::Commission { code, .. } => write!(f, "commission join code {code}"),
             MachineCommand::Admit { node, .. } => write!(f, "admit node {node}"),
             MachineCommand::MarkDown { node } => write!(f, "mark node {node} down"),
+            MachineCommand::Drain { node } => write!(f, "drain node {node}"),
+            MachineCommand::FinishDrain { node } => write!(f, "finish draining node {node}"),
         }
     }
 }
@@ -56,6 +66,8 @@ impl State {
                 now,
             } => self.admit_machine(key, *node, info, *now),
             MachineCommand::MarkDown { node } => self.mark_down(*node),
+            MachineCommand::Drain { node } => self.drain(*node),
+            MachineCommand::FinishDrain { node } => self.finish_drain(*node),
         }
     }
 
@@ -133,13 +145,21 @@ impl State {
         } else {
             MachineStatus::Joining
         };
-        self.machines.insert(node, MachineRecord { info, status });
+        self.machines.insert(
+            node,
+            MachineRecord {
+                info,
+                status,
+                drain: None,
+            },
+        );
     }
 
     /// Implements `MarkDown(m)` of `specs/Placement.tla`, the effect `Detect` and `Suspect`
     /// share: marks the machine down and clears every placement on it. Marking a machine that is
     /// already down changes nothing and is applied, because the failure detector and an operator
-    /// can race to retire the same machine and both must see it done.
+    /// can race to retire the same machine and both must see it done. A draining machine keeps
+    /// the record of its drain.
     fn mark_down(&mut self, node: NodeId) -> Outcome {
         match self.machines.get_mut(&node) {
             None => Outcome::rejected("no such machine"),
@@ -147,12 +167,83 @@ impl State {
 
             Some(record) => {
                 record.status = MachineStatus::Down;
-                self.end_moves_broken_by(node);
+                self.end_moves(|placement, moving| {
+                    if moving.to == node {
+                        Some(MoveFailure::TargetFailed)
+                    } else if placement.node == node {
+                        Some(MoveFailure::Superseded)
+                    } else {
+                        None
+                    }
+                });
                 self.placements.retain(|_, placed| placed.node != node);
                 self.restarts
                     .retain(|app, _| self.placements.contains_key(app));
                 Outcome::Applied
             }
         }
+    }
+
+    /// Implements `Drain(m)` of `specs/Placement.tla`: an `Up` machine starts draining. Its
+    /// record keeps the next move id and the apps placed on it, and a move towards it ends as
+    /// `Superseded`; moves away from it go on.
+    fn drain(&mut self, node: NodeId) -> Outcome {
+        let first_move_id = self.next_move_id();
+        let apps = self
+            .placements
+            .iter()
+            .filter(|(_, placement)| placement.node == node)
+            .map(|(app, _)| app.clone())
+            .collect();
+        let Some(record) = self.machines.get_mut(&node) else {
+            return Outcome::rejected("no such machine");
+        };
+        match record.status {
+            MachineStatus::Up => {}
+            MachineStatus::Joining => return Outcome::rejected("the machine is still joining"),
+            MachineStatus::Draining => return Outcome::rejected("the machine is already draining"),
+            MachineStatus::Down => return Outcome::rejected("the machine is down"),
+        }
+
+        record.status = MachineStatus::Draining;
+        record.drain = Some(DrainRecord {
+            first_move_id,
+            apps,
+        });
+        self.end_moves(|_, moving| (moving.to == node).then_some(MoveFailure::Superseded));
+        Outcome::Applied
+    }
+
+    /// Implements `FinishDrain(m)` of `specs/Placement.tla`: a draining machine that holds
+    /// nothing goes down as by `MarkDown`. Whether it holds nothing is decided here, from the
+    /// state the command meets, not from the state its proposer read.
+    fn finish_drain(&mut self, node: NodeId) -> Outcome {
+        let Some(record) = self.machines.get(&node) else {
+            return Outcome::rejected("no such machine");
+        };
+        if record.status != MachineStatus::Draining {
+            return Outcome::rejected("the machine is not draining");
+        }
+
+        let moving_here = self.moves.iter().any(|(app, moving)| {
+            moving.to == node
+                || self
+                    .placements
+                    .get(app)
+                    .is_some_and(|placement| placement.node == node)
+        });
+        if moving_here {
+            return Outcome::rejected("a move to or from the machine is in progress");
+        }
+
+        if self
+            .placements
+            .values()
+            .any(|placement| placement.node == node)
+        {
+            return Outcome::rejected("a unit is still placed on the machine");
+        }
+
+        self.mark_down(node)
     }
 }

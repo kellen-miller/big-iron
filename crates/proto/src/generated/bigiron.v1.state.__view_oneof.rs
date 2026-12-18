@@ -73,6 +73,16 @@ pub mod command {
                 super::super::super::super::__buffa::view::AbortMoveCommandView<'a>,
             >,
         ),
+        DrainMachine(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::DrainMachineCommandView<'a>,
+            >,
+        ),
+        FinishDrain(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::FinishDrainCommandView<'a>,
+            >,
+        ),
     }
 }
 pub mod move_end {

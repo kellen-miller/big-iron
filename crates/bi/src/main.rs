@@ -13,7 +13,8 @@ use bi::Operator;
 use big_iron_identity::{JoinAddress, JoinCode, is_operator_name};
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{
-    AppStatusLine, MachineStatus, MoveEnd, MoveFailure, RestartReason, UnitRestart,
+    AppName, AppStatusLine, DrainRecord, MachineStatus, MoveEnd, MoveFailure, RestartReason,
+    UnitRestart,
 };
 use clap::{Parser, Subcommand};
 
@@ -280,6 +281,7 @@ fn status_table(status: &MainframeStatus) -> String {
     )];
     for (wanted, word) in [
         (MachineStatus::Joining, "joining"),
+        (MachineStatus::Draining, "draining"),
         (MachineStatus::Down, "down"),
     ] {
         let others = count(wanted);
@@ -299,11 +301,13 @@ fn status_table(status: &MainframeStatus) -> String {
         "ADDRESS".to_owned(),
         "STATUS".to_owned(),
         "VOTES".to_owned(),
+        "DRAIN".to_owned(),
     ]];
     rows.extend(machines.iter().map(|line| {
         let state = match line.status {
             MachineStatus::Joining => "joining",
             MachineStatus::Up => "up",
+            MachineStatus::Draining => "draining",
             MachineStatus::Down => "down",
         };
         [
@@ -313,6 +317,7 @@ fn status_table(status: &MainframeStatus) -> String {
             line.address.to_string(),
             state.to_owned(),
             if line.voter { "yes" } else { "no" }.to_owned(),
+            line.drain.as_ref().map(drain_text).unwrap_or_default(),
         ]
     }));
 
@@ -372,6 +377,19 @@ fn move_text(line: &AppStatusLine) -> String {
             format!("move to {} given up: {}", last.to, failure_text(failure))
         }
     }
+}
+
+/// What a machine held when its drain began, such as `api, web from move 3`, or
+/// `nothing from move 3`: the apps it was to give up, and the first move id that can be one of
+/// the drain's.
+fn drain_text(drain: &DrainRecord) -> String {
+    let apps: Vec<&str> = drain.apps.iter().map(AppName::as_str).collect();
+    let held = if apps.is_empty() {
+        "nothing".to_owned()
+    } else {
+        apps.join(", ")
+    };
+    format!("{held} from move {}", drain.first_move_id)
 }
 
 /// Why a move was given up, in plain words.
@@ -440,5 +458,33 @@ fn mebibytes(bytes: u64) -> String {
     } else {
         let tenths = (bytes.saturating_mul(10) + MIB / 2) / MIB;
         format!("{}.{} MiB", tenths / 10, tenths % 10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use big_iron_mainframe::{AppName, DrainRecord};
+
+    use super::drain_text;
+
+    fn drain(apps: &[&str], first_move_id: u64) -> DrainRecord {
+        DrainRecord {
+            first_move_id,
+            apps: apps
+                .iter()
+                .map(|app| app.parse::<AppName>().expect("app name"))
+                .collect::<BTreeSet<_>>(),
+        }
+    }
+
+    #[test]
+    fn a_drain_is_said_as_the_apps_it_held_and_its_first_move() {
+        assert_eq!(
+            drain_text(&drain(&["web", "api"], 3)),
+            "api, web from move 3"
+        );
+        assert_eq!(drain_text(&drain(&[], 1)), "nothing from move 1");
     }
 }

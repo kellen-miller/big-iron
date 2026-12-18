@@ -20,7 +20,7 @@ use crate::api::{
 };
 use crate::app::{AppName, Component};
 use crate::state::{
-    AppCommand, AppRecord, AppStatusLine, Claim, Command, MachineCommand, MachineInfo,
+    AppCommand, AppRecord, AppStatusLine, Claim, Command, DrainRecord, MachineCommand, MachineInfo,
     MachineRecord, MachineStatus, NodeId, OperatorGrant, Outcome, RestartReason, State,
 };
 
@@ -184,9 +184,14 @@ fn draw_step(draws: &mut Draws, keys: &[KeyDigest]) -> Step {
             now: NOW + draws.below(1000),
         }),
 
-        2 => Command::Machine(MachineCommand::MarkDown {
-            node: draws.pick(&NODES),
-        }),
+        2 => {
+            let node = draws.pick(&NODES);
+            Command::Machine(draws.pick(&[
+                MachineCommand::MarkDown { node },
+                MachineCommand::Drain { node },
+                MachineCommand::FinishDrain { node },
+            ]))
+        }
 
         3 => {
             let length = if draws.chance(10) { 0 } else { draws.below(24) };
@@ -271,6 +276,7 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
     let mut saw_restart = false;
     let mut saw_half_done_change = false;
     let mut saw_down = false;
+    let mut saw_drain = false;
     let mut saw_admitted_machine = false;
     for seed in 1..=6_u64 {
         let mut draws = Draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -292,6 +298,7 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
             saw_down |= state
                 .machines()
                 .any(|(_, r)| r.status == MachineStatus::Down);
+            saw_drain |= state.machines().any(|(_, r)| r.drain.is_some());
             saw_admitted_machine |= state.machines.len() > 1;
         }
     }
@@ -301,7 +308,12 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
         "{applied} applied, {rejected} rejected"
     );
     assert!(
-        saw_placement && saw_restart && saw_half_done_change && saw_down && saw_admitted_machine
+        saw_placement
+            && saw_restart
+            && saw_half_done_change
+            && saw_down
+            && saw_drain
+            && saw_admitted_machine
     );
 }
 
@@ -417,14 +429,21 @@ fn every_address_a_machine_info_holds_round_trips() {
 #[test]
 fn state_parts_round_trip() {
     let machine = info("alpha", "[2001:db8::1]:7443");
-    for status in [
-        MachineStatus::Joining,
-        MachineStatus::Up,
-        MachineStatus::Down,
+    let drain = DrainRecord {
+        first_move_id: u64::MAX,
+        apps: BTreeSet::from([app("web"), app("api")]),
+    };
+    for (status, drain) in [
+        (MachineStatus::Joining, None),
+        (MachineStatus::Up, None),
+        (MachineStatus::Down, None),
+        (MachineStatus::Draining, Some(drain.clone())),
+        (MachineStatus::Down, Some(drain)),
     ] {
         let record = MachineRecord {
             info: machine.clone(),
             status,
+            drain,
         };
         assert_eq!(
             round_trip::<_, proto::MachineRecord>(record.clone()),

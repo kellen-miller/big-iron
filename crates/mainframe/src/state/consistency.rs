@@ -13,10 +13,33 @@ impl State {
     ///
     /// Names the first field of the state's message that contradicts the rest.
     pub(crate) fn check_consistency(&self) -> Result<(), &'static str> {
+        self.check_drains()?;
         self.check_placements()?;
         self.check_restarts()?;
         self.check_moves()?;
         self.check_last_moves()
+    }
+
+    /// A draining machine has the record of its drain, and a machine that is not draining and
+    /// never was has none; one that went down may have it. The drain's first move id was the
+    /// next one when it began, and the counter only grows, so it is at most the next one now.
+    fn check_drains(&self) -> Result<(), &'static str> {
+        for record in self.machines.values() {
+            let as_status_says = match record.status {
+                MachineStatus::Joining | MachineStatus::Up => record.drain.is_none(),
+                MachineStatus::Draining => record.drain.is_some(),
+                MachineStatus::Down => true,
+            };
+            require(as_status_says, "MachineRecord.drain")?;
+            if let Some(drain) = &record.drain {
+                require(
+                    (1..=self.next_move_id()).contains(&drain.first_move_id),
+                    "DrainRecord.first_move_id",
+                )?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Each placement is of a deployed app, on a machine that is not down, under an incarnation
@@ -55,10 +78,11 @@ impl State {
         Ok(())
     }
 
-    /// No more moves run than may, and each is of a placed unit towards a machine that is not
-    /// down and not the one the unit is on. A move of an app with no placement, or towards a
-    /// machine already down, would never be ended by marking a machine down. One move runs at a
-    /// time and a begin sets the counter, so a move in progress has the last id given out.
+    /// No more moves run than may, and each is of a placed unit towards a machine that is `Up`
+    /// and not the one the unit is on. A move of an app with no placement, or towards a machine
+    /// already down, would never be ended by marking a machine down; one towards a draining
+    /// machine was ended when the drain began. One move runs at a time and a begin sets the
+    /// counter, so a move in progress has the last id given out.
     fn check_moves(&self) -> Result<(), &'static str> {
         require(self.moves.len() <= MOVES_AT_ONCE, "State.moves")?;
         for (app, moving) in &self.moves {
@@ -67,10 +91,11 @@ impl State {
                 self.was_begun(moving.id) && moving.id == self.last_move_id,
                 "MoveEntry.id",
             )?;
-            require(
-                self.may_hold_a_unit(moving.to) && moving.to != placement.node,
-                "MoveEntry.to",
-            )?;
+            let target_up = self
+                .machines
+                .get(&moving.to)
+                .is_some_and(|record| record.status == MachineStatus::Up);
+            require(target_up && moving.to != placement.node, "MoveEntry.to")?;
         }
 
         Ok(())

@@ -117,6 +117,20 @@ fn assert_rejected_without_change(state: &mut State, command: &Command) {
     assert!(encode_state(state) == before, "{command} changed the state");
 }
 
+/// As [`assert_rejected_without_change`], and the rejection gives `reason`.
+fn assert_rejected_for(state: &mut State, command: &Command, reason: &str) {
+    let before = encode_state(state);
+    let outcome = state.apply(command);
+    assert_eq!(
+        outcome,
+        Outcome::Rejected {
+            reason: reason.to_owned()
+        },
+        "{command}"
+    );
+    assert!(encode_state(state) == before, "{command} changed the state");
+}
+
 #[test]
 fn found_stores_the_authority_registers_the_founder_and_admits_the_operator() {
     let (state, authority, operator) = founded();
@@ -699,4 +713,5 @@ fn status_has_no_key_material() {
 
 mod apps;
 mod consistency;
+mod drain;
 mod moves;

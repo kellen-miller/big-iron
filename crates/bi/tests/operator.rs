@@ -234,8 +234,11 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
     for machine in machines {
         assert_eq!(
             keys(machine)?,
-            ["address", "arch", "name", "node", "status", "voter"]
+            [
+                "address", "arch", "drain", "name", "node", "status", "voter"
+            ]
         );
+        assert!(machine["drain"].is_null());
         assert!(machine["node"].is_u64());
         assert!(machine["address"].is_string());
         assert_eq!(machine["status"], "Up");
