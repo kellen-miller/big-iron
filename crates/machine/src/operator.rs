@@ -189,11 +189,18 @@ impl OperatorService for Operations {
         Response::ok(proto::DeployResponse::from(outcome))
     }
 
-    /// Retires the machine with a name for good by marking it down. From there it is what happens
-    /// to any machine marked down: its units move, it stops itself, and its vote goes to a spare
-    /// if there is one. A name that only machines already down have is an applied outcome: the
-    /// machine named may have stopped itself and cut its own answer off, so the operator asks
-    /// the next endpoint, which must not report the retirement that happened as a failure.
+    /// Retires the machine with a name for good by starting its drain: nothing is placed on it
+    /// or moved to it, its units move to other machines with their state, and once it holds
+    /// nothing and the requests through it are answered it marks itself down (see
+    /// [`crate::drain`]). From there it is what happens to any machine marked down: it stops
+    /// itself, and its vote goes to a spare if there is one. The answer comes when the drain
+    /// has begun, not when it ends.
+    ///
+    /// A machine that is still joining holds nothing and has no requests, so it is marked down at
+    /// once. A machine that is draining already, and a name that only machines already down have,
+    /// are applied outcomes: the machine named may have stopped itself and cut its own answer
+    /// off, so the operator asks the next endpoint, which must not report the retirement that
+    /// happened as a failure.
     async fn decommission<'a>(
         &'a self,
         _ctx: RequestContext,
@@ -214,18 +221,24 @@ impl OperatorService for Operations {
             )));
         }
 
-        let live: Vec<NodeId> = named
+        let live: Vec<(NodeId, MachineStatus)> = named
             .into_iter()
             .filter(|(_, status)| *status != MachineStatus::Down)
-            .map(|(node, _)| node)
             .collect();
         let outcome = match live[..] {
-            [node] => self
-                .consensus
-                .propose_through_leader(Command::Machine(MachineCommand::MarkDown { node }))
-                .await
-                .map_err(|error| ConnectError::unavailable(error.to_string()))?,
-            [] => Outcome::Applied,
+            [(_, MachineStatus::Draining)] | [] => Outcome::Applied,
+            [(node, status)] => {
+                let command = if status == MachineStatus::Joining {
+                    MachineCommand::MarkDown { node }
+                } else {
+                    MachineCommand::Drain { node }
+                };
+                self.consensus
+                    .propose_through_leader(Command::Machine(command))
+                    .await
+                    .map_err(|error| ConnectError::unavailable(error.to_string()))?
+            }
+
             _ => Outcome::Rejected {
                 reason: format!("more than one machine that is not down is named {name}"),
             },

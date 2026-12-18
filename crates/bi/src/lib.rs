@@ -412,14 +412,16 @@ impl Operator {
         applied(endpoint, Outcome::try_from(answer))
     }
 
-    /// Retires the machine `name` for good: the mainframe marks it down, its units move to other
-    /// machines, and it stops itself. To come back it is started again and commissioned like any
-    /// new machine.
+    /// Starts the drain of the machine `name`, which retires it for good: its units move to other
+    /// machines with their state, it finishes the requests passing through it, and then it is
+    /// marked down and stops itself. Returns once the mainframe has recorded that the drain
+    /// begins; the status shows how it goes. To come back the machine is started again and
+    /// commissioned like any new machine.
     ///
     /// # Errors
     ///
     /// Fails when no machine answers, or the mainframe refuses: no machine has that name. A
-    /// machine that is already down is a success, so a decommission can be repeated.
+    /// machine that is draining or down already is a success, so a decommission can be repeated.
     pub async fn decommission(&self, name: &str) -> Result<(), OperatorError> {
         let request = proto::DecommissionRequest::from(DecommissionRequest {
             name: name.to_owned(),

@@ -1,12 +1,13 @@
 //! The replicated state and its rules. This crate hides the replicated data model: it defines the
 //! commands that can change the state, applies them deterministically, and provides the storage
-//! `openraft` needs. It contains the placement, membership and failure policies as pure
+//! `openraft` needs. It contains the placement, drain, membership and failure policies as pure
 //! functions, and does no networking. [`api`] holds the requests and answers that travel between
 //! a machine and its callers, and the `wire` module converts them, and everything replicated, to
 //! and from protobuf; its conversions are trait impls, so the module itself is private.
 
 pub mod api;
 mod app;
+pub mod drain;
 mod failure;
 mod membership;
 pub mod placement;

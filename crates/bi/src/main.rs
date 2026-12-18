@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod app_move;
+mod decommission;
 
 use bi::Operator;
 use big_iron_identity::{JoinAddress, JoinCode, is_operator_name};
@@ -99,8 +100,10 @@ enum MachineCommand {
         #[arg(value_name = "join code")]
         code: String,
     },
-    /// Retire a machine for good: it is marked down, its apps move, and it stops itself. To bring
-    /// it back, start it again and commission its new join code.
+    /// Retire a machine for good: its apps move to other machines with their state, it finishes the
+    /// requests passing through it, and then it is marked down and stops itself. Says, for each
+    /// app, whether it moved or started fresh elsewhere and why. To bring the machine back, start
+    /// it again and commission its new join code.
     Decommission {
         /// The machine's name.
         name: String,
@@ -229,8 +232,7 @@ async fn run_machine(
         }
 
         MachineCommand::Decommission { name } => {
-            load(path, endpoints)?.decommission(&name).await?;
-            println!("decommissioned {name}");
+            decommission::decommission(&load(path, endpoints)?, &name).await?;
         }
     }
 

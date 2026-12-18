@@ -1,16 +1,17 @@
 //! Leader duties: one loop that, while this machine is the leader, carries out what the
 //! mainframe's policies decide. The policies live in `big_iron_mainframe`; this loop only acts on
-//! them. On each wake it detects failed machines, changes the membership, places units, and aborts
-//! moves that took too long, in that order. Later slices add their steps to the same loop.
+//! them. On each wake it detects failed machines, changes the membership, places units, aborts
+//! moves that took too long, and moves the units off draining machines, in that order. Later
+//! slices add their steps to the same loop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_mainframe::{
-    Command, MachineCommand, MembershipChange, MoveCommand, MoveFailure, NodeId, Outcome, State,
-    next_change, placement, suspects,
+    Command, MachineCommand, MachineStatus, MembershipChange, MoveCommand, MoveFailure, NodeId,
+    Outcome, State, drain, next_change, placement, suspects,
 };
 use tokio::time::Instant;
 
@@ -25,11 +26,19 @@ const CALL_LIMIT: Duration = Duration::from_secs(5);
 /// machine that carries a move out gives up long before, so this ends only a move whose machine
 /// is gone or cannot propose.
 const MOVE_LIMIT: Duration = Duration::from_secs(120);
+/// How long a machine may drain, by the leader's clock, before the leader marks it down, whatever
+/// is left on it. The machine finishes a drain itself long before, once its units have moved and
+/// the requests through it are answered; this ends a drain that cannot finish.
+const DRAIN_LIMIT: Duration = Duration::from_secs(120);
 
 /// When this machine, as leader, first saw each move in progress, on its own monotonic clock, by
 /// term and move id. A new term has new keys, so a machine that becomes leader starts the count
 /// again. Another machine's clock, which a move's `started_at` is read from, is never compared.
 type MovesSeen = BTreeMap<(u64, u64), Instant>;
+
+/// When this machine, as leader, first saw each machine draining, kept as [`MovesSeen`] keeps the
+/// moves: by term and node, on its own monotonic clock. The state records no time for a drain.
+type DrainsSeen = BTreeMap<(u64, NodeId), Instant>;
 
 /// Runs the leader duties of machine `node` until the consensus stops. Every command goes through
 /// [`Consensus::propose`] or a membership call that works only on the leader, so a machine that
@@ -37,6 +46,7 @@ type MovesSeen = BTreeMap<(u64, u64), Instant>;
 pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
     let mut changes = consensus.state();
     let mut moves_seen = MovesSeen::new();
+    let mut drains_seen = DrainsSeen::new();
     loop {
         let state = Arc::clone(&changes.borrow_and_update());
         // Detect first. A machine that turns out not to be the leader any more ends this wake.
@@ -47,8 +57,12 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
         {
             change_membership(&consensus, node, &state).await;
             propose_each(&consensus, "placed a unit", placement::decide(&state)).await;
-            let overdue = overdue_moves(&state, consensus.term(), Instant::now(), &mut moves_seen);
+            let (term, now) = (consensus.term(), Instant::now());
+            let overdue = overdue_moves(&state, term, now, &mut moves_seen);
             propose_each(&consensus, "aborted a move that took too long", overdue).await;
+            let late = overdue_drains(&state, term, now, &mut drains_seen);
+            let draining = drain::decide(&state, &late, unix_now());
+            propose_each(&consensus, "drained a machine", draining).await;
         }
 
         tokio::select! {
@@ -156,6 +170,34 @@ fn overdue_moves(state: &State, term: u64, now: Instant, seen: &mut MovesSeen) -
     }
 
     *seen = in_progress;
+    overdue
+}
+
+/// Time limit of drains: the machines in `state` that are draining and that the leader of `term`
+/// first saw draining more than [`DRAIN_LIMIT`] before `now`. `seen` is brought in line with the
+/// drains in `state`: a drain not seen in this term is first seen `now`.
+fn overdue_drains(
+    state: &State,
+    term: u64,
+    now: Instant,
+    seen: &mut DrainsSeen,
+) -> BTreeSet<NodeId> {
+    let mut draining = DrainsSeen::new();
+    let mut overdue = BTreeSet::new();
+    for (node, record) in state.machines() {
+        if record.status != MachineStatus::Draining {
+            continue;
+        }
+
+        let key = (term, node);
+        let first = seen.get(&key).copied().unwrap_or(now);
+        draining.insert(key, first);
+        if now.duration_since(first) > DRAIN_LIMIT {
+            overdue.insert(node);
+        }
+    }
+
+    *seen = draining;
     overdue
 }
 

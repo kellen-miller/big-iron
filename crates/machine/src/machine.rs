@@ -22,7 +22,7 @@ pub use crate::join::JoinError;
 use crate::local::Local;
 use crate::transport::{BoundListener, Listener, Peers, RouteTable, Services, TransportError};
 use crate::unit_service::Handover;
-use crate::{ingress, join, leader, moves, operator, unit_service};
+use crate::{drain, ingress, join, leader, moves, operator, unit_service};
 
 /// Why a machine could not start or can no longer run.
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +89,9 @@ pub struct Machine {
     moves: JoinHandle<()>,
     /// Logs the restarts of stateful units and tells the mainframe.
     restarts: JoinHandle<()>,
+    /// Finishes this machine's own drain: closes the app ports once it holds nothing and the
+    /// requests through it are answered, and proposes the end of the drain.
+    drain: JoinHandle<()>,
 }
 
 impl Machine {
@@ -195,8 +198,8 @@ impl Machine {
     }
 
     /// Stops the ingress, which closes every app's port, the reconciler of units, the carrying
-    /// out of moves, the leader duties and the report of unit restarts, closes the listener with
-    /// every connection, and stops consensus.
+    /// out of moves, the leader duties, the report of unit restarts and the finish of a drain,
+    /// closes the listener with every connection, and stops consensus.
     pub async fn stop(self) {
         for (task, handle) in [
             ("ingress", self.ingress),
@@ -204,6 +207,7 @@ impl Machine {
             ("moves", self.moves),
             ("leader duties", self.duties),
             ("unit restarts", self.restarts),
+            ("drain", self.drain),
         ] {
             handle.abort();
             if let Err(error) = handle.await
@@ -339,6 +343,11 @@ impl Prepared {
         let reconciler = tokio::spawn(reconciler.run());
         let moves = tokio::spawn(moves::run(source));
         let restarts = tokio::spawn(ingress::report_restarts(Arc::clone(&ingress), restarts));
+        let drain = tokio::spawn(drain::run(
+            Arc::clone(&consensus),
+            Arc::clone(&ingress),
+            node,
+        ));
         let ingress = tokio::spawn(ingress::run(ingress, listen_ip));
 
         Ok(Machine {
@@ -352,6 +361,7 @@ impl Prepared {
             reconciler,
             moves,
             restarts,
+            drain,
         })
     }
 }

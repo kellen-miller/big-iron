@@ -106,10 +106,11 @@ A move is carried out by machines; an operator only asks for it.
 A command is what `Propose` carries and the log replicates (`Command` in `state.proto`):
 `Found`, `Commission`, `AdmitMachine`, `MarkMachineDown`, `DrainMachine`, `FinishDrain`,
 `DeployApp`, `PlaceUnit`, `NoteUnitRestart`, `BeginMove`, `CompleteMove` and `AbortMove`.
-Operators reach only `Commission`, `Deploy`, `Decommission` and `Move` (which proposes
-`BeginMove`); the leader proposes `PlaceUnit`, `MarkMachineDown` and the `AbortMove` of a move
-that took too long, and a machine proposes `NoteUnitRestart` and, as the source of a move,
-`CompleteMove` or `AbortMove`. Nothing proposes `DrainMachine` or `FinishDrain` yet.
+Operators reach only `Commission`, `Deploy`, `Decommission` (which proposes `DrainMachine`, or
+`MarkMachineDown` for a machine still joining) and `Move` (which proposes `BeginMove`); the
+leader proposes `PlaceUnit`, `MarkMachineDown`, the `AbortMove` of a move that took too long and,
+for a drain, `BeginMove` and `MarkMachineDown`; a machine proposes `NoteUnitRestart`, as the
+source of a move `CompleteMove` or `AbortMove`, and, when it drains, `FinishDrain` for itself.
 
 - A placement is a machine and an *incarnation*, a number from a counter in the state that only
   grows. `PlaceUnit`, and `DeployApp` of an app that is already placed, take the next one. A
@@ -139,6 +140,48 @@ that took too long, and a machine proposes `NoteUnitRestart` and, as the source 
   absent for a machine that never drained. `bi mainframe status` prints `draining` and, for a
   machine that drained, the apps and the first move id, such as `api, web from move 3`;
   `--json` carries `drain` with `first_move_id` and `apps`.
+
+## A drain
+
+`bi machine decommission <name>` proposes `DrainMachine` for the one machine of that name that
+is not down. A machine that is draining already answers as applied; a name that is unknown,
+whose machines are all down, or that more than one machine not down has, is rejected. The
+command then follows the status until the machine is down, at most 200 s, and prints for each
+app of the drain either that it moved with its state or that it restarted fresh and why.
+
+What happens, in order:
+
+1. `DrainMachine` makes the machine `DRAINING`. Nothing is placed on it from then on.
+2. The leader moves its units away, one at a time: for each draining machine it proposes at most
+   one command at a pass (every second, or when the state changes). It is a `BeginMove`, with the
+   next move id, of one unit to the machine placement would choose; the source machine carries
+   the move out and proposes its `CompleteMove` or `AbortMove` as for any move. A unit whose
+   move was given up as `Busy`, `TargetFailed` or `TimedOut` is tried again, 2 s after that
+   move ended, and the unit tried longest ago goes first. A unit whose move from this machine,
+   in this drain, was given up as `HoldsHandles`, `Full` or `NotMovable` is not tried again.
+   A move given up before the drain does not count.
+3. The leader proposes `MarkMachineDown` instead, and the units start fresh elsewhere as for a
+   machine that died, when no other machine is `Up`, when only units that cannot be moved are
+   left, or when the drain has lasted more than 120 s. The 120 s are counted on the leader's own
+   monotonic clock from when it first saw the drain; a new leader starts the count again. The
+   leader never proposes `FinishDrain`.
+4. When the state shows the machine `DRAINING` with no unit placed on it and no move to or from
+   it, the machine itself closes its app ports and waits until no request is in flight through
+   it, at most 65 s. A request is counted from when the machine's ingress takes it, whether it
+   came in on an app's port, from another machine to `/unit/`, or from a call of another app, so
+   a request the machine passes on to the unit's new home counts until the answer has been sent.
+   It then proposes `FinishDrain` for itself, again every second while the state still shows it
+   draining and empty.
+5. Only a machine marked down stops: it stops at once, with every connection. That is why the
+   machine is not marked down before the requests through it are done.
+
+If a unit is placed on the machine, or a move begins to or from it, while it waits or proposes,
+the state rejects `FinishDrain`; the machine opens its app ports again and starts over when it
+is empty again.
+
+Two limits, then: 120 s for the leader to give up on a drain, counted from when it first saw it,
+and 65 s for the machine to wait for requests in flight, counted from when it is empty. A request
+that outlasts the second is cut off with the machine, as one cut off by a machine that died.
 
 ## The gate
 
