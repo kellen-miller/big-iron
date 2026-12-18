@@ -13,11 +13,11 @@ const DRAINED: NodeId = 2;
 const BUSIER: NodeId = LEADER;
 /// The machine placement chooses for a unit: the other one, with no unit.
 const TARGET: NodeId = 3;
-/// Seconds since the Unix epoch at which the moves of a case end.
+/// Every machine of a case, all voters unless the case says otherwise.
+const MACHINES: [NodeId; 3] = [LEADER, DRAINED, TARGET];
+/// Seconds since the Unix epoch at which the moves of a case begin and end, and the policy is
+/// asked. The policy compares it with nothing.
 const NOW: u64 = 1_800_000_100;
-/// Seconds after [`NOW`] that are enough for a unit to be tried again, and one that is not.
-const LATER: u64 = 10;
-const JUST_AFTER: u64 = 1;
 
 /// What the policy is expected to propose for [`DRAINED`].
 enum Expected {
@@ -33,6 +33,8 @@ type GivenUp = (&'static str, MoveFailure);
 /// One situation of a drain and what the policy proposes in it.
 struct Case {
     name: &'static str,
+    /// The voters; the other machines are members that do not vote.
+    voters: &'static [NodeId],
     /// The apps placed on the drained machine when the drain begins.
     units: &'static [&'static str],
     /// Moves given up before the drain began, in order.
@@ -44,8 +46,8 @@ struct Case {
     /// The other machines marked down.
     gone: &'static [NodeId],
     overdue: bool,
-    /// Seconds from the end of those moves to the time the policy is asked.
-    asked_after: u64,
+    /// The apps the leader says are resting.
+    resting: &'static [&'static str],
     expected: Expected,
 }
 
@@ -54,13 +56,14 @@ impl Case {
     fn drain(name: &'static str, units: &'static [&'static str], expected: Expected) -> Case {
         Case {
             name,
+            voters: &MACHINES,
             units,
             before: &[],
             draining: true,
             during: &[],
             gone: &[],
             overdue: false,
-            asked_after: LATER,
+            resting: &[],
             expected,
         }
     }
@@ -87,29 +90,42 @@ fn apply(state: &mut State, command: &Command) {
     assert_eq!(state.apply(command), Outcome::Applied, "{command}");
 }
 
-/// Begins a move of `app` to [`BUSIER`] and gives it up for `failure`.
-fn give_up(state: &mut State, (app, failure): GivenUp) {
-    let id = state.next_move_id();
+/// Begins the next move of `app` to `to` and leaves it in progress.
+fn begin(state: &mut State, app: &str, to: NodeId) {
     let begin = MoveCommand::Begin {
-        id,
+        id: state.next_move_id(),
         app: name(app),
-        to: BUSIER,
+        to,
         now: NOW,
     };
     apply(state, &Command::Move(begin));
+}
+
+/// Gives up the move in progress of `app` for `failure`.
+fn abort(state: &mut State, app: &str, failure: MoveFailure) {
     let abort = MoveCommand::Abort {
         app: name(app),
-        id,
+        id: state.last_move_id(),
         reason: failure,
         now: NOW,
     };
     apply(state, &Command::Move(abort));
 }
 
+/// Begins a move of `app` to [`BUSIER`] and gives it up for `failure`.
+fn give_up(state: &mut State, (app, failure): GivenUp) {
+    begin(state, app, BUSIER);
+    abort(state, app, failure);
+}
+
 /// The state of `case`: three machines up, `zulu` on [`BUSIER`], and the units of the case on
 /// [`DRAINED`].
 fn state_of(case: &Case) -> State {
-    let mut state = mainframe(&[LEADER, DRAINED, TARGET], &[], &[]);
+    let learners: Vec<NodeId> = MACHINES
+        .into_iter()
+        .filter(|node| !case.voters.contains(node))
+        .collect();
+    let mut state = mainframe(case.voters, &learners, &[]);
     for (port, app) in (8080..).zip(case.units.iter().chain(&["zulu"])) {
         let deploy = AppCommand::Deploy {
             name: name(app),
@@ -145,6 +161,29 @@ fn state_of(case: &Case) -> State {
     state
 }
 
+/// What the policy proposes in `state`, as debug text: `Command` has no equality, and its debug
+/// text shows every field.
+fn decided(state: &State, overdue: bool, resting: &[&str]) -> String {
+    let overdue = BTreeSet::from_iter(overdue.then_some(DRAINED));
+    let resting = resting.iter().map(|app| name(app)).collect();
+    format!("{:?}", decide(state, &overdue, &resting, NOW))
+}
+
+/// What `expected` is in `state`, as [`decided`] writes it.
+fn expected_in(state: &State, expected: &Expected) -> String {
+    let commands = match expected {
+        Expected::Nothing => Vec::new(),
+        Expected::MarkDown => vec![Command::Machine(MachineCommand::MarkDown { node: DRAINED })],
+        Expected::Moves(app) => vec![Command::Move(MoveCommand::Begin {
+            id: state.next_move_id(),
+            app: name(app),
+            to: TARGET,
+            now: NOW,
+        })],
+    };
+    format!("{commands:?}")
+}
+
 #[test]
 fn the_policy_proposes_what_each_situation_of_a_drain_calls_for() {
     let cases = [
@@ -173,25 +212,25 @@ fn the_policy_proposes_what_each_situation_of_a_drain_calls_for() {
             Expected::Moves("alpha"),
         ),
         Case {
-            asked_after: JUST_AFTER,
+            resting: &["alpha"],
             ..Case::after(
-                "a unit whose move just failed is left alone for a moment",
+                "a resting unit is left alone for a moment",
                 &["alpha"],
                 &[("alpha", MoveFailure::TargetFailed)],
                 Expected::Nothing,
             )
         },
         Case {
-            asked_after: JUST_AFTER,
+            resting: &["alpha"],
             ..Case::after(
-                "a unit whose move just failed does not keep the others from being tried",
+                "a resting unit does not keep the others from being tried",
                 &["alpha", "bravo"],
                 &[("alpha", MoveFailure::TargetFailed)],
                 Expected::Moves("bravo"),
             )
         },
         Case {
-            asked_after: JUST_AFTER,
+            resting: &["bravo"],
             ..Case::after(
                 "waiting to try a unit again is not giving up on it",
                 &["alpha", "bravo"],
@@ -235,6 +274,15 @@ fn the_policy_proposes_what_each_situation_of_a_drain_calls_for() {
             ],
             Expected::MarkDown,
         ),
+        Case {
+            gone: &[TARGET],
+            ..Case::after(
+                "a voter with only units that cannot be captured is kept while its loss leaves no majority",
+                &["alpha"],
+                &[("alpha", MoveFailure::HoldsHandles)],
+                Expected::Nothing,
+            )
+        },
         Case::after(
             "a unit that cannot be captured is not given up on while a busy one is left",
             &["alpha", "bravo"],
@@ -270,6 +318,15 @@ fn the_policy_proposes_what_each_situation_of_a_drain_calls_for() {
         },
         Case {
             overdue: true,
+            gone: &[TARGET],
+            ..Case::drain(
+                "an overdue drain keeps a voter whose loss leaves no majority",
+                &["alpha"],
+                Expected::Nothing,
+            )
+        },
+        Case {
+            overdue: true,
             ..Case::drain(
                 "an overdue drain marks down a machine that holds nothing",
                 &[],
@@ -277,11 +334,20 @@ fn the_policy_proposes_what_each_situation_of_a_drain_calls_for() {
             )
         },
         Case {
+            voters: &[LEADER],
             gone: &[BUSIER, TARGET],
             ..Case::drain(
                 "a drain with no other machine up marks the machine down",
                 &["alpha"],
                 Expected::MarkDown,
+            )
+        },
+        Case {
+            gone: &[BUSIER, TARGET],
+            ..Case::drain(
+                "a drain with no other machine up keeps a voter whose loss leaves no majority",
+                &["alpha"],
+                Expected::Nothing,
             )
         },
         Case::drain(
@@ -301,27 +367,70 @@ fn the_policy_proposes_what_each_situation_of_a_drain_calls_for() {
 
     for case in cases {
         let state = state_of(&case);
-        let asked = NOW + case.asked_after;
-        let overdue = BTreeSet::from_iter(case.overdue.then_some(DRAINED));
-        let expected = match case.expected {
-            Expected::Nothing => Vec::new(),
-            Expected::MarkDown => {
-                vec![Command::Machine(MachineCommand::MarkDown { node: DRAINED })]
-            }
-
-            Expected::Moves(app) => vec![Command::Move(MoveCommand::Begin {
-                id: state.next_move_id(),
-                app: name(app),
-                to: TARGET,
-                now: asked,
-            })],
-        };
-        // `Command` has no equality; its debug text shows every field.
         assert_eq!(
-            format!("{:?}", decide(&state, &overdue, asked)),
-            format!("{expected:?}"),
+            decided(&state, case.overdue, case.resting),
+            expected_in(&state, &case.expected),
             "{}",
             case.name
+        );
+    }
+}
+
+/// A move held open during a drain of `units`: of `app`, from where it is placed to `to`.
+struct HeldOpen {
+    name: &'static str,
+    units: &'static [&'static str],
+    app: &'static str,
+    to: NodeId,
+    /// The unit moved once that move is given up.
+    next: &'static str,
+}
+
+#[test]
+fn no_move_begins_while_one_is_in_progress_and_the_next_begins_when_it_ends() {
+    let held = [
+        HeldOpen {
+            name: "the drained machine's own unit is moving",
+            units: &["alpha", "bravo"],
+            app: "alpha",
+            to: TARGET,
+            next: "bravo",
+        },
+        HeldOpen {
+            name: "another app is moving between other machines",
+            units: &["alpha"],
+            app: "zulu",
+            to: TARGET,
+            next: "alpha",
+        },
+    ];
+    for HeldOpen {
+        name,
+        units,
+        app,
+        to,
+        next,
+    } in held
+    {
+        let mut state = state_of(&Case::drain(name, units, Expected::Nothing));
+        begin(&mut state, app, to);
+        assert_eq!(
+            decided(&state, false, &[]),
+            expected_in(&state, &Expected::Nothing),
+            "{name}"
+        );
+        // An overdue drain is still ended.
+        assert_eq!(
+            decided(&state, true, &[]),
+            expected_in(&state, &Expected::MarkDown),
+            "{name}"
+        );
+
+        abort(&mut state, app, MoveFailure::Busy);
+        assert_eq!(
+            decided(&state, false, &[]),
+            expected_in(&state, &Expected::Moves(next)),
+            "{name}"
         );
     }
 }

@@ -7,8 +7,8 @@
 //! This service never serves a unit. `Receive` restores one frozen, out of anyone's reach, and
 //! hands it to the reconciler with [`Local::hold`] before it answers; the reconciler adopts it
 //! when the state places the app here, and drops it when the state shows the move gone. A refusal
-//! is `FailedPrecondition`, except a `Prepare` for a component this machine cannot run, which is
-//! [`CANNOT_RUN`].
+//! is `FailedPrecondition`, a `Prepare` for a component this machine cannot run included: the
+//! source ends the move as this machine's failure, whatever the refusal.
 //!
 //! Restores are one at a time, and each has [`FROZEN_LIMIT`], so the turn is always released. A
 //! `Receive` is checked before it waits for its turn to restore, so a call that would be refused
@@ -25,7 +25,7 @@ use big_iron_proto::connect::bigiron::v1::{
 use big_iron_proto::generated::bigiron::v1 as proto;
 use big_iron_units::{Snapshot, Units};
 use connectrpc::{
-    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
+    ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
 use tokio::sync::{Mutex, watch};
 
@@ -52,13 +52,6 @@ pub(crate) const METHODS: [GrpcMethod; 2] = [
         RECEIVE_LIMIT,
     ),
 ];
-
-/// The status of a `Prepare` refused because this machine cannot run the component. The source
-/// tells it from every other refusal by this status alone. Nothing else answers a `Prepare` with
-/// it: the other refusals are `FailedPrecondition` (the state does not show the move),
-/// `PermissionDenied`, `InvalidArgument`, `Unavailable` and `Internal`, and no layer between the
-/// two machines uses it either.
-pub(crate) const CANNOT_RUN: ErrorCode = ErrorCode::OutOfRange;
 
 /// The `UnitService` this machine serves.
 pub(crate) struct Handover {
@@ -171,10 +164,7 @@ impl UnitService for Handover {
         })?;
         let loaded = self.units.load(record.component.bytes()).await;
         loaded.map(drop).map_err(|error| {
-            ConnectError::new(
-                CANNOT_RUN,
-                format!("this machine cannot run {app}: {error}"),
-            )
+            ConnectError::failed_precondition(format!("this machine cannot run {app}: {error}"))
         })?;
         Response::ok(proto::PrepareResponse::default())
     }

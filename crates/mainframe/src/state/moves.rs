@@ -81,7 +81,8 @@ pub enum MoveFailure {
     Full,
     /// The unit cannot be moved at all.
     NotMovable,
-    /// The target machine was marked down, could not be reached or failed.
+    /// The target machine was marked down, could not be reached, failed or refused the move, as
+    /// one that cannot run the component does.
     TargetFailed,
     /// The move took too long.
     TimedOut,

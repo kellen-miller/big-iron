@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_mainframe::{
-    Command, MachineCommand, MachineStatus, MembershipChange, MoveCommand, MoveFailure, NodeId,
-    Outcome, State, drain, next_change, placement, suspects,
+    AppFate, AppName, Command, MachineCommand, MachineStatus, MembershipChange, MoveCommand,
+    MoveFailure, NodeId, Outcome, State, drain, next_change, placement, suspects,
 };
 use tokio::time::Instant;
 
@@ -40,6 +40,16 @@ type MovesSeen = BTreeMap<(u64, u64), Instant>;
 /// moves: by term and node, on its own monotonic clock. The state records no time for a drain.
 type DrainsSeen = BTreeMap<(u64, NodeId), Instant>;
 
+/// How long, by the leader's clock, a unit whose move from a draining machine ended is left alone
+/// before the drain tries it again.
+const REST: Duration = Duration::from_secs(2);
+
+/// When this machine, as leader, first saw each move away from a draining machine ended, kept as
+/// [`MovesSeen`] keeps the moves: by term and move id, on its own monotonic clock. The time a
+/// move's end carries was read from the clock of the machine that proposed it, and is never
+/// compared.
+type EndsSeen = BTreeMap<(u64, u64), Instant>;
+
 /// Runs the leader duties of machine `node` until the consensus stops. Every command goes through
 /// [`Consensus::propose`] or a membership call that works only on the leader, so a machine that
 /// has just lost leadership cannot push a decision into the next leader's term.
@@ -47,6 +57,7 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
     let mut changes = consensus.state();
     let mut moves_seen = MovesSeen::new();
     let mut drains_seen = DrainsSeen::new();
+    let mut ends_seen = EndsSeen::new();
     loop {
         let state = Arc::clone(&changes.borrow_and_update());
         // Detect first. A machine that turns out not to be the leader any more ends this wake.
@@ -61,7 +72,8 @@ pub(crate) async fn run(consensus: Arc<Consensus>, node: NodeId) {
             let overdue = overdue_moves(&state, term, now, &mut moves_seen);
             propose_each(&consensus, "aborted a move that took too long", overdue).await;
             let late = overdue_drains(&state, term, now, &mut drains_seen);
-            let draining = drain::decide(&state, &late, unix_now());
+            let resting = resting_units(&state, term, now, &mut ends_seen);
+            let draining = drain::decide(&state, &late, &resting, unix_now());
             propose_each(&consensus, "drained a machine", draining).await;
         }
 
@@ -199,6 +211,42 @@ fn overdue_drains(
 
     *seen = draining;
     overdue
+}
+
+/// The rest between attempts of a drain: the apps still placed on a draining machine whose last
+/// move from it, given up in this drain, the leader of `term` first saw ended less than [`REST`]
+/// before `now`. `seen` is brought in line with those moves, the only ones a drain under way can
+/// still ask about: a move not seen ended in this term is first seen `now`.
+fn resting_units(state: &State, term: u64, now: Instant, seen: &mut EndsSeen) -> BTreeSet<AppName> {
+    let mut ended = EndsSeen::new();
+    let mut resting = BTreeSet::new();
+    for (node, record) in state.machines() {
+        let given_up = record
+            .drain
+            .iter()
+            .filter(|_| record.status == MachineStatus::Draining)
+            .flat_map(|drain| &drain.apps)
+            .filter(|(app, fate)| {
+                matches!(fate, AppFate::Staying { given_up: Some(_) })
+                    && state
+                        .placement(app)
+                        .is_some_and(|placed| placed.node == node)
+            });
+        for (app, _) in given_up {
+            let Some(last) = state.last_move(app) else {
+                continue;
+            };
+            let key = (term, last.id);
+            let first = seen.get(&key).copied().unwrap_or(now);
+            ended.insert(key, first);
+            if now.duration_since(first) < REST {
+                resting.insert(app.clone());
+            }
+        }
+    }
+
+    *seen = ended;
+    resting
 }
 
 /// Proposes each of `commands`, which a policy decided on `what`, one at a time. The state may

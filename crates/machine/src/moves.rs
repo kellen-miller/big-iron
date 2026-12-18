@@ -16,8 +16,9 @@
 //! proposal.
 //!
 //! A move that ran out of time, on the source's clock or on the target's, is aborted as timed
-//! out; one whose target cannot run the component, as not movable; one whose target cannot be
-//! reached or fails otherwise, as failed.
+//! out; one whose target refuses it, cannot run the component included, cannot be reached or
+//! fails otherwise, as failed by the target. A unit that cannot be captured here is aborted for
+//! the reason the capture gives.
 //!
 //! What a move promises a request that waits for the unit. [`FROZEN_LIMIT`] covers from the start
 //! of the capture to the target's acknowledgement of the snapshot, and nothing after it. What
@@ -49,7 +50,7 @@ use crate::consensus::{Consensus, call_options};
 use crate::join::unix_now;
 use crate::local::Local;
 use crate::transport::{DEFAULT_MESSAGE_LIMIT, Peer, Peers};
-use crate::unit_service::{CANNOT_RUN, RECEIVE_LIMIT};
+use crate::unit_service::RECEIVE_LIMIT;
 
 /// How long the target may take to prepare: it compiles the app's component.
 const PREPARE_LIMIT: Duration = Duration::from_secs(30);
@@ -282,9 +283,10 @@ fn capture_failure(error: &CaptureError) -> MoveFailure {
 }
 
 /// Awaits a call to the target for at most `limit`. A call that runs out of time, here or on the
-/// target, ends the move with [`MoveFailure::TimedOut`]; a `Prepare` refused because the target
-/// cannot run the component, with [`MoveFailure::NotMovable`]; any other refusal and a failure to
-/// reach the target, with [`MoveFailure::TargetFailed`].
+/// target, ends the move with [`MoveFailure::TimedOut`]; any refusal and a failure to reach the
+/// target, with [`MoveFailure::TargetFailed`]. A `Prepare` the target refuses because it cannot
+/// run the component is the target's failure too: a start that timed out on a loaded machine, or
+/// a host error there, says nothing about whether the unit can move, and a drain tries it again.
 async fn target_answers<T>(
     step: &'static str,
     limit: Duration,
@@ -296,10 +298,10 @@ async fn target_answers<T>(
     };
     answer.map_err(|error| {
         tracing::warn!(step, %error, "the target refused the move or cannot be reached");
-        match error.code {
-            ErrorCode::DeadlineExceeded => MoveFailure::TimedOut,
-            CANNOT_RUN => MoveFailure::NotMovable,
-            _ => MoveFailure::TargetFailed,
+        if error.code == ErrorCode::DeadlineExceeded {
+            MoveFailure::TimedOut
+        } else {
+            MoveFailure::TargetFailed
         }
     })
 }
@@ -338,11 +340,7 @@ mod tests {
                 answer: ConnectError::deadline_exceeded("did not restore web"),
                 reported: MoveFailure::TimedOut,
             },
-            Ending {
-                answer: ConnectError::new(CANNOT_RUN, "web: no"),
-                reported: MoveFailure::NotMovable,
-            },
-            // The words of the message do not matter: only the status does.
+            // A target that cannot run the component fails the move, not the unit.
             Ending {
                 answer: ConnectError::failed_precondition("this machine cannot run web: no"),
                 reported: MoveFailure::TargetFailed,
@@ -380,11 +378,11 @@ mod tests {
     }
 
     /// A `Prepare` goes from the machine the app is on to the target over real TLS, as the source
-    /// sends it, and the move ends by the status the target answers with: `NotMovable` for a
-    /// component that cannot be loaded there, whatever the words of the refusal, and not for a
-    /// `Prepare` of a move the target's state does not show.
+    /// sends it, and a target that refuses it ends the move as the target's failure, which a
+    /// drain tries again: for a component that cannot be loaded there as for a `Prepare` of a
+    /// move the target's state does not show.
     #[tokio::test]
-    async fn a_prepare_the_target_cannot_run_ends_the_move_not_movable_and_no_other_does() {
+    async fn a_prepare_the_target_refuses_ends_the_move_as_the_targets_failure() {
         let authority = Authority::create().expect("an authority");
         let mut state = placed_on(OTHER, b"not a component");
         let begin = MoveCommand::Begin {
@@ -417,7 +415,7 @@ mod tests {
         let unit = peers.unit(&target);
 
         // A move the target's state shows, of a component it cannot load; and a move it does not.
-        for (move_id, reported) in [(1, MoveFailure::NotMovable), (0, MoveFailure::TargetFailed)] {
+        for move_id in [1, 0] {
             let prepare = proto::PrepareRequest {
                 app: app().to_string(),
                 move_id,
@@ -428,7 +426,11 @@ mod tests {
 
             let ended = target_answers("prepare", PREPARE_LIMIT, call).await;
 
-            assert_eq!(ended.map(|_| ()), Err(reported), "move {move_id}");
+            assert_eq!(
+                ended.map(|_| ()),
+                Err(MoveFailure::TargetFailed),
+                "move {move_id}"
+            );
         }
 
         serving.stop().await;
