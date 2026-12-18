@@ -5,7 +5,7 @@
 
 use std::error::Error;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -20,7 +20,7 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
-use crate::calls::{CallHooks, Origin};
+use crate::calls::{CallHooks, Origin, Sending};
 use crate::limits::UNIT_CALLS;
 use crate::{
     Caller, EpochTicks, Outbound, Queue, UNIT_DEADLINE, UNIT_MEMORY, UnitBody, UnitError,
@@ -142,7 +142,7 @@ impl Turn {
         };
         let hooks = CallHooks {
             outbound: Arc::clone(&unit.outbound),
-            running: Arc::new(Mutex::new(Some(Origin::new(caller)))),
+            running: Sending::only(Origin::new(caller)),
             open: Arc::new(Semaphore::new(UNIT_CALLS)),
         };
         let mut store = new_store(&unit.engine, &unit.ticks, UNIT_MEMORY, hooks);

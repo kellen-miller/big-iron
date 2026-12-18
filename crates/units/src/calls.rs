@@ -3,13 +3,21 @@
 //! header the guest set that begins `x-big-iron-`. What the machine does with it, routing it to
 //! another app or refusing it, is the machine's business; this crate only knows who calls.
 //!
-//! A call belongs to the request whose guest code made it, its [`Origin`]. A stateless unit's
-//! store serves one request, so its calls are that request's. A stateful unit's store serves
-//! several at once, and Wasmtime tells which made a call: every guest task a request starts
-//! belongs to the request's task group, and the store's task-group hook hears when the store
-//! switches into and out of a group (see `stateful::driver`). The host's half of an outbound
-//! request first runs in the calling guest's group, which is when the hook here is asked to
-//! send it, so the call is attributed exactly.
+//! A call belongs to a request of its unit, its [`Origin`]. A stateless unit's store serves one
+//! request, so its calls are that request's. A stateful unit's store serves several at once, and
+//! what the host can see is which request's task sends a call: every guest task a request starts
+//! belongs to the request's task group, the store's task-group hook hears when the store switches
+//! into and out of a group (see `stateful::driver`), and the host's half of an outbound request
+//! first runs in the group of the guest task that sends it, which is when the hook here is asked
+//! to send it. That task need not be the one whose code made the call: a guest's runtime can run
+//! work that one request started in the task of another, which woke it (`wstd` does). So:
+//!
+//! - A call is the request's whose task sends it: it ends with that request, and waits no longer
+//!   than that request's deadline.
+//! - A call is one hop deeper than the deepest request the store has in flight when it is sent,
+//!   not than the request it belongs to. Were it the latter, a guest could make a deep request's
+//!   call as a shallow one by having the shallow one wake the work, and call itself with no limit
+//!   on depth while it kept one request from outside open.
 //!
 //! A call is bounded by its origin. It waits for its answer no later than the request's deadline.
 //! From the moment it is sent it holds the body the guest sends, which the guest may still be
@@ -21,6 +29,12 @@
 //! timeout if the request had reached its deadline, and otherwise with an error that says the
 //! request has ended. A guest that still has an answer after its request ended reads that error
 //! from it.
+//!
+//! A guest may still be writing the body of a call when the call is answered or refused: the
+//! callee may answer before it has read it, or not read it at all. A WASI 0.2 guest takes the
+//! answer only once it has written the whole body, so once whatever the [`Outbound`] made of the
+//! body has gone, the host reads the rest and throws it away, a piece at a time, until the body
+//! ends, the request reaches its deadline or the request ends.
 //!
 //! When a request ends depends on its unit:
 //!
@@ -39,6 +53,7 @@
 //! line are free again. A stateful unit's request does not end when its caller leaves: its calls
 //! go when it ends, as above, and its turn once the guest's task for it has exited.
 
+use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
@@ -48,7 +63,7 @@ use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::header::HeaderName;
 use hyper::http::HeaderMap;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 use wasmtime_wasi_http::{RequestOptions, WasiBody, WasiHttpHooks};
 
@@ -65,7 +80,8 @@ const HOPS_HEADER: &str = "x-big-iron-hops";
 const ENDED: &str = "the request that made the call has ended";
 
 /// Who makes a call: the app whose unit makes it, how many calls deep the call is, one more than
-/// the request that made it, and when that request's time runs out.
+/// the deepest request its store has in flight, and when the time runs out of the request the
+/// call belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub app: String,
@@ -207,9 +223,45 @@ fn release(call: &CallSlot) {
     drop(parts);
 }
 
-/// The request whose guest code a store runs now. A stateless unit's store has the one request
-/// it serves from the start; a stateful unit's has one only while a request's task runs.
-pub(crate) type Running = Arc<Mutex<Option<Arc<Origin>>>>;
+/// What a store's calls are sent as, shared by the store's `wasi:http` hooks and whoever tells
+/// them which requests the store runs.
+pub(crate) type Running = Arc<Mutex<Sending>>;
+
+/// The request whose task a store runs now, and the hops a call sent now is given.
+pub(crate) struct Sending {
+    /// A stateless unit's store has the one request it serves from the start; a stateful unit's
+    /// has one only while a request's task runs.
+    pub(crate) origin: Option<Arc<Origin>>,
+    /// One more than the hops of the deepest request the store has in flight.
+    pub(crate) hops: u32,
+}
+
+impl Sending {
+    /// A store that runs `origin` and no other request: a stateless unit's.
+    pub(crate) fn only(origin: Arc<Origin>) -> Running {
+        let hops = origin.caller.hops;
+        Arc::new(Mutex::new(Sending {
+            origin: Some(origin),
+            hops,
+        }))
+    }
+
+    /// A store that runs no request yet: a stateful unit's, before its first.
+    pub(crate) fn none() -> Running {
+        Arc::new(Mutex::new(Sending {
+            origin: None,
+            hops: 0,
+        }))
+    }
+
+    /// Takes the hops of calls from `in_flight`, the requests the store has in flight.
+    pub(crate) fn deepest<'a>(&mut self, in_flight: impl Iterator<Item = &'a Arc<Origin>>) {
+        self.hops = in_flight
+            .map(|origin| origin.caller.hops)
+            .max()
+            .unwrap_or(0);
+    }
+}
 
 /// The `wasi:http` hooks of a store: an outbound request is a call, which goes to the machine's
 /// [`Outbound`]. Bodies the guest writes are cut into pieces of at most [`UNIT_BODY_CHUNK`].
@@ -246,11 +298,10 @@ impl WasiHttpHooks for CallHooks {
         }
 
         // Guest code that runs for no request, such as its start, makes no call.
-        let origin = self
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let (origin, hops) = {
+            let sending = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            (sending.origin.clone(), sending.hops)
+        };
         let Some(origin) = origin else {
             return Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) });
         };
@@ -264,30 +315,45 @@ impl WasiHttpHooks for CallHooks {
 
         let (head, body) = request.into_parts();
         let sent: SentSlot = Arc::new(Mutex::new(Some(body)));
-        let body = SentBody(Arc::clone(&sent)).boxed_unsync();
+        let (reading, let_go) = oneshot::channel();
+        let body = SentBody {
+            sent: Arc::clone(&sent),
+            _reading: reading,
+        }
+        .boxed_unsync();
+        let caller = Caller {
+            hops,
+            ..origin.caller.clone()
+        };
         // The machine starts routing the call once this is polled.
         let reply = self
             .outbound
-            .call(&origin.caller, hyper::Request::from_parts(head, body));
+            .call(&caller, hyper::Request::from_parts(head, body));
         Box::new(async move {
             let deadline = origin.caller.deadline;
-            let answered = async {
-                let answered = tokio::time::timeout_at(deadline, reply)
-                    .await
-                    .unwrap_or(Err(OutboundRefusal::TimedOut));
-                if answered.is_err() {
-                    // A guest whose write fails sees that, not the refusal, so it is told once
-                    // it has written the whole request.
-                    drop(tokio::time::timeout_at(deadline, drained(&sent)).await);
-                }
-
-                answered
-            };
-            let response = tokio::select! {
+            // The `Outbound`'s future goes once this ends, and with it whatever of the call's
+            // request it kept.
+            let answered = tokio::select! {
                 biased;
                 // `ended` has no permits, so waiting for one ends only when it is closed.
                 _ = origin.ended.acquire() => return Err(origin.ended_error()),
-                answered = answered => answered.map_err(OutboundRefusal::error_code)?,
+                answered = tokio::time::timeout_at(deadline, reply) => {
+                    answered.unwrap_or(Err(OutboundRefusal::TimedOut))
+                }
+            };
+
+            // What the guest still sends once the `Outbound` lets go of the body is read and
+            // thrown away, by a task of its own, so that the guest's write completes: a WASI 0.2
+            // guest takes its answer, or a refusal, only once it has sent the whole request.
+            let discarding =
+                tokio::spawn(discard_rest(Arc::clone(&sent), let_go, Arc::clone(&origin)));
+            let response = match answered {
+                Ok(response) => response,
+                Err(refusal) => {
+                    // A guest whose write fails sees that, not the refusal.
+                    drop(discarding.await);
+                    return Err(refusal.error_code());
+                }
             };
             let (head, answer) = response.into_parts();
             let parts = CallParts {
@@ -317,9 +383,13 @@ impl WasiHttpHooks for CallHooks {
 /// answer, not a broken write, even when the callee never reads what it sent.
 type SentSlot = Arc<Mutex<Option<WasiBody>>>;
 
-/// The body of a call's request as the [`Outbound`] reads it. It ends early if the hook has read
-/// it to the end already.
-struct SentBody(SentSlot);
+/// The body of a call's request as the [`Outbound`] reads it.
+struct SentBody {
+    sent: SentSlot,
+    /// Goes with this reader, which tells the hook that it may read what is left: never two
+    /// readers of one body at once.
+    _reading: oneshot::Sender<Infallible>,
+}
 
 impl Body for SentBody {
     type Data = Bytes;
@@ -329,7 +399,7 @@ impl Body for SentBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, UnitError>>> {
-        poll_sent(&self.0, cx).map_err(|error| UnitError::Failed(error.to_string()))
+        poll_sent(&self.sent, cx).map_err(|error| UnitError::Failed(error.to_string()))
     }
 }
 
@@ -344,9 +414,22 @@ fn poll_sent(
     }
 }
 
-/// Reads the body in `sent` to its end, or until it fails, and drops it.
-async fn drained(sent: &SentSlot) {
-    while let Some(Ok(_)) = std::future::poll_fn(|cx| poll_sent(sent, cx)).await {}
+/// Once `let_go` says that the [`Outbound`]'s reader is gone, reads what is left of the body in
+/// `sent` and throws it away, until it ends or fails, and drops it: no later than the deadline of
+/// the request `origin`, and no later than the request's end. It holds no more of the body than
+/// the piece it reads.
+async fn discard_rest(sent: SentSlot, let_go: oneshot::Receiver<Infallible>, origin: Arc<Origin>) {
+    let discarding = async {
+        // Nothing is ever sent: this ends, with an error, once the reader drops the sender.
+        drop(let_go.await);
+        while let Some(Ok(_)) = std::future::poll_fn(|cx| poll_sent(&sent, cx)).await {}
+    };
+    tokio::select! {
+        // `ended` has no permits, so waiting for one ends only when it is closed.
+        _ = origin.ended.acquire() => {}
+        _ = tokio::time::timeout_at(origin.caller.deadline, discarding) => {}
+    }
+
     drop(sent.lock().unwrap_or_else(PoisonError::into_inner).take());
 }
 

@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use big_iron_units::{
-    Caller, CaptureError, Outbound, OutboundRefusal, OutboundReply, Queue, STATEFUL_TURNS,
+    Caller, CaptureError, Outbound, OutboundRefusal, OutboundReply, Queue, STATEFUL_TURNS, Turn,
     UNIT_CONCURRENCY, UNIT_DEADLINE, UnitBody, UnitError, UnitId, Units,
 };
 use bytes::Bytes;
@@ -35,6 +35,10 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// How soon a request that has ended, or whose caller has dropped it, gives back its turn and
 /// gives up its calls. Neither happens at once: the guest's task lets go of them, just after.
 const GIVEN_BACK: Duration = Duration::from_secs(1);
+/// How long past what it should take [`within`] lets a test run before it calls the test hung.
+/// It tells a thread blocked for good from a slow machine, which loads the units of many tests
+/// at once, so it is a minute and not a few seconds.
+const HUNG: Duration = Duration::from_secs(60);
 /// Every header the machine keeps to itself begins with this.
 const INTERNAL_PREFIX: &str = "x-big-iron-";
 
@@ -285,23 +289,54 @@ async fn every_turn_given_back(units: &Units, app: &str, count: usize, within: D
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn overlapping_requests_of_a_stateful_unit_each_make_their_own_calls() {
-    // Neither call is answered until both wait, so both requests are in the store at once.
+async fn overlapping_requests_of_a_stateful_unit_both_call_one_hop_deeper_than_the_deeper() {
+    // Neither call is answered until both wait, so both requests are in the store at once. The
+    // deeper is in flight before the shallower calls, so both calls are one hop deeper than the
+    // deeper request: a call is as deep as the deepest request its store has in flight. Each call
+    // still has the deadline of its own request.
     let record = Record::new(2);
     let (units, _) = recording(STATEFUL, &record).await;
 
     let before = Instant::now();
-    let shallow = asking(&units, STATEFUL, "/call/peer.internal/x", 3);
     let deep = asking(&units, STATEFUL, "/call/peer.internal/x", 5);
-    assert_eq!(shallow.await.unwrap(), "status=200 hops=4\n");
+    record.made_at_least(1).await;
+    let shallow = asking(&units, STATEFUL, "/call/peer.internal/x", 3);
+    assert_eq!(shallow.await.unwrap(), "status=200 hops=6\n");
     assert_eq!(deep.await.unwrap(), "status=200 hops=6\n");
     let after = Instant::now();
 
-    let mut made = record.made();
-    made.sort_by_key(|made| made.from.hops);
+    let made = record.made();
     assert_eq!(made.len(), 2);
-    made_by(&made[0], STATEFUL, 3, before, after);
-    made_by(&made[1], STATEFUL, 5, before, after);
+    for made in &made {
+        made_by(made, STATEFUL, 5, before, after);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_a_deep_request_leaves_to_a_shallow_one_is_as_deep_as_the_deepest_in_flight() {
+    let record = Record::new(1);
+    let (units, _) = recording(STATEFUL, &record).await;
+    // It waits, in flight, for another request to make its call, in that request's task.
+    let deep = asking(&units, STATEFUL, "/leave-call/peer.internal/x", 7);
+    let deadline = Instant::now() + PATIENCE;
+    let shallow = loop {
+        let before = Instant::now();
+        let made = asking(&units, STATEFUL, "/take-call?ms=200", 0)
+            .await
+            .unwrap();
+        if made == "made\n" {
+            break before;
+        }
+
+        assert!(Instant::now() < deadline, "no call was left");
+    };
+    answered(deep, "status=200 hops=8\n").await;
+
+    let made = record.made();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].from.hops, 8, "{made:?}");
+    // The call is the shallow request's, whose task made it: it has that request's deadline.
+    assert!(made[0].from.deadline >= shallow + UNIT_DEADLINE, "{made:?}");
 }
 
 #[tokio::test]
@@ -377,6 +412,43 @@ async fn a_call_queued_only_while_frozen_waits_out_the_freeze() {
     units.resume(unit).await.unwrap();
     let answer = waiting.await.unwrap().unwrap();
     assert_eq!(text(answer.into_body()).await, "counter=2\n");
+}
+
+/// Waits for a turn at `app` as a request from outside does, and keeps it.
+fn queued(units: &Arc<Units>, app: &'static str) -> JoinHandle<Result<Turn, UnitError>> {
+    let units = Arc::clone(units);
+    tokio::spawn(async move { units.admit(app, Queue::Wait).await })
+}
+
+// One thread runs the test: the tasks it starts run, in order, up to their first wait, when it
+// first waits itself.
+#[tokio::test]
+async fn a_call_that_waited_out_a_freeze_is_refused_at_once_when_requests_queued_take_every_turn() {
+    let (units, unit) = recording(STATEFUL, &Record::new(1)).await;
+    units.capture(unit, PATIENCE).await.unwrap();
+
+    let outside: Vec<_> = (0..STATEFUL_TURNS)
+        .map(|_| queued(&units, STATEFUL))
+        .collect();
+    let call = {
+        let units = Arc::clone(&units);
+        tokio::spawn(async move {
+            let turn = units.admit(STATEFUL, Queue::OnlyWhileFrozen).await;
+            turn.map(drop)
+        })
+    };
+    // Every request from outside waits for a turn before the call waits for the thaw.
+    tokio::task::yield_now().await;
+    units.resume(unit).await.unwrap();
+
+    let refused = tokio::time::timeout(GIVEN_BACK, call).await;
+    assert!(
+        matches!(refused, Ok(Ok(Err(UnitError::Full)))),
+        "{refused:?}"
+    );
+    for turn in outside {
+        assert!(turn.await.unwrap().is_ok(), "a request had no turn");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -501,7 +573,9 @@ fn trying(units: &Arc<Units>, app: &'static str, path: &str) -> JoinHandle<Resul
 
 /// Runs `test` on a thread and a runtime of its own, and fails unless it finishes within `limit`.
 /// A unit that blocks a thread for good, at no await, stops every await on that thread and the
-/// shutdown of its runtime: such a thread is left behind, and the run goes on.
+/// shutdown of its runtime: such a thread is left behind, and the run goes on. The limit only
+/// turns such a thread into a failed test, and covers loading the units too, so it is what the
+/// test should take and [`HUNG`] more; what the test requires to be prompt, it checks itself.
 fn within<F: Future<Output = ()>>(limit: Duration, test: impl FnOnce() -> F + Send + 'static) {
     let (finished, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -523,7 +597,7 @@ fn within<F: Future<Output = ()>>(limit: Duration, test: impl FnOnce() -> F + Se
 
 #[test]
 fn a_unit_that_drops_its_own_answer_unread_gives_every_turn_back() {
-    within(PATIENCE, || async {
+    within(HUNG, || async {
         let units = routing(&[STATEFUL]).await;
         let request = asking(&units, STATEFUL, "/drop-call/stateful.internal/", 0);
         answered(request, "status=200\n").await;
@@ -533,7 +607,7 @@ fn a_unit_that_drops_its_own_answer_unread_gives_every_turn_back() {
 
 #[test]
 fn a_unit_that_keeps_its_own_answer_past_the_deadline_gives_every_turn_back() {
-    within(UNIT_DEADLINE + PATIENCE, || async {
+    within(UNIT_DEADLINE + HUNG, || async {
         // The guest keeps the answer past its request's deadline, so the supervisor ends the
         // call, and answers 2 s after the deadline, too late for its caller.
         let units = routing(&[STATEFUL]).await;
@@ -550,7 +624,7 @@ fn a_unit_that_keeps_its_own_answer_past_the_deadline_gives_every_turn_back() {
 
 #[test]
 fn units_that_call_each_other_and_drop_the_answers_unread_give_every_turn_back() {
-    within(PATIENCE, || async {
+    within(HUNG, || async {
         // Each call is answered by a request that calls back and drops that answer unread, so
         // the request that ends first holds an answer of the other unit's, both ways at once.
         let units = routing(&["ping", "pong"]).await;

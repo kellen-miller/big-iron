@@ -62,18 +62,65 @@ const ACCESSOR_CALLS: usize = 2;
 /// `limits.rs`), so a module past this could be captured into bytes no machine will restore.
 const MOVABLE_DATA_SEGMENTS: u32 = 90_000;
 
-/// Whether what Wizer would make of `component` can be restored, or why not.
+/// Whether Wizer can capture `component` into something that can be restored, or why not.
 pub(crate) fn rewritable(component: &[u8]) -> Result<(), String> {
     for payload in Parser::new(0).parse_all(component) {
-        if let Payload::DataSection(segments) = payload.map_err(|error| error.to_string())?
-            && segments.count() > MOVABLE_DATA_SEGMENTS
-        {
-            return Err(format!(
-                "a module of it has {} data segments, more than the {MOVABLE_DATA_SEGMENTS} a \
-                 snapshot of it could be restored with",
-                segments.count()
-            ));
+        match payload.map_err(|error| error.to_string())? {
+            Payload::DataSection(segments) if segments.count() > MOVABLE_DATA_SEGMENTS => {
+                return Err(format!(
+                    "a module of it has {} data segments, more than the {MOVABLE_DATA_SEGMENTS} \
+                     a snapshot of it could be restored with",
+                    segments.count()
+                ));
+            }
+
+            Payload::ModuleSection {
+                unchecked_range: range,
+                ..
+            } => {
+                let module = usize::try_from(range.start)
+                    .ok()
+                    .zip(usize::try_from(range.end).ok())
+                    .and_then(|(start, end)| component.get(start..end))
+                    .ok_or("a module of it ends after the component")?;
+                state_readable(module)?;
+            }
+
+            _ => {}
         }
+    }
+
+    Ok(())
+}
+
+/// Whether Wizer can read the state of the core module `module`, or why not.
+///
+/// Wizer 51.0.1 reads a module's memories and mutable globals through exports it adds to the
+/// module's export section, and adds none to a module that has no such section
+/// (`instrument.rs`). Capturing a module that has state and no export section then fails an
+/// assertion (`rewrite.rs`), which kills the instance.
+fn state_readable(module: &[u8]) -> Result<(), String> {
+    let mut state = false;
+    for payload in Parser::new(0).parse_all(module) {
+        match payload.map_err(|error| error.to_string())? {
+            Payload::MemorySection(memories) => state |= memories.count() > 0,
+            Payload::GlobalSection(globals) => {
+                for global in globals {
+                    state |= global.map_err(|error| error.to_string())?.ty.mutable;
+                }
+            }
+
+            Payload::ExportSection(_) => return Ok(()),
+            _ => {}
+        }
+    }
+
+    if state {
+        return Err(
+            "a module of it has a memory or a mutable global and no export section, which Wizer \
+             cannot read the state of"
+                .to_owned(),
+        );
     }
 
     Ok(())
@@ -303,12 +350,12 @@ impl Units {
     /// already. A capture the unit has taken when the future is dropped still runs to its end,
     /// and a stateful unit answers again after it; one it has not taken never runs.
     ///
-    /// A stateful unit is captured only if it is movable (Wizer accepted its component, and its
-    /// memory is not in too many small pieces), its guest holds no handle to a resource of the
-    /// host, a stream, a future or a waitable set, and every memory has room for what capturing
-    /// it takes: Wizer reads each memory twice, each read grows it by a page, and a growth that
-    /// fails kills the instance. So each memory needs room for two pages, within its own maximum
-    /// and, all together, within the unit's limit. The pages stay: every capture of an instance
+    /// A stateful unit is captured only if it is movable (Wizer accepted its component, can read
+    /// the state of each of its modules, and its memory is not in too many small pieces), its
+    /// guest holds no handle to a resource of the host, a stream, a future or a waitable set, and
+    /// every memory has room for what capturing it takes: Wizer reads each memory twice, each
+    /// read grows it by a page, and a growth that fails kills the instance. So each memory needs
+    /// room for two pages, within its own maximum and, all together, within the unit's limit. The pages stay: every capture of an instance
     /// that goes on serving leaves each of its memories two pages larger. A snapshot does not
     /// carry them.
     ///
@@ -360,8 +407,9 @@ impl Units {
         })
     }
 
-    /// Lets `unit`, frozen, serve again: the requests that wait for a turn get one. Does nothing
-    /// for a unit that is not frozen.
+    /// Lets `unit`, frozen, serve again: the requests that wait for a turn get one, and then the
+    /// calls that waited out the freeze take a turn that is free, if one is. Does nothing for a
+    /// unit that is not frozen.
     ///
     /// # Errors
     ///
@@ -369,6 +417,7 @@ impl Units {
     pub async fn resume(&self, unit: UnitId) -> Result<(), UnitError> {
         let loaded = self.find_unit(unit).ok_or(UnitError::NotLoaded)?;
         *loaded.frozen.lock().await = None;
+        loaded.thaw.notify_waiters();
         Ok(())
     }
 

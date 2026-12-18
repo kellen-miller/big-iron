@@ -16,8 +16,8 @@
 //!
 //! What a unit may take of the machine is bounded. A guest that asks for more linear memory than
 //! it may hold ends where it asks. Starting an instance, which runs the guest's start code, has
-//! [`START_LIMIT`]. And what the host holds for a guest is limited, to less than two and a half
-//! times the memory cap of a stateful unit: 256 resources such as requests, responses and header
+//! [`START_LIMIT`]. And what the host holds for a guest is limited, to less than two and three
+//! quarter times the memory cap of a stateful unit: 256 resources such as requests, responses and header
 //! maps, 16,384 streams, futures and waitable sets, 32 KiB in one header map, 128 KiB passed in
 //! one call and, in a stateful unit, the bodies of 64 requests. A header map refuses a write past
 //! its size with an error; every other of these limits traps the guest or, for the bodies, ends
@@ -66,7 +66,7 @@ use http_body::Body;
 use http_body_util::LengthLimitError;
 use http_body_util::combinators::UnsyncBoxBody;
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
@@ -290,24 +290,26 @@ struct Loaded {
     /// waits. A capture puts them here only once it has succeeded, and holds the lock while it
     /// runs.
     frozen: tokio::sync::Mutex<Option<OwnedSemaphorePermit>>,
+    /// Woken when a frozen unit has given its turns back, by [`Units::resume`].
+    thaw: Notify,
 }
 
 impl Loaded {
-    /// Waits until the unit is neither frozen nor being captured.
-    async fn thawed(&self) -> Result<(), UnitError> {
-        let (turns, _) = self.kind.turns();
-        // A capture holds the lock while it runs, and a frozen unit gives its turns back when it
-        // resumes; an unloaded one never does, which the caller's wait for `gone` ends.
-        while self.frozen.lock().await.is_some() {
-            drop(
-                turns
-                    .acquire()
-                    .await
-                    .map_err(|error| UnitError::Host(error.to_string()))?,
-            );
-        }
+    /// Waits until the unit is neither frozen nor being captured, without waiting for a turn: a
+    /// capture holds the lock while it runs, and a frozen unit is woken from when it resumes. An
+    /// unloaded unit never resumes, which the caller's wait for `gone` ends.
+    async fn thawed(&self) {
+        loop {
+            // Listening before looking, so that a thaw between the look and the wait is heard.
+            let thaw = self.thaw.notified();
+            tokio::pin!(thaw);
+            thaw.as_mut().enable();
+            if self.frozen.lock().await.is_none() {
+                return;
+            }
 
-        Ok(())
+            thaw.await;
+        }
     }
 
     /// What a capture waits for, until `deadline` or until the unit is unloaded or replaced.
@@ -533,6 +535,7 @@ impl Units {
             gone,
             kind,
             frozen: tokio::sync::Mutex::new(frozen),
+            thaw: Notify::new(),
         };
         Ok(Unit {
             loaded: Some(Arc::new(loaded)),
@@ -602,7 +605,7 @@ impl Units {
 
         let waiting = async {
             if queue == Queue::OnlyWhileFrozen {
-                loaded.thawed().await?;
+                loaded.thawed().await;
             }
 
             match &loaded.kind {
@@ -662,8 +665,8 @@ impl Drop for Units {
 impl Turn {
     /// Hands `request` to the unit. Returns once the guest has produced status and headers; the
     /// body follows as the guest writes it. The request has [`UNIT_DEADLINE`] from the turn. Its
-    /// `x-big-iron-hops` header says how many calls deep it is, 0 without one; the calls it makes
-    /// are one deeper.
+    /// `x-big-iron-hops` header says how many calls deep it is, 0 without one; the calls its unit
+    /// makes while it is in flight are at least one deeper (see [`calls`]).
     ///
     /// # Errors
     ///
@@ -715,8 +718,8 @@ async fn compile_blocking(
 /// the instrumented component is compiled and run. If Wizer refuses it, or what it makes does not
 /// compile, the original is compiled and run instead and the unit is not movable, for the reason
 /// Wizer gave. A capture rewrites `deployed`, so a component Wizer could rewrite only into one
-/// that cannot be restored is not movable either. A stateless unit keeps no state to capture, and
-/// runs the original.
+/// that cannot be restored, or whose state it could not read, is not movable either. A stateless
+/// unit keeps no state to capture, and runs the original.
 fn compile(
     engine: &Engine,
     linker: &Linker<UnitState>,

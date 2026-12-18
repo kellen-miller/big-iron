@@ -10,9 +10,11 @@
 //!
 //! The hook also hears when the store switches into a group and out of it, which it does each
 //! time it runs a task of the group, guest or host. While a request's group is entered, the
-//! store's `wasi:http` hooks know the request as the one whose code runs: a call the guest makes
-//! is sent from the first run of the host's task for it, inside the calling task's group, so it is
-//! the request's that made it. This was tried with requests that overlap and call out.
+//! store's `wasi:http` hooks know the request as the one whose task runs: a call the guest makes
+//! is sent from the first run of the host's task for it, inside the group of the guest task that
+//! sends it. That is not always the request whose code made the call (see [`crate::calls`]), so
+//! the hook also keeps the hops of the deepest request whose group has not finished, which every
+//! call is given.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -42,9 +44,10 @@ use crate::{CaptureError, Restart, RestartReason, UnitError, UnitState};
 pub(super) struct TaskExits {
     /// The request whose task the store starts next, set by the driver while it starts it.
     pub(super) starting: Starting,
-    /// The requests whose tasks have not all exited, by task group.
+    /// The requests whose tasks have not all exited, by task group: those the store has in flight.
     pub(super) running: HashMap<TaskGroupId, (u64, Arc<Origin>)>,
-    /// The request whose group the store has entered, which the store's calls come from.
+    /// What the store's calls are sent as: the request whose group the store has entered, and the
+    /// hops of the deepest request in `running`.
     pub(super) entered: Running,
     /// Where a request goes once its task group has finished. The driver reads it only inside
     /// the store's loop, so the groups a dying store finishes all at once give no turn back: the
@@ -61,24 +64,37 @@ impl TaskGroupHook for TaskExits {
             .take()
         {
             self.running.insert(id, request);
+            self.entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .deepest(self.running.values().map(|(_, origin)| origin));
         }
 
         Ok(())
     }
 
     fn handle_enter(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
-        *self.entered.lock().unwrap_or_else(PoisonError::into_inner) =
-            self.running.get(&id).map(|(_, origin)| Arc::clone(origin));
+        self.entered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .origin = self.running.get(&id).map(|(_, origin)| Arc::clone(origin));
         Ok(())
     }
 
     fn handle_exit(&mut self, _id: TaskGroupId) -> wasmtime::Result<()> {
-        *self.entered.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.entered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .origin = None;
         Ok(())
     }
 
     fn handle_finish(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
         if let Some((request, _)) = self.running.remove(&id) {
+            self.entered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .deepest(self.running.values().map(|(_, origin)| origin));
             // A driver that has ended has nothing to be told.
             self.exited.send(request).unwrap_or_default();
         }
