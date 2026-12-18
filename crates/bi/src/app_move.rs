@@ -158,8 +158,8 @@ pub(crate) fn plain(failure: MoveFailure) -> &'static str {
         MoveFailure::Busy => "it did not become idle in time",
         MoveFailure::HoldsHandles => "it holds resources that cannot be carried",
         MoveFailure::Full => "its memory is at its limit",
-        MoveFailure::NotMovable => "it cannot be captured, or the target cannot run it",
-        MoveFailure::TargetFailed => "the target machine failed",
+        MoveFailure::NotMovable => "it cannot be captured",
+        MoveFailure::TargetFailed => "the target machine failed or refused it",
         MoveFailure::TimedOut => "the move took too long",
         MoveFailure::Superseded => "the app was deployed again or a machine went down",
     }

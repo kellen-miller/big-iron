@@ -25,9 +25,10 @@ const _: () = assert!(
 );
 
 /// The machines `leader` marks down now, in node id order, given what it sees of the other
-/// members in `seen`: every `Up` or `Joining` machine in `seen` that has been silent for longer
-/// than [`FAILURE_GRACE`]. Implements both `Detect(m)` and `Suspect(m)` of `specs/Placement.tla`,
-/// which the leader cannot tell apart.
+/// members in `seen`: every machine in `seen` that is not down, whether `Up`, `Joining` or
+/// `Draining`, and has been silent for longer than [`FAILURE_GRACE`]. A draining machine is
+/// suspected as any other: one that died while draining finishes nothing. Implements both
+/// `Detect(m)` and `Suspect(m)` of `specs/Placement.tla`, which the leader cannot tell apart.
 ///
 /// It returns nothing unless the responsive voters, `leader` among them, are more than half of
 /// the voters, so a leader that has lost its followers passes no verdict on them. It also returns

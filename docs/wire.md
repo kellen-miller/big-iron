@@ -35,9 +35,8 @@ an outcome or not-leader, `Deploy` answers applied or rejected, `Move` answers a
 when applied, the id of the move). Errors are gRPC status codes: `InvalidArgument` for a
 message that does not convert or a request that fails validation, `PermissionDenied`,
 `NotFound`, `FailedPrecondition` (the machine's state does not show what the call needs, or the
-machine cannot do what the call asks), `OutOfRange` (only `UnitService.Prepare`: the machine
-cannot run the component), `Unavailable` (try another machine or retry), `ResourceExhausted` and
-`DeadlineExceeded`.
+machine cannot do what the call asks), `Unavailable` (try another machine or retry),
+`ResourceExhausted` and `DeadlineExceeded`.
 
 ## Moving a unit
 
@@ -78,10 +77,12 @@ A move is carried out by machines; an operator only asks for it.
   acknowledgement, not what a waiting request experienced. The source does not let its unit serve
   again on its own clock, as its `CompleteMove` may already be committed.
 - A move the source gives up says why. A call to the target that runs out of time, on the
-  source's clock or the target's, is `TimedOut`. A `Prepare` the target refuses because it cannot
-  run the component is answered `OutOfRange`, which no other refusal of `Prepare` uses, and the
-  source ends the move `NotMovable` for that status alone, not for the words of the message.
-  A target that cannot be reached or fails otherwise, with any other status, is `TargetFailed`.
+  source's clock or the target's, is `TimedOut`. A target that refuses the move, cannot be
+  reached or fails otherwise is `TargetFailed`, with any other status. That includes a `Prepare`
+  refused (`FailedPrecondition`) because the target cannot run the component: a start that timed
+  out on a loaded machine, or a host error there, says nothing about whether the unit can move,
+  and a drain tries a `TargetFailed` unit again. `NotMovable` comes only from the source's own
+  capture.
 - The target answers only while its own state shows that move, by id, in progress towards it,
   and the caller is the machine the app is placed on. It waits up to 2 s for its state to catch
   up. A snapshot for any other move, or for one that is over, is refused with
@@ -111,6 +112,13 @@ Operators reach only `Commission`, `Deploy`, `Decommission` (which proposes `Dra
 leader proposes `PlaceUnit`, `MarkMachineDown`, the `AbortMove` of a move that took too long and,
 for a drain, `BeginMove` and `MarkMachineDown`; a machine proposes `NoteUnitRestart`, as the
 source of a move `CompleteMove` or `AbortMove`, and, when it drains, `FinishDrain` for itself.
+
+Of the three commands that retire a machine, an operator proposes `DrainMachine`, through any
+machine; a machine proposes `FinishDrain` for its own node alone; and only the leader proposes
+`MarkMachineDown`, on itself. `Propose` relays the rest of a machine's commands to the leader and
+refuses with `PermissionDenied` a `FinishDrain` that names a node other than the calling
+machine's, and any `MarkMachineDown`: the leader's own proposals never pass through `Propose`.
+What else a machine's certificate may propose is not narrowed yet.
 
 - A placement is a machine and an *incarnation*, a number from a counter in the state that only
   grows. `PlaceUnit`, and `DeployApp` of an app that is already placed, take the next one. A
@@ -187,18 +195,25 @@ What happens, in order:
 2. The leader moves its units away, one at a time: for each draining machine it proposes at most
    one command at a pass (every second, or when the state changes). It is a `BeginMove`, with the
    next move id, of one unit to the machine placement would choose; the source machine carries
-   the move out and proposes its `CompleteMove` or `AbortMove` as for any move. A unit whose
-   move was given up as `Busy`, `TargetFailed` or `TimedOut` is tried again, 2 s after that
-   move ended, and the unit tried longest ago goes first. A unit whose move from this machine,
-   in this drain, was given up as `HoldsHandles`, `Full` or `NotMovable` is not tried again.
-   The leader reads that from the `DrainRecord`: a move given up before the drain does not
-   count.
+   the move out and proposes its `CompleteMove` or `AbortMove` as for any move. While any move is
+   in progress in the mainframe, whatever its app, the leader proposes no `BeginMove` for a
+   drain: the state would reject it. A unit whose move was given up as `Busy`, `TargetFailed` or
+   `TimedOut` is tried again 2 s after the leader first saw that move ended, counted on its own
+   monotonic clock; the time the `AbortMove` carries, read from the source's clock, is not
+   compared. A new leader counts the 2 s again. The unit tried longest ago goes first. A unit
+   whose move from this machine, in this drain, was given up as `HoldsHandles`, `Full` or
+   `NotMovable` is not tried again. The leader reads that from the `DrainRecord`: a move given
+   up before the drain does not count.
 3. The leader proposes `MarkMachineDown` instead, and the units start fresh elsewhere as for a
    machine that died, when no other machine is `Up`, when only units that cannot be moved are
-   left, or when the drain has lasted more than 120 s. The 120 s are counted on the leader's own
-   monotonic clock from when it first saw the drain; a new leader starts the count again. The
-   leader never proposes `FinishDrain`. This `MarkMachineDown` is not yet held to the majority
-   rule.
+   left, or when the drain has lasted more than 120 s, a move in progress or not. The 120 s are
+   counted on the leader's own monotonic clock from when it first saw the drain; a new leader
+   starts the count again. The leader never proposes `FinishDrain`. It proposes this
+   `MarkMachineDown` only while the other voters not `DOWN` are a majority without the machine,
+   the rule `FinishDrain` is held to; otherwise it proposes nothing and the drain stays under
+   way. The leader asks this of the state it applied; the state does not ask it again when
+   `MarkMachineDown` is applied, because the failure detector proposes the same command and
+   must still be able to mark down a voter that died.
 4. When the state shows the machine `DRAINING` with no unit placed on it and no move to or from
    it, the machine itself closes its app ports and waits until no request is in flight through
    it, at most 65 s. A request is counted from when the machine's ingress takes it, whether it
