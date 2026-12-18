@@ -27,7 +27,7 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
             .map(|name| format!("{name}\n"))
             .collect(),
         (Method::GET, path) => match waiting(path).await? {
-            Some(content) => content,
+            Some(response) => return Ok(response),
             None => return not_found(),
         },
         _ => return not_found(),
@@ -43,8 +43,9 @@ fn not_found() -> Result<Response<Body>, Error> {
 }
 
 /// The paths that wait for something: `/slow` answers `slow` after 200 ms, `/fetch` tries a host
-/// outside, and `/call/<host>/<path>` calls `http://<host>/<path>`. `None` for any other path.
-async fn waiting(path: &str) -> Result<Option<String>, Error> {
+/// outside, `/call/<host>/<path>` calls `http://<host>/<path>`, and `/held-call/<host>/<path>`
+/// does so as [`holding_call`] says. `None` for any other path.
+async fn waiting(path: &str) -> Result<Option<Response<Body>>, Error> {
     let content = match path {
         "/slow" => {
             wstd::task::sleep(Duration::from_millis(200)).await;
@@ -52,12 +53,18 @@ async fn waiting(path: &str) -> Result<Option<String>, Error> {
         }
 
         "/fetch" => fetch().await?,
-        _ => match path.strip_prefix("/call/") {
-            Some(target) => calling(target).await?,
-            None => return Ok(None),
-        },
+        _ => {
+            if let Some(target) = path.strip_prefix("/held-call/") {
+                return holding_call(target).await.map(Some);
+            }
+
+            match path.strip_prefix("/call/") {
+                Some(target) => calling(target).await?,
+                None => return Ok(None),
+            }
+        }
     };
-    Ok(Some(content))
+    Ok(Some(Response::new(Body::from(content))))
 }
 
 /// Computes forever without any input or output.
@@ -110,6 +117,25 @@ async fn calling(target: &str) -> Result<String, Error> {
         "status={status} {}",
         String::from_utf8_lossy(content)
     ))
+}
+
+/// `/held-call/<host>/<path>`: calls `http://<host>/<path>`, keeps its answer unread in a task of
+/// its own, and answers with a body that never ends, so the guest holds the call for as long as it
+/// runs.
+async fn holding_call(target: &str) -> Result<Response<Body>, Error> {
+    const DAY: u64 = 24 * 60 * 60;
+    let request = Request::get(format!("http://{target}")).body(Body::empty())?;
+    let answer = Client::new().send(request).await?;
+    wstd::runtime::spawn(async move {
+        let _kept = answer;
+        wstd::task::sleep(Duration::from_secs(DAY)).await;
+    })
+    .detach();
+    let endless = stream::unfold((), |()| async {
+        wstd::task::sleep(Duration::from_secs(DAY)).await;
+        None::<(Result<Bytes, Infallible>, ())>
+    });
+    Ok(Response::new(Body::from_try_stream(endless)))
 }
 
 /// Tries an outbound request, which the host must refuse.

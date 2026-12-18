@@ -68,9 +68,9 @@ pub(crate) const UNIT_CALL_BYTES: usize = 128 * 1024;
 /// guest may start bodies that nobody will read, so each holds up to two of these.
 pub(crate) const UNIT_BODY_CHUNK: usize = 64 * 1024;
 /// Calls a store may have open at once, from when the guest sends one until it drops the call's
-/// answer: on a stateful unit across all its requests, on a stateless one for its request. A call
-/// past it is refused with an error the guest can handle. A request's calls go when it ends, so a
-/// guest that keeps to the contract for apps holds them only while it runs.
+/// answer or the request that made it ends: on a stateful unit across all its requests, on a
+/// stateless one for its request. A call past it is refused with an error the guest can handle. A
+/// guest that keeps an answer after its request has ended keeps no place with it.
 pub(crate) const UNIT_CALLS: usize = 2 * crate::STATEFUL_TURNS;
 
 /// Core instances one component may create.

@@ -1,10 +1,15 @@
 //! Calls units make: who the machine is told makes each, what a guest may not set on one, what a
-//! guest sees when one is refused, how a call waits for a turn, and that a call goes with the
-//! request that made it. Every test goes through `Units`, with an `Outbound` that records calls.
+//! guest sees when one is refused, how a call waits for a turn, and that a call, and everything
+//! it holds, goes with the request that made it or with its answer, whichever goes first. Every
+//! test goes through `Units`, with an `Outbound` that records calls or one that hands them to
+//! units on the same `Units`, as the machine does.
 
 mod guests;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::pin::Pin;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use big_iron_units::{
@@ -12,7 +17,9 @@ use big_iron_units::{
     UNIT_CONCURRENCY, UNIT_DEADLINE, UnitBody, UnitError, UnitId, Units,
 };
 use bytes::Bytes;
+use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Empty, Full};
+use hyper::header::HeaderValue;
 use tokio::sync::{Barrier, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -42,7 +49,8 @@ struct Made {
 
 /// Records every call. Answers a call to `peer.internal` with `hops=<n>`, the hops its caller
 /// was given, once `together` calls are waiting for their answers; never answers a call to
-/// `hold.internal`, and tells `dropped` when it gives that up; and refuses every other call.
+/// `hold.internal`, and answers one to `body.internal` with a body that never ends, and tells
+/// `dropped` when the call or its body is given up; and refuses every other call.
 struct Record {
     made: watch::Sender<Vec<Made>>,
     together: Arc<Barrier>,
@@ -51,6 +59,23 @@ struct Record {
 
 /// Tells its sender when it is dropped, with the call holding it.
 struct Held(Option<oneshot::Sender<()>>);
+
+/// An answer's body that never ends, which holds a [`Held`].
+struct Endless {
+    _held: Held,
+}
+
+impl Body for Endless {
+    type Data = Bytes;
+    type Error = UnitError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, UnitError>>> {
+        Poll::Pending
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -136,6 +161,10 @@ impl Outbound for Record {
                     std::future::pending().await
                 }
 
+                "body.internal" => {
+                    let body = Endless { _held: held };
+                    Ok(hyper::Response::new(body.boxed_unsync()))
+                }
                 _ => Err(OutboundRefusal::Denied),
             }
         })
@@ -150,6 +179,57 @@ async fn recording(app: &str, record: &Arc<Record>) -> (Arc<Units>, UnitId) {
         .await
         .unwrap_or_else(|error| panic!("loading {app}: {error}"));
     (Arc::new(units), unit)
+}
+
+/// Hands a call to `http://<app>.internal/...` to the unit installed under `<app>` on the same
+/// units, as the machine does: one hop deeper than its caller, with a turn only while the callee
+/// is frozen.
+struct Route(OnceLock<Weak<Units>>);
+
+impl Outbound for Route {
+    fn call(&self, from: &Caller, mut request: hyper::Request<UnitBody>) -> OutboundReply {
+        let units = self.0.get().and_then(Weak::upgrade);
+        let app = request
+            .uri()
+            .host()
+            .and_then(|host| host.strip_suffix(".internal"))
+            .map(str::to_owned);
+        request
+            .headers_mut()
+            .insert("x-big-iron-hops", HeaderValue::from(from.hops));
+        Box::pin(async move {
+            let (Some(units), Some(app)) = (units, app) else {
+                return Err(OutboundRefusal::Denied);
+            };
+            let turn = units
+                .admit(&app, Queue::OnlyWhileFrozen)
+                .await
+                .map_err(|_| OutboundRefusal::Unreachable)?;
+            turn.handle(request)
+                .await
+                .map_err(|_| OutboundRefusal::Unreachable)
+        })
+    }
+}
+
+/// Units whose calls go to the units on them, with the stateful guest installed under each of
+/// `apps`.
+async fn routing(apps: &[&str]) -> Arc<Units> {
+    let route = Arc::new(Route(OnceLock::new()));
+    let units = Units::start(Arc::clone(&route) as Arc<dyn Outbound>)
+        .unwrap_or_else(|error| panic!("starting units: {error}"));
+    let units = Arc::new(units);
+    route
+        .0
+        .set(Arc::downgrade(&units))
+        .unwrap_or_else(|_| panic!("the route was set twice"));
+    for app in apps {
+        install(&units, app, &component(STATEFUL))
+            .await
+            .unwrap_or_else(|error| panic!("loading {app}: {error}"));
+    }
+
+    units
 }
 
 /// Sends `path` to `app` as a request `hops` calls deep, and reads the answer.
@@ -182,21 +262,25 @@ fn made_by(made: &Made, app: &str, hops: u32, before: Instant, after: Instant) {
     );
 }
 
-/// Requires each of the `count` turns of `app` to come back within [`GIVEN_BACK`] of the requests
-/// that held them having ended, waiting for them as a request from outside does, and then gives
+/// Requires each of the `count` turns of `app` to come back `within` from now, waiting for them as
+/// a request from outside does, and asking again when that wait gives up first, and then gives
 /// them back.
-async fn every_turn_given_back(units: &Units, app: &str, count: usize) {
-    let deadline = Instant::now() + GIVEN_BACK;
+async fn every_turn_given_back(units: &Units, app: &str, count: usize, within: Duration) {
+    let deadline = Instant::now() + within;
     let mut turns = Vec::new();
     while turns.len() < count {
         let Ok(turn) = tokio::time::timeout_at(deadline, units.admit(app, Queue::Wait)).await
         else {
             panic!(
-                "{app}: {} of {count} turns came back within {GIVEN_BACK:?}",
+                "{app}: {} of {count} turns came back within {within:?}",
                 turns.len()
             );
         };
-        turns.push(turn.unwrap_or_else(|error| panic!("{app}: no turn: {error}")));
+        match turn {
+            Ok(turn) => turns.push(turn),
+            Err(UnitError::Busy) => {}
+            Err(error) => panic!("{app}: no turn: {error}"),
+        }
     }
 }
 
@@ -315,7 +399,7 @@ async fn a_call_queued_only_while_frozen_is_refused_when_every_turn_is_taken() {
     }
 
     // A request keeps its turn until the guest's task for it has exited, after its answer.
-    every_turn_given_back(&units, STATEFUL, STATEFUL_TURNS).await;
+    every_turn_given_back(&units, STATEFUL, STATEFUL_TURNS, GIVEN_BACK).await;
     let admitted = units.admit(STATEFUL, Queue::OnlyWhileFrozen).await;
     assert!(admitted.is_ok(), "no turn once they were free");
 }
@@ -340,7 +424,7 @@ async fn a_call_queued_only_while_frozen_is_refused_when_a_stateless_unit_is_ful
 
     // Dropping a request only tells the task that runs its guest to stop; its turn comes back once
     // that task has.
-    every_turn_given_back(&units, MISBEHAVE, UNIT_CONCURRENCY).await;
+    every_turn_given_back(&units, MISBEHAVE, UNIT_CONCURRENCY, GIVEN_BACK).await;
     let admitted = units.admit(MISBEHAVE, Queue::OnlyWhileFrozen).await;
     assert!(admitted.is_ok(), "no turn once the requests were gone");
 }
@@ -398,4 +482,187 @@ async fn a_guest_that_keeps_a_call_open_is_refused_a_capture_and_keeps_working()
         asking(&units, STATEFUL, "/", 0).await.unwrap(),
         "counter=1\n"
     );
+}
+
+/// Requires `request` to be answered with `expected` within [`PATIENCE`].
+async fn answered(request: JoinHandle<String>, expected: &str) {
+    let answer = tokio::time::timeout(PATIENCE, request).await;
+    let answer = answer.unwrap_or_else(|_| panic!("no answer within {PATIENCE:?}"));
+    let answer = answer.unwrap_or_else(|error| panic!("the request failed: {error}"));
+    assert_eq!(answer, expected);
+}
+
+/// Sends `path` to `app`, and tells how its request ended, without its answer.
+fn trying(units: &Arc<Units>, app: &'static str, path: &str) -> JoinHandle<Result<(), UnitError>> {
+    let units = Arc::clone(units);
+    let request = get(path);
+    tokio::spawn(async move { send(&units, app, request).await.map(|_| ()) })
+}
+
+/// Runs `test` on a thread and a runtime of its own, and fails unless it finishes within `limit`.
+/// A unit that blocks a thread for good, at no await, stops every await on that thread and the
+/// shutdown of its runtime: such a thread is left behind, and the run goes on.
+fn within<F: Future<Output = ()>>(limit: Duration, test: impl FnOnce() -> F + Send + 'static) {
+    let (finished, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|error| panic!("a runtime: {error}"));
+        runtime.block_on(test());
+        drop(runtime);
+        // Nobody listens once the limit has passed.
+        let _told = finished.send(());
+    });
+    match done.recv_timeout(limit) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Timeout) => panic!("the test did not finish within {limit:?}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("the test failed"),
+    }
+}
+
+#[test]
+fn a_unit_that_drops_its_own_answer_unread_gives_every_turn_back() {
+    within(PATIENCE, || async {
+        let units = routing(&[STATEFUL]).await;
+        let request = asking(&units, STATEFUL, "/drop-call/stateful.internal/", 0);
+        answered(request, "status=200\n").await;
+        every_turn_given_back(&units, STATEFUL, STATEFUL_TURNS, GIVEN_BACK).await;
+    });
+}
+
+#[test]
+fn a_unit_that_keeps_its_own_answer_past_the_deadline_gives_every_turn_back() {
+    within(UNIT_DEADLINE + PATIENCE, || async {
+        // The guest keeps the answer past its request's deadline, so the supervisor ends the
+        // call, and answers 2 s after the deadline, too late for its caller.
+        let units = routing(&[STATEFUL]).await;
+        let past = Duration::from_secs(2);
+        let path = format!(
+            "/hold-call/stateful.internal/?ms={}",
+            (UNIT_DEADLINE + past).as_millis()
+        );
+        let late = trying(&units, STATEFUL, &path).await.unwrap();
+        assert_eq!(late, Err(UnitError::DeadlineExceeded));
+        every_turn_given_back(&units, STATEFUL, STATEFUL_TURNS, past + GIVEN_BACK).await;
+    });
+}
+
+#[test]
+fn units_that_call_each_other_and_drop_the_answers_unread_give_every_turn_back() {
+    within(PATIENCE, || async {
+        // Each call is answered by a request that calls back and drops that answer unread, so
+        // the request that ends first holds an answer of the other unit's, both ways at once.
+        let units = routing(&["ping", "pong"]).await;
+        let ping = asking(
+            &units,
+            "ping",
+            "/drop-call/pong.internal/drop-call/ping.internal/",
+            0,
+        );
+        let pong = asking(
+            &units,
+            "pong",
+            "/drop-call/ping.internal/drop-call/pong.internal/",
+            0,
+        );
+        answered(ping, "status=200\n").await;
+        answered(pong, "status=200\n").await;
+        every_turn_given_back(&units, "ping", STATEFUL_TURNS, GIVEN_BACK).await;
+        every_turn_given_back(&units, "pong", STATEFUL_TURNS, GIVEN_BACK).await;
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_dropped_unread_lets_go_of_the_call_while_the_guest_works_on() {
+    let record = Record::new(1);
+    let (units, _) = recording(STATEFUL, &record).await;
+    let dropped = record.when_dropped();
+    let request = asking(&units, STATEFUL, "/drop-call/body.internal/?ms=3000", 0);
+    record.made_at_least(1).await;
+
+    let given_up = tokio::time::timeout(GIVEN_BACK, dropped).await;
+    assert!(
+        matches!(given_up, Ok(Ok(()))),
+        "the callee's body outlived its answer"
+    );
+    // As many calls open at once as the store may have, while the first guest still works.
+    let calls = 2 * STATEFUL_TURNS;
+    let every_place = asking(
+        &units,
+        STATEFUL,
+        &format!("/hold-call/peer.internal/x?times={calls}"),
+        0,
+    );
+    answered(every_place, "status=200\n").await;
+    assert!(!request.is_finished(), "the guest finished first");
+    answered(request, "status=200\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_kept_after_their_requests_leave_room_for_later_calls() {
+    let (units, _) = recording(STATEFUL, &Record::new(1)).await;
+    // As many as a store may have open at once, each kept by the guest after its request.
+    for _ in 0..2 * STATEFUL_TURNS {
+        answered(
+            asking(&units, STATEFUL, "/keep-call/peer.internal/x", 0),
+            "kept\n",
+        )
+        .await;
+    }
+
+    // Every turn is back once each of those requests has left flight, which ended its call.
+    every_turn_given_back(&units, STATEFUL, STATEFUL_TURNS, GIVEN_BACK).await;
+    let later = asking(&units, STATEFUL, "/call/peer.internal/x", 0);
+    answered(later, "status=200 hops=1\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stateless_call_ends_at_the_deadline_though_nobody_reads_the_answer() {
+    let record = Record::new(1);
+    let (units, _) = recording(MISBEHAVE, &record).await;
+    let dropped = record.when_dropped();
+
+    let before = Instant::now();
+    let unread = send(&units, MISBEHAVE, get("/held-call/body.internal/"))
+        .await
+        .unwrap_or_else(|error| panic!("no answer: {error}"));
+    let given_up = tokio::time::timeout_at(before + UNIT_DEADLINE + GIVEN_BACK, dropped).await;
+    assert!(
+        matches!(given_up, Ok(Ok(()))),
+        "the call outlived the deadline"
+    );
+    assert!(before.elapsed() >= UNIT_DEADLINE, "the call ended early");
+    drop(unread);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stateful_call_cut_off_by_the_deadline_times_out() {
+    let record = Record::new(1);
+    let (units, _) = recording(STATEFUL, &record).await;
+    let dropped = record.when_dropped();
+
+    let cut_off = trying(&units, STATEFUL, "/call/hold.internal/");
+    record.made_at_least(1).await;
+    // A guest that computes across the deadline keeps the store from looking at the call until
+    // after the deadline has ended its request, so that is what ends the call.
+    let computing = (UNIT_DEADLINE + Duration::from_millis(500)).as_millis();
+    let busy = trying(&units, STATEFUL, &format!("/compute?ms={computing}"));
+    assert_eq!(cut_off.await.unwrap(), Err(UnitError::DeadlineExceeded));
+    assert_eq!(busy.await.unwrap(), Err(UnitError::DeadlineExceeded));
+    let given_up = tokio::time::timeout(GIVEN_BACK, dropped).await;
+    assert!(
+        matches!(given_up, Ok(Ok(()))),
+        "the call outlived its request"
+    );
+
+    // The guest reports what its call got once it has it, just after the call is given up.
+    let deadline = Instant::now() + GIVEN_BACK;
+    let last = loop {
+        let last = asking(&units, STATEFUL, "/last-call", 0).await.unwrap();
+        if !last.is_empty() || Instant::now() >= deadline {
+            break last;
+        }
+    };
+    assert!(last.contains("HttpResponseTimeout"), "{last}");
 }

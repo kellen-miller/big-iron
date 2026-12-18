@@ -183,9 +183,15 @@ pub(crate) struct Unit {
     /// [`UNIT_BODIES`] permits, of which the body of a request holds one while the instance has
     /// it. An instance that ends drops its bodies with its store.
     bodies: Arc<Semaphore>,
-    /// [`UNIT_CALLS`] permits, of which a call holds one from when it is sent until its answer is
-    /// dropped. An instance that ends drops its calls with its store.
+    /// [`UNIT_CALLS`] permits, of which a call holds one from when it is sent until the guest
+    /// drops its answer or the request ends. An instance that ends drops its calls with its store.
     calls: Arc<Semaphore>,
+    /// The requests in flight. Nothing that can lock a unit's `requests` is dropped while this is
+    /// locked: a request that leaves flight ends its [`Origin`] as it drops, which drops the
+    /// answers of its calls, and the answer of a call to a stateful unit on this machine, this one
+    /// included, locks that unit's `requests` as it drops; so can a guest's response body, which
+    /// may be such an answer passed on. Whatever leaves the table, a record, an origin to end or a
+    /// body, is taken out under the lock and dropped once it is released.
     requests: Mutex<Requests>,
     /// Wakes the supervisor when what it waits for may have changed.
     changed: Notify,
@@ -206,7 +212,8 @@ struct Requests {
     by_id: BTreeMap<u64, InFlight>,
 }
 
-/// One request in flight. Its calls end when it leaves flight, which drops it.
+/// One request in flight. Its calls end when it leaves flight, which drops it, outside the lock
+/// on [`Requests`].
 struct InFlight {
     /// When its turn was given; its deadline counts from here.
     turn: Instant,
@@ -487,23 +494,37 @@ impl Unit {
     fn submit(&self, job: Job) -> bool {
         let mut requests = self.requests();
         let Some(request) = requests.by_id.get_mut(&job.id) else {
+            drop(requests);
+            drop(job);
             return false;
         };
         request.origin = Some(Arc::clone(&job.origin));
-        self.jobs.send(Work::Serve(job)).is_ok()
+        // A job the queue refuses comes back, with the request's body, which goes after the lock.
+        let sent = self.jobs.send(Work::Serve(job));
+        drop(requests);
+        sent.is_ok()
     }
 
-    /// Changes request `id`, if it is still in flight. The request leaves flight, and its turn is
-    /// given back, once it is [over](InFlight::over).
-    fn update(&self, id: u64, change: impl FnOnce(&mut InFlight)) {
+    /// Changes request `id`, if it is still in flight, and drops what `change` returns once the
+    /// lock is released. The request leaves flight, and its turn is given back, once it is
+    /// [over](InFlight::over).
+    fn update<T>(&self, id: u64, change: impl FnOnce(&mut InFlight) -> T) {
         let mut requests = self.requests();
-        if let Some(request) = requests.by_id.get_mut(&id) {
-            change(request);
-            if request.over() {
-                requests.by_id.remove(&id);
-                drop(requests);
-                self.changed.notify_one();
-            }
+        let Some(request) = requests.by_id.get_mut(&id) else {
+            return;
+        };
+        let taken = change(request);
+        let over = request.over();
+        let left = if over {
+            requests.by_id.remove(&id)
+        } else {
+            None
+        };
+        drop(requests);
+        drop(taken);
+        drop(left);
+        if over {
+            self.changed.notify_one();
         }
     }
 
@@ -511,27 +532,35 @@ impl Unit {
     /// with its body in the caller's hands and in the request's flight record, where the
     /// supervisor can reach it, or why there is none. Every answer, an error too, passes here,
     /// so that once the supervisor has enforced the deadline the caller gets the deadline error
-    /// whatever comes after it, and a body is dropped, which ends the guest's write. Fails too
-    /// when the request has already left flight.
+    /// whatever comes after it, and a body is dropped, which ends the guest's write, once the lock
+    /// is released. Fails too when the request has already left flight.
     fn attach(
         self: &Arc<Self>,
         id: u64,
         answer: Result<hyper::Response<WasiBody>, UnitError>,
     ) -> Result<Answer, UnitError> {
         let mut requests = self.requests();
-        let request = requests.by_id.get_mut(&id).ok_or(UnitError::Abandoned)?;
-        if request.fail.is_none() {
-            return Err(UnitError::DeadlineExceeded);
+        let refused = match requests.by_id.get(&id) {
+            None => Some(UnitError::Abandoned),
+            Some(request) if request.fail.is_none() => Some(UnitError::DeadlineExceeded),
+            Some(_) => None,
+        };
+        if let Some(refused) = refused {
+            drop(requests);
+            drop(answer);
+            return Err(refused);
         }
 
         let (head, body) = answer?.into_parts();
         let slot = BodySlot::new(Mutex::new(Some(body)));
-        request.body = Some(Arc::clone(&slot));
+        if let Some(request) = requests.by_id.get_mut(&id) {
+            request.body = Some(Arc::clone(&slot));
+        }
+
         let hold = BodyHold {
             unit: Arc::clone(self),
             id,
         };
-
         Ok(Answer {
             response: hyper::Response::from_parts(head, slot),
             hold,
@@ -540,13 +569,16 @@ impl Unit {
 
     /// Takes back a turn that was never used.
     fn forget(&self, id: u64) {
-        self.requests().by_id.remove(&id);
+        // Dropped once the lock is released.
+        let forgotten = self.requests().by_id.remove(&id);
+        drop(forgotten);
         self.changed.notify_one();
     }
 
     /// Fails every request in flight with `error` and forgets them: the instance that served them
     /// is gone, so no work on them is left.
     fn fail_all(&self, error: &UnitError) {
+        // Dropped once the lock is released.
         let failed = std::mem::take(&mut self.requests().by_id);
         for (_, mut request) in failed {
             if let Some(fail) = request.fail.take() {
@@ -588,6 +620,8 @@ impl Unit {
     /// still in flight [`STUCK_GRACE`] after its deadline, which only one the driver took can be.
     fn enforce(&self, now: Instant) -> bool {
         let mut requests = self.requests();
+        let mut origins = Vec::new();
+        let mut bodies = Vec::new();
         for request in requests.by_id.values_mut() {
             if now < request.turn + UNIT_DEADLINE {
                 continue;
@@ -597,23 +631,38 @@ impl Unit {
                 drop(fail.send(UnitError::DeadlineExceeded));
             }
 
-            // The guest may go on, but its calls stop.
-            if let Some(origin) = &request.origin {
-                origin.end();
-            }
-
-            // Dropping the body ends the guest's write; the guest's task can then end.
-            if let Some(body) = request.body.take() {
-                drop(body.lock().unwrap_or_else(PoisonError::into_inner).take());
-            }
+            origins.extend(request.origin.clone());
+            bodies.extend(request.body.take());
         }
 
-        requests.by_id.retain(|_, request| !request.over());
+        let over: Vec<u64> = requests
+            .by_id
+            .iter()
+            .filter(|(_, request)| request.over())
+            .map(|(id, _)| *id)
+            .collect();
+        let left: Vec<InFlight> = over
+            .iter()
+            .filter_map(|id| requests.by_id.remove(id))
+            .collect();
         let stuck = requests
             .by_id
             .values()
             .any(|request| now >= request.turn + UNIT_DEADLINE + STUCK_GRACE);
         drop(requests);
+
+        // The guest may go on, but its calls stop.
+        for origin in origins {
+            origin.end();
+        }
+
+        // Dropping the body ends the guest's write; the guest's task can then end.
+        for body in bodies {
+            let cut = body.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(cut);
+        }
+
+        drop(left);
         self.changed.notify_one();
 
         stuck

@@ -29,7 +29,8 @@ pub(super) struct Answer {
     pub(super) hold: BodyHold,
 }
 
-/// The response body's share in keeping a request in flight.
+/// The response body's share in keeping a request in flight. Dropping it locks the unit's
+/// `requests`, so it must not be dropped while any unit's `requests` lock is held.
 pub(super) struct BodyHold {
     pub(super) unit: Arc<Unit>,
     pub(super) id: u64,
@@ -37,7 +38,8 @@ pub(super) struct BodyHold {
 
 impl Drop for BodyHold {
     fn drop(&mut self) {
-        self.unit.update(self.id, |request| request.body = None);
+        // The flight record's share of the body goes once the lock is released.
+        self.unit.update(self.id, |request| request.body.take());
     }
 }
 
@@ -213,17 +215,17 @@ impl Body for GuestBody {
             None => this.poll_guest(cx),
         };
         if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
-            // The slot is unlocked before the hold is dropped: the supervisor locks the other way
-            // round.
+            // The slot is unlocked before the hold is dropped, which locks the unit's `requests`.
             this.hold = None;
             // The guest's body goes now, not when the caller drops this one: it can hold the
-            // request's body, which the unit must not keep past the request.
-            drop(
-                this.slot
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take(),
-            );
+            // request's body, which the unit must not keep past the request. It goes once the
+            // slot is unlocked, because it can be the answer to a call, whose drop takes locks.
+            let rest = this
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop(rest);
         }
 
         polled

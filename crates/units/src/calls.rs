@@ -11,12 +11,27 @@
 //! request first runs in the calling guest's group, which is when the hook here is asked to
 //! send it, so the call is attributed exactly.
 //!
-//! A call is bounded by its origin. It waits for its answer no later than the request's deadline,
-//! and when the request ends, by its answer, its deadline, a restart or an unload, what the call
-//! holds goes: a call still waiting stops, and an answer body still open is dropped, which ends
-//! the callee's write. The callee finishes on its own. A store holds at most [`UNIT_CALLS`] calls
-//! open, from the moment they are sent until their answer body is dropped; one more is refused
-//! with an error the guest can handle.
+//! A call is bounded by its origin. It waits for its answer no later than the request's deadline.
+//! From the moment it is sent it holds the body the guest sends, which the guest may still be
+//! writing, and its place among the store's open calls, of which a store has [`UNIT_CALLS`]; one
+//! more call is refused with an error the guest can handle. Once answered it holds the callee's
+//! answer body too. The three go together, when the guest drops its answer, read or not, or when
+//! the request ends, whichever comes first. Dropping the callee's body ends the callee's write;
+//! the callee finishes on its own. When the request ends, a call still waiting stops too: with a
+//! timeout if the request had reached its deadline, and otherwise with an error that says the
+//! request has ended. A guest that still has an answer after its request ended reads that error
+//! from it.
+//!
+//! When a request ends depends on its unit:
+//!
+//! - A stateless request ends with its store, which goes once the guest has finished and its
+//!   answer has been read to the end, when its caller drops the request or its answer body, or at
+//!   its deadline, whether or not anyone reads its answer.
+//! - A stateful request ends when it leaves flight (see `stateful`): its answer has been handed
+//!   over, its body has ended or been dropped, and the guest's task for it has exited, which can
+//!   be well after the answer, because work after the answer is still the request's. It ends at
+//!   its deadline too, whatever the guest still does, and when its instance ends. An unload ends
+//!   no request: those in flight finish, and their calls with them.
 //!
 //! A caller that drops a stateless unit's request, or its response body, ends it: the task that
 //! runs the guest is told to stop, and once it has, which is just after the drop and not at once,
@@ -25,7 +40,7 @@
 //! go when it ends, as above, and its turn once the guest's task for it has exited.
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -45,7 +60,8 @@ use crate::{UnitBody, UnitError};
 const INTERNAL_PREFIX: &str = "x-big-iron-";
 /// How many calls deep the request is: 0 for a request from outside, one more for each call.
 const HOPS_HEADER: &str = "x-big-iron-hops";
-/// What a call still waiting, or its open answer body, fails with once its request has ended.
+/// What a call still waiting, or its open answer body, fails with once its request has ended; a
+/// call still waiting when its request reached its deadline times out instead.
 const ENDED: &str = "the request that made the call has ended";
 
 /// Who makes a call: the app whose unit makes it, how many calls deep the call is, one more than
@@ -114,50 +130,81 @@ pub(crate) struct Origin {
     caller: Caller,
     /// Has no permits; closed when the request ends, which stops its calls still waiting.
     ended: Semaphore,
-    /// The answer bodies the request's calls still have open.
-    answers: Mutex<Vec<AnswerSlot>>,
+    /// Set when the request ends, before `ended` is closed: whether it had reached its deadline.
+    late: OnceLock<bool>,
+    /// What the request's answered calls hold, until the guest drops their answers.
+    calls: Mutex<Vec<CallSlot>>,
 }
 
-/// The body of a call's answer while it is open: `None` once the request that made the call has
-/// ended, which dropped it.
-type AnswerSlot = Arc<Mutex<Option<UnitBody>>>;
+/// What an answered call holds, shared by the guest's [`AnswerBody`] and the call's [`Origin`]:
+/// `None` once either has released it.
+type CallSlot = Arc<Mutex<Option<CallParts>>>;
+
+/// What an answered call holds, released together.
+struct CallParts {
+    /// The callee's answer body: `None` once the guest has read it to its end, or it failed.
+    answer: Option<UnitBody>,
+    /// The body of the call's request, which the guest may still be writing.
+    _sent: SentSlot,
+    /// The call's place among the store's open calls.
+    _open: OwnedSemaphorePermit,
+}
 
 impl Origin {
     pub(crate) fn new(caller: Caller) -> Arc<Origin> {
         Arc::new(Origin {
             caller,
             ended: Semaphore::new(0),
-            answers: Mutex::new(Vec::new()),
+            late: OnceLock::new(),
+            calls: Mutex::new(Vec::new()),
         })
     }
 
-    /// Ends the request's calls: those still waiting stop, and the answer bodies still open are
-    /// dropped.
+    /// Ends the request's calls: those still waiting stop, and what the answered ones hold is
+    /// dropped. Dropping a callee's answer body can lock the `requests` of the callee's unit, so
+    /// this must not run while any unit's `requests` lock is held (see `stateful::Unit`).
     pub(crate) fn end(&self) {
+        // The first end tells when the request ended.
+        self.late
+            .get_or_init(|| Instant::now() >= self.caller.deadline);
         self.ended.close();
-        let answers = std::mem::take(&mut *self.answers());
-        for answer in answers {
-            drop(answer.lock().unwrap_or_else(PoisonError::into_inner).take());
+        let calls = std::mem::take(&mut *self.calls.lock().unwrap_or_else(PoisonError::into_inner));
+        for call in &calls {
+            release(call);
         }
     }
 
-    /// Keeps `body` until it is dropped or the request ends. `None` when it has ended already.
-    fn hold(&self, body: UnitBody) -> Option<AnswerSlot> {
-        let mut answers = self.answers();
+    /// Keeps `parts` until the guest drops its answer or the request ends. Hands them back when it
+    /// has ended already.
+    fn hold(&self, parts: CallParts) -> Result<CallSlot, CallParts> {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
         if self.ended.is_closed() {
-            return None;
+            return Err(parts);
         }
 
-        // Forgets the slots whose bodies are gone, which only this list still refers to.
-        answers.retain(|answer| Arc::strong_count(answer) > 1);
-        let slot = Arc::new(Mutex::new(Some(body)));
-        answers.push(Arc::clone(&slot));
-        Some(slot)
+        // Forgets the calls the guest has let go of, which only this list still refers to.
+        calls.retain(|call| Arc::strong_count(call) > 1);
+        let call = Arc::new(Mutex::new(Some(parts)));
+        calls.push(Arc::clone(&call));
+        Ok(call)
     }
 
-    fn answers(&self) -> std::sync::MutexGuard<'_, Vec<AnswerSlot>> {
-        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
+    /// What a call fails with once the request has ended: a timeout when the request had reached
+    /// its deadline.
+    fn ended_error(&self) -> wasmtime_wasi_http::Error {
+        if self.late.get() == Some(&true) {
+            wasmtime_wasi_http::Error::HttpResponseTimeout
+        } else {
+            wasmtime_wasi_http::Error::InternalError(Some(ENDED.to_owned()))
+        }
     }
+}
+
+/// Drops what `call` holds, if it still holds it, once its lock is released: dropping the callee's
+/// answer body can take other locks, its unit's `requests` among them.
+fn release(call: &CallSlot) {
+    let parts = call.lock().unwrap_or_else(PoisonError::into_inner).take();
+    drop(parts);
 }
 
 /// The request whose guest code a store runs now. A stateless unit's store has the one request
@@ -169,8 +216,9 @@ pub(crate) type Running = Arc<Mutex<Option<Arc<Origin>>>>;
 pub(crate) struct CallHooks {
     pub(crate) outbound: Arc<dyn Outbound>,
     pub(crate) running: Running,
-    /// [`UNIT_CALLS`] permits, of which a call holds one until its answer body is dropped. A
-    /// stateful unit has one set for all its instances; a stateless one a set per request.
+    /// [`UNIT_CALLS`] permits, of which a call holds one until the guest drops its answer or the
+    /// request ends. A stateful unit has one set for all its instances; a stateless one a set per
+    /// request.
     pub(crate) open: Arc<Semaphore>,
 }
 
@@ -222,7 +270,6 @@ impl WasiHttpHooks for CallHooks {
             .outbound
             .call(&origin.caller, hyper::Request::from_parts(head, body));
         Box::new(async move {
-            let ended = || wasmtime_wasi_http::Error::InternalError(Some(ENDED.to_owned()));
             let deadline = origin.caller.deadline;
             let answered = async {
                 let answered = tokio::time::timeout_at(deadline, reply)
@@ -239,17 +286,18 @@ impl WasiHttpHooks for CallHooks {
             let response = tokio::select! {
                 biased;
                 // `ended` has no permits, so waiting for one ends only when it is closed.
-                _ = origin.ended.acquire() => return Err(ended()),
+                _ = origin.ended.acquire() => return Err(origin.ended_error()),
                 answered = answered => answered.map_err(OutboundRefusal::error_code)?,
             };
-            let (head, body) = response.into_parts();
-            let slot = origin.hold(body).ok_or_else(ended)?;
-            let body = AnswerBody {
-                slot,
+            let (head, answer) = response.into_parts();
+            let parts = CallParts {
+                answer: Some(answer),
                 _sent: sent,
                 _open: open,
-            }
-            .boxed_unsync();
+            };
+            // A request that has ended keeps nothing of the call: it goes with the error.
+            let call = origin.hold(parts).map_err(|_unheld| origin.ended_error())?;
+            let body = AnswerBody { call }.boxed_unsync();
             let done: Completion = Box::new(async { Ok(()) });
             Ok((hyper::Response::from_parts(head, body), done))
         })
@@ -303,12 +351,9 @@ async fn drained(sent: &SentSlot) {
 }
 
 /// The body of a call's answer as the guest reads it. It ends with an error once the request that
-/// made the call has ended. It keeps the call's request body, which the guest may still be
-/// writing, and the call's place among the store's open calls, until it is dropped.
+/// made the call has ended. Dropping it releases what the call holds.
 struct AnswerBody {
-    slot: AnswerSlot,
-    _sent: SentSlot,
-    _open: OwnedSemaphorePermit,
+    call: CallSlot,
 }
 
 impl Body for AnswerBody {
@@ -319,20 +364,32 @@ impl Body for AnswerBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, wasmtime_wasi_http::Error>>> {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(body) = slot.as_mut() else {
+        let mut call = self.call.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(parts) = call.as_mut() else {
             return Poll::Ready(Some(Err(wasmtime_wasi_http::Error::InternalError(Some(
                 ENDED.to_owned(),
             )))));
         };
-        let polled = Pin::new(body)
+        let Some(answer) = parts.answer.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let polled = Pin::new(answer)
             .poll_frame(cx)
             .map_err(|error| wasmtime_wasi_http::Error::InternalError(Some(error.to_string())));
         if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
-            // What is left of the answer goes now, not when the guest drops its handle.
-            *slot = None;
+            // What is left of the answer goes now, not when the guest drops its handle, and once
+            // the lock is released (see `release`).
+            let finished = parts.answer.take();
+            drop(call);
+            drop(finished);
         }
 
         polled
+    }
+}
+
+impl Drop for AnswerBody {
+    fn drop(&mut self) {
+        release(&self.call);
     }
 }
