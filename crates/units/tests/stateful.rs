@@ -6,13 +6,13 @@ mod guests;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use big_iron_units::{RestartReason, STATEFUL_TURNS, UnitError, UnitId, UnitKind, Units};
+use big_iron_units::{Queue, RestartReason, STATEFUL_TURNS, UnitError, UnitId, UnitKind, Units};
 use bytes::Bytes;
 use http_body_util::Empty;
 use hyper::header::HOST;
 use tokio::time::Instant;
 
-use guests::{component, get, install, send, text};
+use guests::{component, get, install, send, start_units, text};
 
 const HELLO: &str = "hello";
 const COUNTER: &str = "counter";
@@ -28,7 +28,7 @@ async fn ask(units: &Units, app: &str, path: &str) -> String {
 
 /// Starts a unit of the stateful guest under `STATEFUL`, and says which unit it is.
 async fn stateful_units() -> (Units, UnitId) {
-    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let units = start_units();
     let unit = units
         .load(&component("stateful"))
         .await
@@ -41,7 +41,7 @@ async fn stateful_units() -> (Units, UnitId) {
 
 #[tokio::test]
 async fn a_stateful_unit_counts_across_requests_and_a_stateless_one_does_not() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     let hello = units.load(&component("hello")).await.unwrap();
     assert_eq!(hello.kind(), UnitKind::Stateless);
     units.install(HELLO, hello);
@@ -60,7 +60,7 @@ async fn a_stateful_unit_counts_across_requests_and_a_stateless_one_does_not() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn overlapping_requests_share_one_instance() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     install(&units, COUNTER, &component("counter"))
         .await
         .unwrap();
@@ -174,7 +174,7 @@ async fn work_that_outlives_its_caller_keeps_its_turn_and_changes_the_count() {
     // The turns are still taken, for the guest's work is: the next request gets one only when the
     // work ends.
     let waiting = Instant::now();
-    assert!(units.admit(STATEFUL).await.is_ok());
+    assert!(units.admit(STATEFUL, Queue::Wait).await.is_ok());
     let waited = waiting.elapsed();
     assert!(
         waited > Duration::from_millis(250),
@@ -210,7 +210,7 @@ async fn an_invalid_request_gets_its_own_error_every_time() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_for_a_unit_unloaded_while_waiting_is_gone() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     let counter = install(&units, COUNTER, &component("counter"))
         .await
         .unwrap();
@@ -219,7 +219,7 @@ async fn admit_for_a_unit_unloaded_while_waiting_is_gone() {
 
     let waiting = tokio::spawn({
         let units = Arc::clone(&units);
-        async move { units.admit(COUNTER).await.map(|_| ()) }
+        async move { units.admit(COUNTER, Queue::Wait).await.map(|_| ()) }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     units.unload(counter);
@@ -233,7 +233,7 @@ async fn admit_for_a_unit_unloaded_while_waiting_is_gone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_behind_a_full_unit_gets_its_turn_when_one_request_ends() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     install(&units, COUNTER, &component("counter"))
         .await
         .unwrap();
@@ -241,7 +241,7 @@ async fn admit_behind_a_full_unit_gets_its_turn_when_one_request_ends() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let waiting = Instant::now();
-    let turn = units.admit(COUNTER).await.unwrap();
+    let turn = units.admit(COUNTER, Queue::Wait).await.unwrap();
     let waited = waiting.elapsed();
     assert!(
         waited > Duration::from_millis(200) && waited < Duration::from_secs(3),

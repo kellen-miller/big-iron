@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::vec::IntoIter;
 
-use big_iron_units::{CaptureError, Snapshot, UnitError, UnitId, Units};
+use big_iron_units::{CaptureError, Queue, Snapshot, UnitError, UnitId, Units};
 use bytes::Bytes;
 use futures::stream::Iter;
 use http_body::{Body, Frame};
@@ -20,7 +20,7 @@ use hyper::HeaderMap;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use guests::{component, get, install, send, text};
+use guests::{component, get, install, send, start_units, text};
 use moving::{BOUNDED, BOUNDED_PAGES, CAP_PAGES, PATIENCE, STATEFUL, ask, fill, pages, started};
 
 /// A short patience, and how late a capture may still be answered for it to have kept it.
@@ -201,10 +201,10 @@ async fn a_frozen_unit_is_not_captured_again_until_it_is_resumed() {
     let again = units.capture(unit, PATIENCE).await;
     assert_eq!(again.unwrap_err(), CaptureError::Frozen);
     // It stays frozen as it was.
-    let admitted = tokio::time::timeout(SHORT, units.admit(STATEFUL)).await;
+    let admitted = tokio::time::timeout(SHORT, units.admit(STATEFUL, Queue::Wait)).await;
     assert!(admitted.is_err(), "a frozen unit gave a turn");
 
-    let restored = Units::start().unwrap();
+    let restored = start_units();
     let copied = moving::restored(&restored, STATEFUL, &snapshot, &component(STATEFUL)).await;
     let early = restored.capture(copied, PATIENCE).await;
     assert_eq!(early.unwrap_err(), CaptureError::Frozen);

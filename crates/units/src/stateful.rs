@@ -34,6 +34,16 @@
 //!
 //! The supervisor enforces deadlines while it starts a fresh instance too: no driver runs then,
 //! and a caller waits no longer than its deadline for a unit that is restarting.
+//!
+//! The calls a request's guest makes are the request's (see [`crate::calls`]): the driver tells
+//! the store's task-group hook which request each group is, and that hook tells the store's
+//! `wasi:http` hooks whose code runs. A request's calls end when it leaves flight, and at its
+//! deadline, whatever the guest still does.
+//!
+//! A call waits for a turn at its callee only while the callee is frozen, and holds its caller's
+//! turn meanwhile. A move of the caller therefore waits for the call as for any request in
+//! flight, up to its patience, and is given up as busy when the call outlasts it; a unit that
+//! calls itself while it is being captured is one such case.
 
 mod caller;
 mod driver;
@@ -51,11 +61,13 @@ use wasmtime::{Engine, Store};
 use wasmtime_wasi_http::WasiBody;
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 
-use crate::limits::UNIT_BODIES;
+use crate::calls::{CallHooks, Origin};
+use crate::limits::{UNIT_BODIES, UNIT_CALLS};
 use crate::snapshot::Handles;
 use crate::{
-    CaptureError, Compiled, EpochTicks, Restart, START_LIMIT, STATEFUL_MEMORY, STATEFUL_TURNS,
-    STUCK_GRACE, UNIT_DEADLINE, UnitError, UnitId, UnitState, compile_blocking, new_store,
+    CaptureError, Compiled, EpochTicks, Outbound, Queue, Restart, START_LIMIT, STATEFUL_MEMORY,
+    STATEFUL_TURNS, STUCK_GRACE, UNIT_DEADLINE, UnitError, UnitId, UnitState, Units,
+    compile_blocking, new_store,
 };
 pub(crate) use caller::Turn;
 use caller::{Answer, BodyHold, BodySlot, Registered};
@@ -89,10 +101,14 @@ pub(crate) struct Started {
     number: u64,
     /// Where the driver names the request whose task the store starts next; the store's
     /// [`TaskExits`] hook reads it.
-    starting: Arc<Mutex<Option<u64>>>,
+    starting: Starting,
     /// The requests whose guest task has exited, from the store's [`TaskExits`] hook.
     exits: mpsc::UnboundedReceiver<u64>,
 }
+
+/// The request whose task the store starts next, with where its calls come from: the driver sets
+/// it just before it starts the task, and the store's [`TaskExits`] hook takes it.
+type Starting = Arc<Mutex<Option<(u64, Arc<Origin>)>>>;
 
 /// What the driver is asked to do, in order with the requests.
 enum Work {
@@ -150,6 +166,7 @@ pub(crate) struct Unit {
     engine: Engine,
     linker: Linker<UnitState>,
     ticks: Arc<EpochTicks>,
+    outbound: Arc<dyn Outbound>,
     /// The component the unit was deployed from, which every restart starts from.
     deployed: Arc<[u8]>,
     /// The deployed component, compiled. Ready from the start for a unit that was loaded; a unit
@@ -166,6 +183,9 @@ pub(crate) struct Unit {
     /// [`UNIT_BODIES`] permits, of which the body of a request holds one while the instance has
     /// it. An instance that ends drops its bodies with its store.
     bodies: Arc<Semaphore>,
+    /// [`UNIT_CALLS`] permits, of which a call holds one from when it is sent until its answer is
+    /// dropped. An instance that ends drops its calls with its store.
+    calls: Arc<Semaphore>,
     requests: Mutex<Requests>,
     /// Wakes the supervisor when what it waits for may have changed.
     changed: Notify,
@@ -186,7 +206,7 @@ struct Requests {
     by_id: BTreeMap<u64, InFlight>,
 }
 
-/// One request in flight.
+/// One request in flight. Its calls end when it leaves flight, which drops it.
 struct InFlight {
     /// When its turn was given; its deadline counts from here.
     turn: Instant,
@@ -204,6 +224,16 @@ struct InFlight {
     /// Where the supervisor sends the error that ends the request for its caller, once. Taken
     /// when the supervisor enforces the deadline.
     fail: Option<oneshot::Sender<UnitError>>,
+    /// Where the request's calls come from, from when its caller hands it to the unit.
+    origin: Option<Arc<Origin>>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(origin) = &self.origin {
+            origin.end();
+        }
+    }
 }
 
 impl InFlight {
@@ -218,52 +248,61 @@ impl InFlight {
 /// A request waiting for the driver.
 struct Job {
     id: u64,
+    origin: Arc<Origin>,
     request: hyper::Request<WasiBody>,
     respond: oneshot::Sender<Result<Answer, UnitError>>,
 }
 
 impl Unit {
-    /// A unit with no instance yet. `fresh` is the deployed component compiled, if it is at hand.
+    /// A unit of `units` with no instance yet, which uses their engine, epoch ticks, calls and
+    /// restart feed. `fresh` is the deployed component compiled, if it is at hand.
     pub(crate) fn new(
+        units: &Units,
         id: UnitId,
-        linker: Linker<UnitState>,
-        ticks: Arc<EpochTicks>,
         deployed: Arc<[u8]>,
         fresh: Option<Arc<Build>>,
         gone: Arc<Semaphore>,
-        feed: Feed,
     ) -> Unit {
         let (jobs, queue) = mpsc::unbounded_channel();
         Unit {
             id,
-            engine: linker.engine().clone(),
-            linker,
-            ticks,
+            engine: units.engine.clone(),
+            linker: units.linker.clone(),
+            ticks: Arc::clone(&units.ticks),
+            outbound: Arc::clone(&units.outbound),
             deployed,
             fresh: OnceCell::new_with(fresh),
             started: AtomicU64::new(0),
             gone,
             turns: Arc::new(Semaphore::new(STATEFUL_TURNS)),
             bodies: Arc::new(Semaphore::new(UNIT_BODIES)),
+            calls: Arc::new(Semaphore::new(UNIT_CALLS)),
             requests: Mutex::new(Requests::default()),
             changed: Notify::new(),
             jobs,
             queue: tokio::sync::Mutex::new(queue),
             dead: Mutex::new(None),
-            feed,
+            feed: Arc::clone(&units.feed),
         }
     }
 
     /// A fresh store with a fresh instance of `build` in it, and the hook that reports the exits
-    /// of its guest tasks.
+    /// of its guest tasks and tells the store's calls which request makes them.
     pub(crate) async fn instantiate(&self, build: &Build) -> Result<Started, UnitError> {
         let invalid = |error: wasmtime::Error| UnitError::InvalidComponent(format!("{error:#}"));
-        let mut store = new_store(&self.engine, &self.ticks, STATEFUL_MEMORY);
+        let entered = Arc::new(Mutex::new(None));
+        let hooks = CallHooks {
+            outbound: Arc::clone(&self.outbound),
+            running: Arc::clone(&entered),
+            open: Arc::clone(&self.calls),
+        };
+        let mut store = new_store(&self.engine, &self.ticks, STATEFUL_MEMORY, hooks);
         let starting = Arc::new(Mutex::new(None));
         let (exited, exits) = mpsc::unbounded_channel();
         store.task_group_hook(TaskExits {
             starting: Arc::clone(&starting),
             running: HashMap::new(),
+            entered,
             exited,
         });
         // Instantiating runs the guest's start code, which may never return. The guest yields on
@@ -354,29 +393,43 @@ impl Unit {
         }
     }
 
-    /// Waits for a turn and gives it, with [`UNIT_DEADLINE`] counting from now.
-    pub(crate) async fn admit(self: &Arc<Self>) -> Result<Turn, UnitError> {
+    /// Gives a turn to a request for `app`, with [`UNIT_DEADLINE`] counting from now. With
+    /// [`Queue::Wait`] it waits for one; with [`Queue::OnlyWhileFrozen`], which
+    /// [`Units::admit`](crate::Units::admit) gives once the unit is not frozen, it fails with
+    /// [`UnitError::Full`] when none is free.
+    pub(crate) async fn admit(
+        self: &Arc<Self>,
+        app: &str,
+        queue: Queue,
+    ) -> Result<Turn, UnitError> {
         self.refuse_if_dead()?;
 
-        // The semaphore is never closed, so the only way not to get a turn is to wait for one.
-        let permit = Arc::clone(&self.turns)
-            .acquire_owned()
-            .await
-            .map_err(|error| UnitError::Host(error.to_string()))?;
+        let permit = match queue {
+            // The semaphore is never closed, so the only way not to get a turn is to wait for one.
+            Queue::Wait => Arc::clone(&self.turns)
+                .acquire_owned()
+                .await
+                .map_err(|error| UnitError::Host(error.to_string()))?,
+            Queue::OnlyWhileFrozen => Arc::clone(&self.turns)
+                .try_acquire_owned()
+                .map_err(|_| UnitError::Full)?,
+        };
         let (fail, receiver) = oneshot::channel();
+        let turn = Instant::now();
         let mut requests = self.requests();
         let id = requests.next;
         requests.next += 1;
         requests.by_id.insert(
             id,
             InFlight {
-                turn: Instant::now(),
+                turn,
                 _permit: permit,
                 taken: false,
                 answering: true,
                 guest_task: true,
                 body: None,
                 fail: Some(fail),
+                origin: None,
             },
         );
         drop(requests);
@@ -391,6 +444,8 @@ impl Unit {
                 unused: true,
             },
             fail: receiver,
+            app: app.to_owned(),
+            deadline: turn + UNIT_DEADLINE,
         };
         self.refuse_if_dead()?;
         if self.gone.is_closed() {
@@ -427,10 +482,15 @@ impl Unit {
         true
     }
 
-    /// Hands a job to the driver, unless its request has already been failed.
+    /// Hands a job to the driver, unless its request has already been failed, and records where
+    /// its calls come from.
     fn submit(&self, job: Job) -> bool {
-        let requests = self.requests();
-        requests.by_id.contains_key(&job.id) && self.jobs.send(Work::Serve(job)).is_ok()
+        let mut requests = self.requests();
+        let Some(request) = requests.by_id.get_mut(&job.id) else {
+            return false;
+        };
+        request.origin = Some(Arc::clone(&job.origin));
+        self.jobs.send(Work::Serve(job)).is_ok()
     }
 
     /// Changes request `id`, if it is still in flight. The request leaves flight, and its turn is
@@ -488,8 +548,8 @@ impl Unit {
     /// is gone, so no work on them is left.
     fn fail_all(&self, error: &UnitError) {
         let failed = std::mem::take(&mut self.requests().by_id);
-        for (_, request) in failed {
-            if let Some(fail) = request.fail {
+        for (_, mut request) in failed {
+            if let Some(fail) = request.fail.take() {
                 drop(fail.send(error.clone()));
             }
         }
@@ -535,6 +595,11 @@ impl Unit {
 
             if let Some(fail) = request.fail.take() {
                 drop(fail.send(UnitError::DeadlineExceeded));
+            }
+
+            // The guest may go on, but its calls stop.
+            if let Some(origin) = &request.origin {
+                origin.end();
             }
 
             // Dropping the body ends the guest's write; the guest's task can then end.

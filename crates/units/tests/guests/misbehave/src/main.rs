@@ -1,12 +1,13 @@
 //! A guest that misbehaves on purpose, for the units tests: it computes forever, grows past its
-//! memory limit, crashes halfway through a body and tries to call out.
+//! memory limit, crashes halfway through a body and tries to call out. It also calls other apps,
+//! as a WASI 0.2 guest.
 
 use std::convert::Infallible;
 use std::hint::black_box;
 
 use futures_lite::stream;
 use wstd::http::body::Bytes;
-use wstd::http::{Body, Client, Error, Method, Request, Response, StatusCode};
+use wstd::http::{Body, Client, Error, ErrorCode, Method, Request, Response, StatusCode};
 use wstd::time::Duration;
 
 /// Answers `GET /` with `misbehave`; see each function for the other paths.
@@ -25,15 +26,38 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
             .keys()
             .map(|name| format!("{name}\n"))
             .collect(),
-        (Method::GET, "/fetch") => fetch().await?,
-        _ => {
-            let response = Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::from("not found\n"))?;
-            return Ok(response);
-        }
+        (Method::GET, path) => match waiting(path).await? {
+            Some(content) => content,
+            None => return not_found(),
+        },
+        _ => return not_found(),
     };
     Ok(Response::new(Body::from(content)))
+}
+
+fn not_found() -> Result<Response<Body>, Error> {
+    let response = Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(Body::from("not found\n"))?;
+    Ok(response)
+}
+
+/// The paths that wait for something: `/slow` answers `slow` after 200 ms, `/fetch` tries a host
+/// outside, and `/call/<host>/<path>` calls `http://<host>/<path>`. `None` for any other path.
+async fn waiting(path: &str) -> Result<Option<String>, Error> {
+    let content = match path {
+        "/slow" => {
+            wstd::task::sleep(Duration::from_millis(200)).await;
+            "slow\n".to_owned()
+        }
+
+        "/fetch" => fetch().await?,
+        _ => match path.strip_prefix("/call/") {
+            Some(target) => calling(target).await?,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(content))
 }
 
 /// Computes forever without any input or output.
@@ -63,6 +87,29 @@ fn cut() -> Body {
         wstd::task::sleep(Duration::from_millis(100)).await;
         unreachable!("the guest crashes after the first part of the body")
     }))
+}
+
+/// Calls `http://<target>`, trying to set a header that is the machine's, and answers with the
+/// status and body it got, or the `wasi:http` error code.
+async fn calling(target: &str) -> Result<String, Error> {
+    let request = Request::get(format!("http://{target}"))
+        .header("x-big-iron-hops", "0")
+        .body(Body::empty())?;
+    let mut response = match Client::new().send(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            let reason = error
+                .downcast_ref::<ErrorCode>()
+                .map_or_else(|| error.to_string(), |code| format!("{code:?}"));
+            return Ok(format!("error={reason}\n"));
+        }
+    };
+    let status = response.status().as_u16();
+    let content = response.body_mut().contents().await?;
+    Ok(format!(
+        "status={status} {}",
+        String::from_utf8_lossy(content)
+    ))
 }
 
 /// Tries an outbound request, which the host must refuse.

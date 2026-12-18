@@ -30,8 +30,14 @@ pub(crate) const COUNTER: App = App {
     target: "wasm32-wasip3",
 };
 
+/// The WASI 0.3 app that calls other apps by name.
+pub(crate) const FRONT: App = App {
+    name: "front",
+    target: "wasm32-wasip3",
+};
+
 /// Every app, which `cargo xtask check` formats, lints and puts through the dependency gate.
-pub(crate) const APPS: [App; 2] = [HELLO, COUNTER];
+pub(crate) const APPS: [App; 3] = [HELLO, COUNTER, FRONT];
 
 impl App {
     /// The app's manifest, relative to the repository root.

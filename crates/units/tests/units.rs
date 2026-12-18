@@ -5,7 +5,7 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{UnitError, UnitKind, Units};
+use big_iron_units::{UnitError, UnitKind};
 use bytes::Bytes;
 use http_body_util::channel::Channel;
 use http_body_util::{BodyExt, Empty};
@@ -13,14 +13,14 @@ use hyper::StatusCode;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use guests::{component, get, install, send, text};
+use guests::{component, get, install, send, start_units, text};
 
 const HELLO: &str = "hello";
 const MISBEHAVE: &str = "misbehave";
 
 #[tokio::test]
 async fn the_demo_app_answers() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     let unit = units.load(&component("hello")).await.unwrap();
     assert_eq!(unit.kind(), UnitKind::Stateless);
     // Nothing reaches a unit until it is installed.
@@ -42,7 +42,7 @@ async fn the_demo_app_answers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn twenty_requests_in_parallel_all_succeed() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     install(&units, HELLO, &component("hello")).await.unwrap();
 
     let requests: Vec<_> = (0..20)
@@ -61,7 +61,7 @@ async fn twenty_requests_in_parallel_all_succeed() {
 
 #[tokio::test]
 async fn unknown_apps_and_invalid_components_are_refused() {
-    let units = Units::start().unwrap();
+    let units = start_units();
 
     let answer = send(&units, "nobody", get("/")).await.map(|_| ());
     assert_eq!(answer, Err(UnitError::NotLoaded));
@@ -83,7 +83,7 @@ async fn unknown_apps_and_invalid_components_are_refused() {
 #[tokio::test]
 async fn units_of_two_registries_have_different_ids() {
     let hello = component("hello");
-    let (one, other) = (Units::start().unwrap(), Units::start().unwrap());
+    let (one, other) = (start_units(), start_units());
 
     let first = one.load(&hello).await.unwrap();
     let second = other.load(&hello).await.unwrap();
@@ -101,7 +101,7 @@ async fn units_of_two_registries_have_different_ids() {
 
 #[tokio::test]
 async fn loaded_compares_digests() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     let first = install(&units, HELLO, &component("hello")).await.unwrap();
     let hello: [u8; 32] = Sha256::digest(component("hello")).into();
     let misbehave: [u8; 32] = Sha256::digest(component("misbehave")).into();
@@ -130,7 +130,7 @@ async fn loaded_compares_digests() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spinning_guest_misses_its_deadline_and_others_still_answer() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     install(&units, HELLO, &component("hello")).await.unwrap();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await
@@ -163,7 +163,7 @@ async fn a_spinning_guest_misses_its_deadline_and_others_still_answer() {
 
 #[tokio::test]
 async fn a_guest_that_grows_too_far_traps_and_the_next_request_succeeds() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await
         .unwrap();
@@ -177,7 +177,7 @@ async fn a_guest_that_grows_too_far_traps_and_the_next_request_succeeds() {
 
 #[tokio::test]
 async fn a_body_cut_off_by_a_crash_ends_with_an_error() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await
         .unwrap();
@@ -200,7 +200,7 @@ async fn a_body_cut_off_by_a_crash_ends_with_an_error() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_reads_a_body_sent_in_chunks() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await
         .unwrap();
@@ -225,7 +225,7 @@ async fn a_guest_reads_a_body_sent_in_chunks() {
 
 #[tokio::test]
 async fn a_guest_sees_the_request_headers() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await
         .unwrap();
@@ -241,7 +241,7 @@ async fn a_guest_sees_the_request_headers() {
 
 #[tokio::test]
 async fn a_unit_cannot_call_out() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await
         .unwrap();

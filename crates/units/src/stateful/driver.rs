@@ -7,6 +7,12 @@
 //! so the hook knows which request a group is, and the driver marks the request's guest task over
 //! when the group finishes. Groups the driver did not name, such as the calls a capture makes,
 //! belong to no request.
+//!
+//! The hook also hears when the store switches into a group and out of it, which it does each
+//! time it runs a task of the group, guest or host. While a request's group is entered, the
+//! store's `wasi:http` hooks know the request as the one whose code runs: a call the guest makes
+//! is sent from the first run of the host's task for it, inside the calling task's group, so it is
+//! the request's that made it. This was tried with requests that overlap and call out.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -25,7 +31,8 @@ use wasmtime::component::{Accessor, ResourceTableError, TaskGroupHook, TaskGroup
 use wasmtime_wasi_http::handler::{Prepared, Proxy};
 use wasmtime_wasi_http::{WasiBody, WasiHttpView};
 
-use super::{CaptureOrder, Job, Started, Unit, Work};
+use super::{CaptureOrder, Job, Started, Starting, Unit, Work};
+use crate::calls::{Origin, Running};
 use crate::limits::{OverMemory, UNIT_BODIES};
 use crate::snapshot::capture_instance;
 use crate::{CaptureError, Restart, RestartReason, UnitError, UnitState};
@@ -34,9 +41,11 @@ use crate::{CaptureError, Restart, RestartReason, UnitError, UnitState};
 /// task has exited.
 pub(super) struct TaskExits {
     /// The request whose task the store starts next, set by the driver while it starts it.
-    pub(super) starting: Arc<Mutex<Option<u64>>>,
+    pub(super) starting: Starting,
     /// The requests whose tasks have not all exited, by task group.
-    pub(super) running: HashMap<TaskGroupId, u64>,
+    pub(super) running: HashMap<TaskGroupId, (u64, Arc<Origin>)>,
+    /// The request whose group the store has entered, which the store's calls come from.
+    pub(super) entered: Running,
     /// Where a request goes once its task group has finished. The driver reads it only inside
     /// the store's loop, so the groups a dying store finishes all at once give no turn back: the
     /// supervisor fails those requests with the reason the store died.
@@ -57,16 +66,19 @@ impl TaskGroupHook for TaskExits {
         Ok(())
     }
 
-    fn handle_enter(&mut self, _id: TaskGroupId) -> wasmtime::Result<()> {
+    fn handle_enter(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
+        *self.entered.lock().unwrap_or_else(PoisonError::into_inner) =
+            self.running.get(&id).map(|(_, origin)| Arc::clone(origin));
         Ok(())
     }
 
     fn handle_exit(&mut self, _id: TaskGroupId) -> wasmtime::Result<()> {
+        *self.entered.lock().unwrap_or_else(PoisonError::into_inner) = None;
         Ok(())
     }
 
     fn handle_finish(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
-        if let Some(request) = self.running.remove(&id) {
+        if let Some((request, _)) = self.running.remove(&id) {
             // A driver that has ended has nothing to be told.
             self.exited.send(request).unwrap_or_default();
         }
@@ -150,7 +162,7 @@ async fn serve_until_idle_capture(
     proxy: &Proxy,
     unit: &Arc<Unit>,
     queue: &mut mpsc::UnboundedReceiver<Work>,
-    starting: &Mutex<Option<u64>>,
+    starting: &Mutex<Option<(u64, Arc<Origin>)>>,
     exits: &mut mpsc::UnboundedReceiver<u64>,
 ) -> wasmtime::Result<Option<(CaptureOrder, OwnedSemaphorePermit)>> {
     let mut serving = FuturesUnordered::new();
@@ -226,11 +238,12 @@ async fn serve(
     accessor: &Accessor<UnitState>,
     proxy: &Proxy,
     unit: &Arc<Unit>,
-    starting: &Mutex<Option<u64>>,
+    starting: &Mutex<Option<(u64, Arc<Origin>)>>,
     job: Job,
 ) -> wasmtime::Result<()> {
     let Job {
         id,
+        origin,
         request,
         respond,
     } = job;
@@ -248,7 +261,7 @@ async fn serve(
     let (prepared, started) = accessor.with(|mut store| {
         // The store's hook takes the id when the request's task starts, which it does here if
         // the request reaches the guest at all.
-        *starting.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+        *starting.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, origin));
         let prepared = Prepared::new(
             store.as_context_mut(),
             proxy,

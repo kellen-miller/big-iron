@@ -11,10 +11,12 @@ use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::header::{HOST, HeaderValue};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use wasmtime_wasi_http::WasiBody;
 
 use super::{Job, Unit};
-use crate::{UnitBody, UnitError, request_body_error};
+use crate::calls::Origin;
+use crate::{Caller, UnitBody, UnitError, request_body_error};
 
 /// The guest's response body, shared by the caller's [`GuestBody`] and the request's flight record
 /// so that the supervisor can drop it at the deadline. `None` once it has been dropped.
@@ -68,14 +70,20 @@ pub(crate) struct Turn {
     /// Receives the error that ends the request for its caller. Closed once the request has left
     /// flight, which it does only after the driver has answered.
     pub(super) fail: oneshot::Receiver<UnitError>,
+    /// The app the unit is installed under, whose calls the request's are.
+    pub(super) app: String,
+    /// When the request's time runs out.
+    pub(super) deadline: Instant,
 }
 
 impl Turn {
-    /// Hands `request` to the instance. Returns once the guest has answered with status and
-    /// headers, or the request has failed for its caller; the body follows as the guest writes it.
+    /// Hands `request`, `hops` calls deep, to the instance. Returns once the guest has answered
+    /// with status and headers, or the request has failed for its caller; the body follows as the
+    /// guest writes it.
     pub(crate) async fn handle<B>(
         self,
         request: hyper::Request<B>,
+        hops: u32,
     ) -> Result<hyper::Response<UnitBody>, UnitError>
     where
         B: Body<Data = Bytes> + Send + 'static,
@@ -84,6 +92,8 @@ impl Turn {
         let Turn {
             registered,
             mut fail,
+            app,
+            deadline,
         } = self;
 
         // The guest sees the host of the request, which a request built without a `Host` header
@@ -101,8 +111,14 @@ impl Turn {
             hyper::Request::from_parts(parts, body.map_err(request_body_error).boxed_unsync());
         let unit = Arc::clone(&registered.unit);
         let (respond, mut answer) = oneshot::channel();
+        let caller = Caller {
+            app,
+            hops: hops.saturating_add(1),
+            deadline,
+        };
         let job = Job {
             id: registered.use_turn(),
+            origin: Origin::new(caller),
             request,
             respond,
         };

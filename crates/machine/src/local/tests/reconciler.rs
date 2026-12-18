@@ -7,12 +7,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use big_iron_mainframe::{AppCommand, Command, MachineCommand, MoveCommand, NodeId, State};
-use big_iron_units::{Snapshot, Unit, UnitError, Units};
+use big_iron_units::{Queue, Snapshot, Unit, UnitError, Units};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use tokio::sync::watch;
 
 use super::{OTHER, THIS};
+use crate::ingress::Calls;
 use crate::local::{Local, Readiness, Reconciler};
 use crate::two_machines::{APP, NOW, app, apply, deploy, placed_on};
 
@@ -95,7 +96,7 @@ async fn ask(units: &Units, path: &str) -> String {
         .body(Empty::<Bytes>::new())
         .expect("a request");
     let answered = tokio::time::timeout(ANSWER_WITHIN, async {
-        let response = units.admit(APP).await?.handle(request).await?;
+        let response = units.admit(APP, Queue::Wait).await?.handle(request).await?;
         Ok::<_, UnitError>(response.into_body().collect().await?.to_bytes())
     })
     .await
@@ -107,7 +108,7 @@ async fn ask(units: &Units, path: &str) -> String {
 /// The counter, on a machine of its own, after `count` requests, captured as the source of a move
 /// sends it.
 async fn captured_counter(count: u32) -> Snapshot {
-    let units = Units::start().expect("units");
+    let units = Units::start(Arc::new(Calls::default())).expect("units");
     let unit = units.load(counter()).await.expect("the counter loads");
     let id = unit.id();
     units.install(APP, unit);
@@ -133,7 +134,7 @@ impl ThisMachine {
     /// A machine whose latest state is `state`, with its reconciler not yet running.
     fn new(state: &State) -> ThisMachine {
         let (publish, states) = watch::channel(Arc::new(state.clone()));
-        let units = Arc::new(Units::start().expect("units"));
+        let units = Arc::new(Units::start(Arc::new(Calls::default())).expect("units"));
         let (local, reconciler) = Local::new(THIS, Arc::clone(&units), states);
         ThisMachine {
             units,
@@ -318,7 +319,7 @@ async fn a_loaded_unit_of_an_older_incarnation_is_unloaded_and_the_newer_still_a
     assert!(alive_tasks() > tasks, "the counter runs tasks");
 
     machine.reconciler.loaded(&app(), older, Ok(superseded));
-    let installed = machine.units.admit(APP).await;
+    let installed = machine.units.admit(APP, Queue::Wait).await;
     assert!(matches!(installed, Err(UnitError::NotLoaded)));
     assert!(machine.reconciler.running.is_empty());
     tasks_fall_to(tasks).await;

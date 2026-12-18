@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_units::{
-    Restart, RestartReason, STATEFUL_TURNS, Turn, UNIT_CONCURRENCY, UnitError, UnitId, Units,
+    Queue, Restart, RestartReason, STATEFUL_TURNS, Turn, UNIT_CONCURRENCY, UnitError, UnitId, Units,
 };
 use bytes::Bytes;
 use http_body_util::Full;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{JoinHandle, JoinSet};
 
-use guests::{component, get, install, send, text};
+use guests::{component, get, install, send, start_units, text};
 
 const APP: &str = "app";
 const HELLO: &str = "hello";
@@ -23,7 +23,7 @@ const MISBEHAVE: &str = "misbehave";
 /// Units with each guest of `apps` installed, given as the app's name and the guest's, and the
 /// ids of their units, in the same order.
 async fn units_with(apps: &[(&str, &str)]) -> (Units, Vec<UnitId>) {
-    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let units = start_units();
     let mut ids = Vec::new();
     for (app, guest) in apps {
         let id = install(&units, app, &component(guest))
@@ -236,7 +236,7 @@ async fn every_place_taken() -> (Arc<Units>, UnitId, Vec<Turn>) {
     let units = Arc::new(units);
     let mut places = Vec::new();
     for _ in 0..UNIT_CONCURRENCY {
-        let turn = units.admit(MISBEHAVE).await;
+        let turn = units.admit(MISBEHAVE, Queue::Wait).await;
         places.push(turn.unwrap_or_else(|error| panic!("taking a place: {error}")));
     }
 

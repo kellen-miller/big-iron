@@ -5,10 +5,26 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use big_iron_units::{UnitBody, UnitError, UnitId, Units};
+use big_iron_units::{
+    Caller, Outbound, OutboundRefusal, OutboundReply, Queue, UnitBody, UnitError, UnitId, Units,
+};
 use bytes::Bytes;
 use http_body::Body;
 use http_body_util::{BodyExt, Empty};
+
+/// Refuses every call, as a machine refuses a call to an app it does not know.
+struct Refuse;
+
+impl Outbound for Refuse {
+    fn call(&self, _from: &Caller, _request: hyper::Request<UnitBody>) -> OutboundReply {
+        Box::pin(async { Err(OutboundRefusal::Denied) })
+    }
+}
+
+/// Units whose calls are refused, for the tests that make none.
+pub(crate) fn start_units() -> Units {
+    Units::start(Arc::new(Refuse)).unwrap_or_else(|error| panic!("starting units: {error}"))
+}
 
 /// A guest, and how to build it.
 struct Guest {
@@ -144,7 +160,8 @@ pub(crate) fn get(path: &str) -> hyper::Request<Empty<Bytes>> {
         .unwrap_or_else(|error| panic!("a request for {path}: {error}"))
 }
 
-/// Waits for a turn at the unit loaded under `app` and hands it `request`.
+/// Waits for a turn at the unit loaded under `app`, as a request from outside does, and hands it
+/// `request`.
 pub(crate) async fn send<B>(
     units: &Units,
     app: &str,
@@ -154,7 +171,7 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    units.admit(app).await?.handle(request).await
+    units.admit(app, Queue::Wait).await?.handle(request).await
 }
 
 /// Reads a whole response body as text.

@@ -7,17 +7,17 @@ mod guests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use big_iron_units::{UNIT_CONCURRENCY, UnitError, Units};
+use big_iron_units::{UNIT_CONCURRENCY, UnitError};
 use tokio::time::Instant;
 
-use guests::{component, get, install, send, text};
+use guests::{component, get, install, send, start_units, text};
 
 const HELLO: &str = "hello";
 const MISBEHAVE: &str = "misbehave";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spinning_guests_leave_the_runtime_responsive() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     install(&units, HELLO, &component("hello")).await.unwrap();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await
@@ -68,7 +68,7 @@ async fn spinning_guests_leave_the_runtime_responsive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_behind_spinning_guests_is_busy() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     install(&units, HELLO, &component("hello")).await.unwrap();
     install(&units, MISBEHAVE, &component("misbehave"))
         .await

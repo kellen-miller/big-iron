@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use appended::with_modules;
-use guests::{component, get, install, send, text};
+use guests::{component, get, install, send, start_units, text};
 
 const APP: &str = "app";
 /// A core module whose start function is a loop without an end: one type, `() -> ()`; one
@@ -50,7 +50,7 @@ fn asking(units: &Arc<Units>) -> JoinHandle<Result<String, UnitError>> {
 /// restores a snapshot of the good guest, relabelled as one of the guest that never starts. Says
 /// which unit it is.
 async fn restarting_forever() -> (Arc<Units>, UnitId) {
-    let source = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let source = start_units();
     let good = install(&source, APP, &component("stateful"))
         .await
         .unwrap_or_else(|error| panic!("loading the stateful guest: {error}"));
@@ -63,7 +63,7 @@ async fn restarting_forever() -> (Arc<Units>, UnitId) {
     // The digest of the deployed component follows the magic and the format version.
     bytes[12..44].copy_from_slice(&Sha256::digest(&deployed));
 
-    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let units = start_units();
     let snapshot = Snapshot::from_bytes(&bytes)
         .unwrap_or_else(|error| panic!("reading the snapshot: {error}"));
     let restored = units
@@ -87,7 +87,7 @@ async fn restarting_forever() -> (Arc<Units>, UnitId) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stateful_unit_that_does_not_start_is_not_loaded() {
-    let units = Units::start().unwrap();
+    let units = start_units();
 
     let started = Instant::now();
     let loaded = units.load(&endless("stateful")).await;
@@ -105,7 +105,7 @@ async fn a_stateful_unit_that_does_not_start_is_not_loaded() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_to_a_stateless_unit_that_does_not_start_misses_its_deadline() {
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     let unit = units.load(&endless("hello")).await.unwrap();
     assert_eq!(unit.kind(), UnitKind::Stateless);
     units.install(APP, unit);

@@ -9,14 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use big_iron_units::{
-    CaptureError, RestoreError, Snapshot, SnapshotError, UnitError, UnitId, UnitKind, Units,
+    CaptureError, Queue, RestoreError, Snapshot, SnapshotError, UnitError, UnitId, UnitKind, Units,
 };
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use wasmparser::{DataKind, Instance, Payload};
 
 use appended::{leb, payloads, section, with_modules};
-use guests::{component, get, install, send};
+use guests::{component, get, install, send, start_units};
 use moving::{BOUNDED, BOUNDED_PAGES, CAP_PAGES, PATIENCE, STATEFUL, ask, fill, restored, started};
 
 const HELLO: &str = "hello";
@@ -35,7 +35,7 @@ async fn moved(from: &Units, app: &str, unit: UnitId) -> (Units, UnitId) {
         .unwrap_or_else(|error| panic!("capturing {app}: {error}"));
     let snapshot = Snapshot::from_bytes(&snapshot.to_bytes())
         .unwrap_or_else(|error| panic!("reading the snapshot of {app}: {error}"));
-    let to = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let to = start_units();
     let unit = restored(&to, app, &snapshot, &component(app)).await;
     to.resume(unit)
         .await
@@ -192,7 +192,7 @@ fn with_fragmented_memory_imported(component: &[u8]) -> Vec<u8> {
 
 /// Loads `component` as the unit of [`STATEFUL`] and counts once.
 async fn counting(component: &[u8]) -> (Units, UnitId) {
-    let units = Units::start().unwrap_or_else(|error| panic!("starting units: {error}"));
+    let units = start_units();
     let unit = install(&units, STATEFUL, component)
         .await
         .unwrap_or_else(|error| panic!("loading a component: {error}"));
@@ -226,7 +226,7 @@ async fn a_component_with_as_many_data_segments_as_it_may_is_moved_twice() {
     // The second capture is of a restored unit, whose own component has more.
     for count in 2..=3 {
         let snapshot = units.capture(unit, PATIENCE).await.unwrap();
-        let to = Units::start().unwrap();
+        let to = start_units();
         unit = restored(&to, STATEFUL, &snapshot, &component).await;
         to.resume(unit).await.unwrap();
         units = to;
@@ -264,7 +264,7 @@ async fn a_restored_unit_continues_the_count_and_the_history() {
     );
 
     let bytes = snapshot.to_bytes();
-    let destination = Units::start().unwrap();
+    let destination = start_units();
     let copy = destination
         .restore(&Snapshot::from_bytes(&bytes).unwrap(), &component(COUNTER))
         .await
@@ -309,7 +309,7 @@ async fn a_unit_moved_five_times_keeps_its_state_and_gathers_no_data_segments() 
         );
         let snapshot = units.capture(unit, PATIENCE).await.unwrap();
         carried.push(segments(&snapshot));
-        let to = Units::start().unwrap();
+        let to = start_units();
         unit = restored(&to, STATEFUL, &snapshot, &component(STATEFUL)).await;
         to.resume(unit).await.unwrap();
         units = to;
@@ -339,12 +339,12 @@ async fn a_unit_moved_five_times_keeps_its_state_and_gathers_no_data_segments() 
 #[tokio::test]
 async fn a_component_that_uses_every_instance_it_may_is_movable() {
     let component = with_instances(&component(STATEFUL), INSTANCES);
-    let units = Units::start().unwrap();
+    let units = start_units();
     let unit = install(&units, STATEFUL, &component).await.unwrap();
     assert_eq!(ask(&units, STATEFUL, "/").await, "counter=1\n");
 
     let snapshot = units.capture(unit, PATIENCE).await.unwrap();
-    let to = Units::start().unwrap();
+    let to = start_units();
     let copied = restored(&to, STATEFUL, &snapshot, &component).await;
     to.resume(copied).await.unwrap();
 
@@ -410,7 +410,7 @@ async fn capture_waits_for_a_request_in_flight_and_the_freeze_holds_requests_unt
     assert_eq!(waiting.await.unwrap(), "counter=2\n");
 
     // The snapshot was taken after the slow request counted and before the other one did.
-    let copy = Units::start().unwrap();
+    let copy = start_units();
     let copied = restored(&copy, COUNTER, &snapshot, &component(COUNTER)).await;
     copy.resume(copied).await.unwrap();
     assert_eq!(ask(&copy, COUNTER, "/").await, "counter=2\n");
@@ -423,7 +423,7 @@ async fn unloading_a_frozen_unit_fails_the_requests_waiting_for_it() {
     units.capture(unit, PATIENCE).await.unwrap();
     let waiting = tokio::spawn({
         let units = Arc::clone(&units);
-        async move { units.admit(COUNTER).await.map(|_| ()) }
+        async move { units.admit(COUNTER, Queue::Wait).await.map(|_| ()) }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!waiting.is_finished());
@@ -480,7 +480,7 @@ async fn a_unit_that_cannot_start_again_fails_a_capture_waiting_for_it_and_later
     let hello: [u8; 32] = Sha256::digest(component(HELLO)).into();
     bytes[12..44].copy_from_slice(&hello);
     let snapshot = Snapshot::from_bytes(&bytes).unwrap();
-    let units = Arc::new(Units::start().unwrap());
+    let units = Arc::new(start_units());
     let unit = restored(&units, STATEFUL, &snapshot, &component(HELLO)).await;
     units.resume(unit).await.unwrap();
 
@@ -579,7 +579,7 @@ async fn a_guest_whose_memory_is_at_its_declared_maximum_is_refused_and_keeps_it
 async fn a_snapshot_is_refused_for_another_component_or_another_wasmtime() {
     let (source, unit) = started(COUNTER).await;
     let snapshot = source.capture(unit, PATIENCE).await.unwrap();
-    let destination = Units::start().unwrap();
+    let destination = start_units();
 
     let other = destination.restore(&snapshot, &component(STATEFUL)).await;
     assert_eq!(other.unwrap_err(), RestoreError::WrongComponent);
@@ -654,7 +654,7 @@ async fn a_stateless_unit_is_captured_as_a_header_and_restored_frozen() {
     let bytes = snapshot.to_bytes();
     assert!(bytes.len() < 128, "{} bytes", bytes.len());
 
-    let destination = Units::start().unwrap();
+    let destination = start_units();
     let copy = destination
         .restore(&Snapshot::from_bytes(&bytes).unwrap(), &component(HELLO))
         .await
@@ -662,7 +662,11 @@ async fn a_stateless_unit_is_captured_as_a_header_and_restored_frozen() {
     assert_eq!(copy.kind(), UnitKind::Stateless);
     let copied = copy.id();
     destination.install(HELLO, copy);
-    let frozen = tokio::time::timeout(Duration::from_millis(300), destination.admit(HELLO)).await;
+    let frozen = tokio::time::timeout(
+        Duration::from_millis(300),
+        destination.admit(HELLO, Queue::Wait),
+    )
+    .await;
     assert!(
         frozen.is_err(),
         "a restored unit served before it was resumed"
@@ -678,7 +682,7 @@ async fn a_stateless_unit_is_captured_as_a_header_and_restored_frozen() {
 
 #[tokio::test]
 async fn a_unit_that_is_not_installed_is_not_captured_or_resumed() {
-    let units = Units::start().unwrap();
+    let units = start_units();
     let unit = units.load(&component(HELLO)).await.unwrap();
     let captured = units.capture(unit.id(), PATIENCE).await;
     assert_eq!(captured.unwrap_err(), CaptureError::NotLoaded);

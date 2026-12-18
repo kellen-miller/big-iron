@@ -28,7 +28,14 @@
 //!
 //! A request is served in two steps. [`Units::admit`] waits at most [`ADMIT_LIMIT`] for a turn and
 //! [`Turn::handle`] runs the request, which has [`UNIT_DEADLINE`] from the turn to be answered. The
-//! caller does not need to know which kind a unit is.
+//! caller does not need to know which kind a unit is. A request from outside waits for a turn
+//! ([`Queue::Wait`]); a call from a unit waits only while the unit is frozen for a move
+//! ([`Queue::OnlyWhileFrozen`]), and is refused at once when no turn is free, so requests that
+//! call their own app cannot hold every turn waiting for one.
+//!
+//! A unit may call another app: an outbound `wasi:http` request goes to the [`Outbound`] given to
+//! [`Units::start`], which the machine supplies, with the [`Caller`] that makes it. A call is the
+//! request's that made it, and goes with it (see [`calls`]).
 //!
 //! A unit can move between machines: [`Units::capture`] freezes it and returns a [`Snapshot`], and
 //! [`Units::restore`] starts a unit from one, with its state.
@@ -40,6 +47,7 @@
 //! [`Units::unload`], name it by its id, so a late call never acts on the unit that replaced the
 //! one it meant. [`Units::restarts`] names the unit that restarted too.
 
+pub mod calls;
 mod limits;
 mod runs;
 mod snapshot;
@@ -65,15 +73,12 @@ use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p3::bindings::ServicePre;
-use wasmtime_wasi_http::{
-    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
-};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 use wasmtime_wizer::Wizer;
 
-use limits::{
-    UNIT_ASYNC_HANDLES, UNIT_BODY_CHUNK, UNIT_CALL_BYTES, UNIT_FIELD_BYTES, UNIT_HANDLES,
-    UnitLimits,
-};
+use calls::CallHooks;
+pub use calls::{Caller, Outbound, OutboundRefusal, OutboundReply};
+use limits::{UNIT_ASYNC_HANDLES, UNIT_CALL_BYTES, UNIT_FIELD_BYTES, UNIT_HANDLES, UnitLimits};
 use snapshot::rewritable;
 pub use snapshot::{CaptureError, RestoreError, Snapshot, SnapshotError};
 
@@ -137,6 +142,9 @@ pub enum UnitError {
     /// No turn freed up within [`ADMIT_LIMIT`].
     #[error("no turn freed up in time")]
     Busy,
+    /// No turn was free for a request that may not wait for one ([`Queue::OnlyWhileFrozen`]).
+    #[error("no turn is free")]
+    Full,
     /// The guest answered with a `wasi:http` error instead of a response.
     #[error("the unit answered with an error: {0}")]
     Failed(String),
@@ -155,6 +163,18 @@ pub enum UnitKind {
     Stateless,
     /// A WASI 0.3 component: one instance that lives across requests and serves several at once.
     Stateful,
+}
+
+/// How a request waits for its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Queue {
+    /// For as long as it takes, up to [`ADMIT_LIMIT`]: a request from outside.
+    Wait,
+    /// Only while the unit is frozen for a move, or a capture of it runs; then it takes a free
+    /// turn or fails with [`UnitError::Full`]. For a call from a unit, which holds a turn of its
+    /// own meanwhile: were it to wait for a free turn, requests calling their own app could hold
+    /// every turn waiting for one.
+    OnlyWhileFrozen,
 }
 
 /// Why a stateful unit started a fresh instance.
@@ -244,6 +264,8 @@ pub struct Units {
     /// One permit, which a capture of a stateful unit holds while Wizer runs for it.
     capturing: Arc<Semaphore>,
     ticks: Arc<EpochTicks>,
+    /// Where the calls of units go.
+    outbound: Arc<dyn Outbound>,
     /// Where stateful units report their restarts.
     feed: stateful::Feed,
     /// The receiving end of the first feed, until [`Units::restarts`] takes it.
@@ -271,6 +293,23 @@ struct Loaded {
 }
 
 impl Loaded {
+    /// Waits until the unit is neither frozen nor being captured.
+    async fn thawed(&self) -> Result<(), UnitError> {
+        let (turns, _) = self.kind.turns();
+        // A capture holds the lock while it runs, and a frozen unit gives its turns back when it
+        // resumes; an unloaded one never does, which the caller's wait for `gone` ends.
+        while self.frozen.lock().await.is_some() {
+            drop(
+                turns
+                    .acquire()
+                    .await
+                    .map_err(|error| UnitError::Host(error.to_string()))?,
+            );
+        }
+
+        Ok(())
+    }
+
     /// What a capture waits for, until `deadline` or until the unit is unloaded or replaced.
     async fn within<F: Future>(
         &self,
@@ -339,12 +378,13 @@ enum TurnKind {
 
 impl Units {
     /// Builds the engine and starts the thread that bumps its epoch every 100 ms. The thread stops
-    /// once the units are dropped and the last request's guest has stopped.
+    /// once the units are dropped and the last request's guest has stopped. Every call a unit
+    /// makes goes to `outbound`.
     ///
     /// # Errors
     ///
     /// Returns [`UnitError::Host`] if Wasmtime cannot be configured or the thread cannot start.
-    pub fn start() -> Result<Units, UnitError> {
+    pub fn start(outbound: Arc<dyn Outbound>) -> Result<Units, UnitError> {
         // Async calls are always available in this Wasmtime; epoch interruption lets a running
         // guest yield on every tick.
         let mut config = Config::new();
@@ -388,6 +428,7 @@ impl Units {
             places: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
             capturing: Arc::new(Semaphore::new(1)),
             ticks,
+            outbound,
             feed: Arc::new(Mutex::new(sender)),
             unclaimed: Mutex::new(Some(receiver)),
         })
@@ -447,6 +488,7 @@ impl Units {
                 let unit = stateless::Unit {
                     engine: self.engine.clone(),
                     ticks: Arc::clone(&self.ticks),
+                    outbound: Arc::clone(&self.outbound),
                     pre,
                     turns: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
                     line: Arc::new(Semaphore::new(UNIT_CONCURRENCY)),
@@ -459,13 +501,11 @@ impl Units {
                 // A restored unit compiles the deployed component only when it restarts.
                 let fresh = (!restoring).then(|| Arc::clone(&build));
                 let unit = Arc::new(stateful::Unit::new(
+                    self,
                     id,
-                    self.linker.clone(),
-                    Arc::clone(&self.ticks),
                     deployed,
                     fresh,
                     Arc::clone(&gone),
-                    Arc::clone(&self.feed),
                 ));
                 let started = unit.instantiate(&build).await?;
                 (Kind::Stateful(unit), Some(started))
@@ -545,22 +585,32 @@ impl Units {
             .is_some_and(|loaded| loaded.digest == *digest)
     }
 
-    /// Waits for a turn at the unit loaded under `app`. Hand the request to the turn with
-    /// [`Turn::handle`]; its deadline counts from now.
+    /// Waits for a turn at the unit loaded under `app`, as `queue` says. Hand the request to the
+    /// turn with [`Turn::handle`]; its deadline counts from now. A stateless unit's turn comes
+    /// with one of the machine's places for such units.
     ///
     /// # Errors
     ///
     /// Returns [`UnitError::NotLoaded`] if nothing is loaded under `app`, [`UnitError::Busy`] if
-    /// no turn comes within [`ADMIT_LIMIT`], [`UnitError::Gone`] if the unit is unloaded or
-    /// replaced while the request waits, [`UnitError::InvalidComponent`] if a stateful unit could
-    /// not start again after a restart, and [`UnitError::Host`] if the unit host failed.
-    pub async fn admit(&self, app: &str) -> Result<Turn, UnitError> {
+    /// no turn comes within [`ADMIT_LIMIT`], [`UnitError::Full`] if `queue` is
+    /// [`Queue::OnlyWhileFrozen`] and no turn is free once the unit is not frozen,
+    /// [`UnitError::Gone`] if the unit is unloaded or replaced while the request waits,
+    /// [`UnitError::InvalidComponent`] if a stateful unit could not start again after a restart,
+    /// and [`UnitError::Host`] if the unit host failed.
+    pub async fn admit(&self, app: &str, queue: Queue) -> Result<Turn, UnitError> {
         let loaded = self.find(app).ok_or(UnitError::NotLoaded)?;
 
         let waiting = async {
+            if queue == Queue::OnlyWhileFrozen {
+                loaded.thawed().await?;
+            }
+
             match &loaded.kind {
-                Kind::Stateless(unit) => unit.admit(&self.places).await.map(TurnKind::Stateless),
-                Kind::Stateful(unit) => unit.admit().await.map(TurnKind::Stateful),
+                Kind::Stateless(unit) => unit
+                    .admit(app, &self.places, queue)
+                    .await
+                    .map(TurnKind::Stateless),
+                Kind::Stateful(unit) => unit.admit(app, queue).await.map(TurnKind::Stateful),
             }
         };
 
@@ -611,7 +661,9 @@ impl Drop for Units {
 
 impl Turn {
     /// Hands `request` to the unit. Returns once the guest has produced status and headers; the
-    /// body follows as the guest writes it. The request has [`UNIT_DEADLINE`] from the turn.
+    /// body follows as the guest writes it. The request has [`UNIT_DEADLINE`] from the turn. Its
+    /// `x-big-iron-hops` header says how many calls deep it is, 0 without one; the calls it makes
+    /// are one deeper.
     ///
     /// # Errors
     ///
@@ -620,7 +672,8 @@ impl Turn {
     /// crashes it or it runs out of memory), [`UnitError::Restarted`] if a stateful unit is
     /// restarted because a request was stuck, [`UnitError::Failed`] or [`UnitError::Abandoned`]
     /// if it answers with an error or not at all, [`UnitError::InvalidRequest`] if the request
-    /// names no host, and [`UnitError::Host`] if the store cannot be set up.
+    /// names no host or its hops are not a number, and [`UnitError::Host`] if the store cannot be
+    /// set up.
     pub async fn handle<B>(
         self,
         request: hyper::Request<B>,
@@ -629,9 +682,10 @@ impl Turn {
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn Error + Send + Sync>>,
     {
+        let hops = calls::hops(request.headers())?;
         match self.kind {
-            TurnKind::Stateless(turn) => turn.handle(request).await,
-            TurnKind::Stateful(turn) => turn.handle(request).await,
+            TurnKind::Stateless(turn) => turn.handle(request, hops).await,
+            TurnKind::Stateful(turn) => turn.handle(request, hops).await,
         }
     }
 }
@@ -715,9 +769,15 @@ fn compile(
 }
 
 /// A store for one instance with no files, environment, arguments or network, capped at
-/// `memory_cap` bytes of linear memory and at what [`limits`] lets the host hold for it. On every epoch tick its guest yields to the async runtime
-/// and then carries on.
-fn new_store(engine: &Engine, ticks: &Arc<EpochTicks>, memory_cap: usize) -> Store<UnitState> {
+/// `memory_cap` bytes of linear memory and at what [`limits`] lets the host hold for it, whose
+/// outbound requests are calls that `hooks` hands on. On every epoch tick its guest yields to the
+/// async runtime and then carries on.
+fn new_store(
+    engine: &Engine,
+    ticks: &Arc<EpochTicks>,
+    memory_cap: usize,
+    hooks: CallHooks,
+) -> Store<UnitState> {
     let mut table = ResourceTable::new();
     table.set_max_capacity(UNIT_HANDLES);
     let mut http = WasiHttpCtx::new();
@@ -728,7 +788,7 @@ fn new_store(engine: &Engine, ticks: &Arc<EpochTicks>, memory_cap: usize) -> Sto
             table,
             wasi: WasiCtx::builder().build(),
             http,
-            hooks: NoOutbound,
+            hooks,
             limits: UnitLimits::new(memory_cap),
             _ticks: Arc::clone(ticks),
         },
@@ -765,13 +825,13 @@ fn request_body_error(error: impl Into<Box<dyn Error + Send + Sync>>) -> wasmtim
     }
 }
 
-/// One store's data: WASI with no files, environment, arguments or network, and `wasi:http` with
-/// outbound requests refused.
+/// One store's data: WASI with no files, environment, arguments or network, and `wasi:http` whose
+/// outbound requests are calls.
 struct UnitState {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
-    hooks: NoOutbound,
+    hooks: CallHooks,
     limits: UnitLimits,
     _ticks: Arc<EpochTicks>,
 }
@@ -792,29 +852,5 @@ impl WasiHttpView for UnitState {
             table: &mut self.table,
             hooks: &mut self.hooks,
         }
-    }
-}
-
-type Completion = Box<dyn Future<Output = Result<(), wasmtime_wasi_http::Error>> + Send>;
-type Sent = Box<
-    dyn Future<Output = Result<(hyper::Response<WasiBody>, Completion), wasmtime_wasi_http::Error>>
-        + Send,
->;
-
-/// Refuses every outbound request: a unit cannot call out.
-struct NoOutbound;
-
-impl WasiHttpHooks for NoOutbound {
-    fn send_request(
-        &mut self,
-        _request: hyper::Request<WasiBody>,
-        _options: Option<RequestOptions>,
-        _done: Completion,
-    ) -> Sent {
-        Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
-    }
-
-    fn p2_outgoing_body_chunk_size(&mut self) -> usize {
-        UNIT_BODY_CHUNK
     }
 }

@@ -1,9 +1,10 @@
 //! A WASI 0.2 unit: every request gets a fresh store and instance, so no state survives between
 //! requests. A request is held to [`UNIT_DEADLINE`] from its turn and to [`UNIT_MEMORY`] bytes.
+//! Its store is its own, so the calls its guest makes are the request's, and go with the store.
 
 use std::error::Error;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -18,15 +19,18 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
+use crate::calls::{CallHooks, Origin};
+use crate::limits::UNIT_CALLS;
 use crate::{
-    EpochTicks, UNIT_DEADLINE, UNIT_MEMORY, UnitBody, UnitError, UnitState, new_store,
-    request_body_error,
+    Caller, EpochTicks, Outbound, Queue, UNIT_DEADLINE, UNIT_MEMORY, UnitBody, UnitError,
+    UnitState, new_store, request_body_error,
 };
 
 /// A compiled WASI 0.2 component, prepared once so that each request only instantiates it.
 pub(crate) struct Unit {
     pub(crate) engine: Engine,
     pub(crate) ticks: Arc<EpochTicks>,
+    pub(crate) outbound: Arc<dyn Outbound>,
     pub(crate) pre: ProxyPre<UnitState>,
     /// [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) turns, which capturing the unit takes all of
     /// to freeze it.
@@ -41,22 +45,54 @@ pub(crate) struct Unit {
 /// [`UNIT_CONCURRENCY`](crate::UNIT_CONCURRENCY) places, taken together.
 pub(crate) struct Turn {
     unit: Arc<Unit>,
+    /// The app the unit is installed under, whose calls the request's are.
+    app: String,
     held: Held,
     /// When the turn came; the deadline counts from here.
     started: Instant,
 }
 
 impl Unit {
-    /// Waits for a turn at the unit and one of the machine's `places`, and gives both, with
-    /// [`UNIT_DEADLINE`] counting from now.
+    /// Gives a turn at the unit and one of the machine's `places`, with [`UNIT_DEADLINE`]
+    /// counting from now. With [`Queue::Wait`] it waits for both; with
+    /// [`Queue::OnlyWhileFrozen`], which [`Units::admit`](crate::Units::admit) gives once the unit
+    /// is not frozen, it fails with [`UnitError::Full`] when either is taken.
     ///
     /// A request never waits for one of the two while it holds the other: a capture does not find
     /// a turn taken by a request that has started nothing, and a frozen unit's requests leave the
     /// places to other units.
     pub(crate) async fn admit(
         self: &Arc<Self>,
+        app: &str,
         places: &Arc<Semaphore>,
+        queue: Queue,
     ) -> Result<Turn, UnitError> {
+        let held = match queue {
+            Queue::Wait => self.wait_for_turn(places).await?,
+            Queue::OnlyWhileFrozen => {
+                let free = |semaphore: &Arc<Semaphore>| {
+                    Arc::clone(semaphore)
+                        .try_acquire_owned()
+                        .map_err(|_| UnitError::Full)
+                };
+                Held {
+                    _line: free(&self.line)?,
+                    _place: free(places)?,
+                    _turn: free(&self.turns)?,
+                }
+            }
+        };
+
+        Ok(Turn {
+            unit: Arc::clone(self),
+            app: app.to_owned(),
+            held,
+            started: Instant::now(),
+        })
+    }
+
+    /// Waits for a place in the unit's line, then for a place and a turn together.
+    async fn wait_for_turn(&self, places: &Arc<Semaphore>) -> Result<Held, UnitError> {
         // The semaphores are never closed, so the only way not to get a permit is to wait for one.
         let closed = |error: AcquireError| UnitError::Host(error.to_string());
         let line = Arc::clone(&self.line)
@@ -75,24 +111,22 @@ impl Unit {
             drop(self.turns.acquire().await.map_err(closed)?);
         };
 
-        Ok(Turn {
-            unit: Arc::clone(self),
-            held: Held {
-                _line: line,
-                _turn: turn,
-                _place: place,
-            },
-            started: Instant::now(),
+        Ok(Held {
+            _line: line,
+            _turn: turn,
+            _place: place,
         })
     }
 }
 
 impl Turn {
     /// Hands `request` to a fresh instance of the component. Returns once the guest has produced
-    /// status and headers; the body follows as the guest writes it.
+    /// status and headers; the body follows as the guest writes it. The request is `hops` calls
+    /// deep.
     pub(crate) async fn handle<B>(
         self,
         request: hyper::Request<B>,
+        hops: u32,
     ) -> Result<hyper::Response<UnitBody>, UnitError>
     where
         B: Body<Data = Bytes> + Send + 'static,
@@ -100,7 +134,17 @@ impl Turn {
     {
         let deadline = self.started + UNIT_DEADLINE;
         let unit = self.unit;
-        let mut store = new_store(&unit.engine, &unit.ticks, UNIT_MEMORY);
+        let caller = Caller {
+            app: self.app,
+            hops: hops.saturating_add(1),
+            deadline,
+        };
+        let hooks = CallHooks {
+            outbound: Arc::clone(&unit.outbound),
+            running: Arc::new(Mutex::new(Some(Origin::new(caller)))),
+            open: Arc::new(Semaphore::new(UNIT_CALLS)),
+        };
+        let mut store = new_store(&unit.engine, &unit.ticks, UNIT_MEMORY, hooks);
 
         let request = request.map(|body| body.map_err(request_body_error));
         let incoming = store
