@@ -362,9 +362,9 @@ fn move_text(line: &AppStatusLine) -> String {
     match last.end {
         MoveEnd::Completed { frozen_millis } => {
             format!(
-                "moved to {} (frozen {:.1} s)",
+                "moved to {} (frozen {})",
                 last.to,
-                f64::from(frozen_millis) / 1000.0
+                app_move::frozen_time(frozen_millis)
             )
         }
 

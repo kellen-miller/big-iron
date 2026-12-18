@@ -298,14 +298,7 @@ async fn target_answers<T>(
         tracing::warn!(step, %error, "the target refused the move or cannot be reached");
         match error.code {
             ErrorCode::DeadlineExceeded => MoveFailure::TimedOut,
-            ErrorCode::FailedPrecondition
-                if error
-                    .message
-                    .is_some_and(|message| message.starts_with(CANNOT_RUN)) =>
-            {
-                MoveFailure::NotMovable
-            }
-
+            CANNOT_RUN => MoveFailure::NotMovable,
             _ => MoveFailure::TargetFailed,
         }
     })
@@ -315,7 +308,13 @@ async fn target_answers<T>(
 mod tests {
     use std::future::{pending, ready};
 
+    use big_iron_identity::{Authority, Identity, PendingIdentity, Role};
+
     use super::*;
+    use crate::ingress::Calls;
+    use crate::transport::{BoundListener, RouteTable, Services};
+    use crate::two_machines::{NOW, OTHER, THIS, app, apply, placed_on};
+    use crate::unit_service::{Handover, METHODS};
 
     /// A way a call to the target can end, and what the source then reports of the move.
     struct Ending {
@@ -340,8 +339,13 @@ mod tests {
                 reported: MoveFailure::TimedOut,
             },
             Ending {
-                answer: ConnectError::failed_precondition(format!("{CANNOT_RUN} web: no")),
+                answer: ConnectError::new(CANNOT_RUN, "web: no"),
                 reported: MoveFailure::NotMovable,
+            },
+            // The words of the message do not matter: only the status does.
+            Ending {
+                answer: ConnectError::failed_precondition("this machine cannot run web: no"),
+                reported: MoveFailure::TargetFailed,
             },
             Ending {
                 answer: ConnectError::failed_precondition("the state does not show move 1"),
@@ -359,5 +363,74 @@ mod tests {
 
             assert_eq!(ended, Err(reported));
         }
+    }
+
+    /// The identity of `node`, issued by `authority`.
+    fn machine_identity(authority: &Authority, node: NodeId) -> Identity {
+        let pending = PendingIdentity::generate().expect("a key");
+        let role = Role::Machine { node };
+        let issued = authority
+            .issue(&pending.public_key(), &role)
+            .expect("issued");
+        let certificate = authority.certificate().clone();
+        let fingerprint = certificate.fingerprint();
+        pending
+            .complete(issued, certificate, &fingerprint)
+            .expect("an identity")
+    }
+
+    /// A `Prepare` goes from the machine the app is on to the target over real TLS, as the source
+    /// sends it, and the move ends by the status the target answers with: `NotMovable` for a
+    /// component that cannot be loaded there, whatever the words of the refusal, and not for a
+    /// `Prepare` of a move the target's state does not show.
+    #[tokio::test]
+    async fn a_prepare_the_target_cannot_run_ends_the_move_not_movable_and_no_other_does() {
+        let authority = Authority::create().expect("an authority");
+        let mut state = placed_on(OTHER, b"not a component");
+        let begin = MoveCommand::Begin {
+            id: 1,
+            app: app(),
+            to: THIS,
+            now: NOW,
+        };
+        apply(&mut state, &Command::Move(begin));
+        let (_published, states) = tokio::sync::watch::channel(Arc::new(state));
+        let units = Arc::new(Units::start(Arc::new(Calls::default())).expect("units"));
+        let (local, _reconciler) = Local::new(THIS, Arc::clone(&units), states.clone());
+        let handover = Arc::new(Handover::new(THIS, units, states, local));
+        let services = Services::new().add(handover, &METHODS);
+        let table = RouteTable {
+            routes: Vec::new(),
+            services,
+        };
+        let listener = BoundListener::bind("127.0.0.1:0".parse().expect("an address"))
+            .await
+            .expect("bound");
+        let target = Peer {
+            node: THIS,
+            address: listener.address(),
+        };
+        let serving = listener
+            .serve(&machine_identity(&authority, THIS), table)
+            .expect("serving");
+        let peers = Peers::new(&machine_identity(&authority, OTHER)).expect("peers");
+        let unit = peers.unit(&target);
+
+        // A move the target's state shows, of a component it cannot load; and a move it does not.
+        for (move_id, reported) in [(1, MoveFailure::NotMovable), (0, MoveFailure::TargetFailed)] {
+            let prepare = proto::PrepareRequest {
+                app: app().to_string(),
+                move_id,
+                ..Default::default()
+            };
+            let call = unit
+                .prepare_with_options(prepare, call_options(PREPARE_LIMIT, DEFAULT_MESSAGE_LIMIT));
+
+            let ended = target_answers("prepare", PREPARE_LIMIT, call).await;
+
+            assert_eq!(ended.map(|_| ()), Err(reported), "move {move_id}");
+        }
+
+        serving.stop().await;
     }
 }

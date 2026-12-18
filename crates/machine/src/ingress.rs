@@ -11,7 +11,10 @@
 //! sender waits for its state to catch up; one that is ahead routes by what it knows. Every
 //! machine routes by a state at least as new as the last one's, so a request cannot circle, and
 //! it is passed on at most [`MAX_FORWARDS`] times. Clients cannot send these headers: they are
-//! removed from every request that arrives on an app's port.
+//! removed from every request that arrives on an app's port. A request whose headers could not be
+//! passed on, counted as the connection between machines counts them (see
+//! [`fit_between_machines`]), is refused with 431 on the app's port wherever its unit is, so what
+//! an app accepts does not depend on the machine its unit is on.
 //!
 //! A machine that has lost contact with the mainframe ([`Consensus::connected`]) answers every app
 //! request, on an app's port or on `/unit/`, with 503, and runs and passes on nothing: what it
@@ -64,7 +67,8 @@ pub(crate) use calls::Calls;
 use crate::consensus::Consensus;
 use crate::local::{Local, Readiness, Serving, placed_under};
 use crate::transport::{
-    Access, BodyError, Peer, Peers, ResponseBody, Route, full_body, strip_hop_by_hop,
+    Access, BodyError, Peer, Peers, ResponseBody, Route, fit_between_machines, full_body,
+    strip_hop_by_hop,
 };
 
 /// The route other machines pass app requests to: `/unit/<app>/<original path and query>`.
@@ -718,7 +722,16 @@ async fn serve_app(ingress: Arc<Ingress>, app: AppName, listener: TcpListener) {
                         let app = app.clone();
                         async move {
                             remove_internal(request.headers_mut());
-                            Ok::<_, Infallible>(ingress.answer(&app, Hop::arrived(), request).await)
+                            // The same refusal wherever the unit is, and not only where the
+                            // request would have to cross to another machine.
+                            if !fit_between_machines(request.headers()) {
+                                return Ok::<_, Infallible>(plain(
+                                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                                    "the request's headers are too large\n",
+                                ));
+                            }
+
+                            Ok(ingress.answer(&app, Hop::arrived(), request).await)
                         }
                     });
                     connections.spawn(async move {

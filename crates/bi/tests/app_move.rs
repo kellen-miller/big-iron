@@ -123,10 +123,15 @@ async fn the_command_moves_the_counter_and_says_so() -> TestResult {
     let output = move_command(&counting, counting.app, &target).await?;
     let (stdout, stderr) = printed(&output);
     assert!(output.status.success(), "{stdout}{stderr}");
+    // A freeze under a second is said in milliseconds, and one from a second on in seconds.
+    let said = stdout.trim_end().strip_prefix(&format!(
+        "moved counter to {target} with its state (frozen "
+    ));
+    let frozen = said.and_then(|said| said.strip_suffix(')'));
+    let (number, unit) = frozen.and_then(|frozen| frozen.split_once(' ')).unzip();
     assert!(
-        stdout.starts_with(&format!(
-            "moved counter to {target} with its state (frozen "
-        )) && stdout.trim_end().ends_with(" s)"),
+        matches!(unit, Some("ms" | "s"))
+            && number.is_some_and(|number| number.parse::<f64>().is_ok()),
         "{stdout:?}"
     );
 
