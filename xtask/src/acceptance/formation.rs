@@ -55,12 +55,20 @@ struct Joined {
     node: u64,
 }
 
+/// The fourth machine, planned with the others but started only when [`join_spare`] joins it.
+pub(super) struct Spare {
+    spec: VmSpec,
+    endpoint: SocketAddr,
+    app_endpoint: AppEndpoint,
+}
+
 /// Steps 1 to 7: builds everything, starts the machines, forms the mainframe and checks it.
+/// Returns it with the fourth machine, not yet started.
 pub(super) fn form_mainframe(
     root: &Path,
     run_dir: &Path,
     progress: &mut Progress,
-) -> Result<Formed> {
+) -> Result<(Formed, Spare)> {
     let built = build(root, run_dir, progress)?;
     let operator_setting = init_operator(&built.bi, progress)?;
     let planned = start_hub_and_plan(&built, run_dir, progress)?;
@@ -83,7 +91,7 @@ pub(super) fn form_mainframe(
     ])?;
 
     // 6. Each other machine joins, one at a time.
-    for (spec, endpoint) in specs {
+    for (spec, endpoint) in specs.by_ref().take(MACHINES - 1) {
         let first_joiner = machines.len() == 1;
         let joined = join(
             &built.bi,
@@ -97,21 +105,68 @@ pub(super) fn form_mainframe(
         nodes.push(joined.node);
     }
 
+    let (spare_spec, spare_endpoint) = specs.next().context("there is no fourth machine")?;
+    let mut app_endpoints = planned.app_endpoints;
+    let spare = Spare {
+        spec: spare_spec,
+        endpoint: spare_endpoint,
+        app_endpoint: app_endpoints.pop().context("there is no fourth machine")?,
+    };
+
     let (voters, arches) = check_final_status(&built, &endpoints, &mut nodes, progress)?;
     println!(
         "acceptance: {MACHINES} machines booted ({})",
         arches.join(", ")
     );
     println!("acceptance: mainframe formed, {} voters", voters.len());
-    Ok(Formed {
+    let formed = Formed {
         bi: built.bi,
         machines,
         hub: planned.hub,
         endpoints,
-        app_endpoints: planned.app_endpoints,
+        app_endpoints,
         voters,
         emulated: planned.emulated,
-    })
+    };
+    Ok((formed, spare))
+}
+
+/// Step 14: boots the fourth machine of the host's CPU type and joins and commissions it as the
+/// others were, then waits until the status shows four machines up. It does not vote: a machine
+/// joins as a voter only to replace one.
+pub(super) fn join_spare(formed: &mut Formed, spare: Spare, progress: &mut Progress) -> Result<()> {
+    let joined = join(
+        &formed.bi,
+        spare.spec,
+        spare.endpoint,
+        &mut formed.endpoints,
+        false,
+        progress,
+    )?;
+    formed.machines.push(joined.machine);
+    formed.app_endpoints.push(spare.app_endpoint);
+
+    progress.step("14. wait for four machines up");
+    let status = formed.bi.poll_status(
+        &formed.endpoints,
+        "four machines up",
+        Instant::now(),
+        JOIN_LIMIT,
+        |status| {
+            status.machines.len() == MACHINES + 1
+                && status.machines.iter().all(|line| line.status == "Up")
+        },
+    )?;
+    if status.voters != formed.voters {
+        bail!(
+            "with the fourth machine up the voters are {:?}, not {:?}",
+            status.voters,
+            formed.voters
+        );
+    }
+
+    println!("acceptance: {} machines up", MACHINES + 1);
+    Ok(())
 }
 
 /// Step 1: images for both CPU types, and `bi` for the host.
@@ -171,7 +226,7 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
     progress.step("3. start the hub and choose the machines");
     let hub = Hub::start(&env::temp_dir().join(format!("big-iron-hub-{}.sock", process::id())))?;
     println!("acceptance: hub listening on {}", hub.socket().display());
-    let listeners = (0..MACHINES * 4)
+    let listeners = (0..(MACHINES + 1) * 4)
         .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
         .collect::<io::Result<Vec<_>>>()
         .context("cannot find free local ports")?;
@@ -190,6 +245,7 @@ fn start_hub_and_plan(built: &Built, run_dir: &Path, progress: &mut Progress) ->
         (built.host_arch, &built.host_image),
         (built.host_arch, &built.host_image),
         (built.other_arch, &built.other_image),
+        (built.host_arch, &built.host_image),
     ]
     .into_iter()
     .enumerate()

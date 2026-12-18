@@ -49,7 +49,11 @@ this (which machine gets the app, and the time, vary):
     acceptance: app front placed on machine-2
     acceptance: front on machine-2 called counter on machine-3: counter=101
     acceptance: a call outside the mainframe was refused
-    acceptance: counter answered 102 on machine-2 before the kill
+    acceptance: 4 machines up
+    acceptance: decommissioned machine-3; counter moved to machine-4 with its state: counter=102
+    acceptance: front on machine-1 called counter: counter=103
+    acceptance: voters are machine-1, machine-2, machine-4
+    acceptance: counter answered 104 on machine-2 before the kill
     acceptance: killed machine-2
     acceptance: app hello placed on machine-1
     acceptance: counter restarted from 1 after its machine was killed
@@ -91,6 +95,14 @@ the call itself takes.
 One of the machines is emulated on any host, which makes the move toward or
 from it the slow one.
 
+Then a fourth machine of the host's CPU type joins and is commissioned like the
+others; it does not vote. The run decommissions the machine that runs the
+counter with `bi machine decommission`, which must print that the counter moved
+to another machine with its state and that the machine is down. The counter
+then answers the next count from its new machine, `front` answers with the one
+after, and the run waits until the voters are the three machines that remain.
+Those three are what the fail-over below starts from.
+
 Before the run kills a machine, it has the counter count once more on that
 machine, so the restart from 1 shows that the kill erased a count that was
 there.
@@ -99,7 +111,7 @@ Each run has its own directory, `target/acceptance/<time>/`. Machine
 consoles and every `bi` command with its output are in `logs/`; the
 operator file, which holds the operator's private key, is in `private/`.
 
-`cargo xtask acceptance --keep` keeps the two survivors running after a pass.
+`cargo xtask acceptance --keep` keeps the two survivors of the kill running after a pass.
 It prints their forwarded addresses, the operator file and a `bi` status
 command to paste, then waits for Ctrl-C and stops everything.
 
