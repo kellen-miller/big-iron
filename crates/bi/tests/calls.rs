@@ -43,6 +43,9 @@ const SETTLES_WITHIN: Duration = Duration::from_secs(90);
 const PROMPT: Duration = Duration::from_secs(5);
 /// As many requests as a stateful unit has turns.
 const TURNS: usize = 16;
+/// How many times a test sends requests that call their own app before it gives up on one of
+/// them finding every turn taken.
+const WAVES: usize = 5;
 
 /// Three machines and apps deployed on them, each on a port of its own.
 struct Apps {
@@ -209,6 +212,42 @@ async fn all_at_once(
     Ok(replies)
 }
 
+/// Sends twice as many requests for `path` to `entrance` as a stateful unit has turns, all at
+/// once, each of which calls its own app, and again until one of them finds every turn taken: its
+/// call is answered `busy`. Every request must be answered with 200 and `answered` or `busy`,
+/// without being asked to retry, and every wave within [`PROMPT`].
+///
+/// How many requests overlap depends on how soon the machine reads them, so a wave on a late
+/// machine may find a turn for every call; then another is sent, up to [`WAVES`].
+async fn every_turn_taken(
+    entrance: SocketAddr,
+    path: &'static str,
+    answered: &str,
+    busy: &str,
+) -> TestResult {
+    let mut replies = Vec::new();
+    for _ in 0..WAVES {
+        let asked = Instant::now();
+        replies = all_at_once(entrance, path, 2 * TURNS).await?;
+        let took = asked.elapsed();
+        assert!(took < PROMPT, "the requests were answered after {took:?}");
+        let unexpected = replies.iter().find(|reply| {
+            reply.status != StatusCode::OK
+                || reply.retry_after
+                || (reply.body != answered && reply.body != busy)
+        });
+        if let Some(reply) = unexpected {
+            return Err(format!("{path} was answered with {reply:?}").into());
+        }
+
+        if replies.iter().any(|reply| reply.body == busy) {
+            return Ok(());
+        }
+    }
+
+    Err(format!("no call from {path} found every turn taken; the last wave: {replies:?}").into())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn front_calls_counter_on_another_machine_by_name() -> TestResult {
     let (apps, third) = front_and_counter("calls-by-name").await?;
@@ -258,23 +297,7 @@ async fn requests_that_call_their_own_app_are_all_answered_when_every_turn_is_ta
 {
     let (apps, third) = front_and_counter("calls-own-app").await?;
     let entrance = apps.entrance("front", &third)?;
-
-    let asked = Instant::now();
-    let replies = all_at_once(entrance, "/self", TURNS).await?;
-    let took = asked.elapsed();
-    let mut busy = 0;
-    for reply in &replies {
-        assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
-        assert!(!reply.retry_after, "{reply:?}");
-        match reply.body.as_str() {
-            "status=200\n" => {}
-            "status=503\n" => busy += 1,
-            _ => return Err(format!("front answered /self with {reply:?}").into()),
-        }
-    }
-
-    assert!(busy > 0, "every call found a free turn: {replies:?}");
-    assert!(took < PROMPT, "the requests were answered after {took:?}");
+    every_turn_taken(entrance, "/self", "status=200\n", "status=503\n").await?;
     assert_eq!(count(&get(entrance, "/").await?)?, 1);
 
     // Each request is as deep as its own calls make it: a chain of calls beside it does not make
@@ -296,22 +319,13 @@ async fn a_stateless_app_that_calls_itself_is_answered_when_every_place_is_taken
     ];
     let apps = Apps::deploy(formation, [Ipv4Addr::LOCALHOST; 3], apps).await?;
     let entrance = apps.entrance("misbehave", MACHINES[0])?;
-
-    let asked = Instant::now();
-    let replies = all_at_once(entrance, "/call/misbehave.internal/slow", TURNS).await?;
-    let took = asked.elapsed();
-    let mut busy = 0;
-    for reply in &replies {
-        assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
-        match reply.body.as_str() {
-            "status=200 slow\n" => {}
-            "status=503 app is busy\n" => busy += 1,
-            _ => return Err(format!("misbehave answered with {reply:?}").into()),
-        }
-    }
-
-    assert!(busy > 0, "every call found a free place: {replies:?}");
-    assert!(took < PROMPT, "the requests were answered after {took:?}");
+    every_turn_taken(
+        entrance,
+        "/call/misbehave.internal/slow",
+        "status=200 slow\n",
+        "status=503 app is busy\n",
+    )
+    .await?;
     assert_eq!(get(entrance, "/").await?.body, MISBEHAVE);
 
     // A stateless app is called like any other, and a name nothing is deployed as is refused.
