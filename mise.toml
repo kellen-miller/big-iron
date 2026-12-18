@@ -1,0 +1,5 @@
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+java = "temurin-21.0.13.1+2.0.LTS"
