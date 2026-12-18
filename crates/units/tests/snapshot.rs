@@ -498,7 +498,8 @@ async fn a_unit_that_cannot_start_again_fails_a_capture_waiting_for_it_and_later
     let unit = restored(&units, STATEFUL, &snapshot, &component(HELLO)).await;
     units.resume(unit).await.unwrap();
 
-    // The capture waits for the request, which traps the instance; the restart then fails.
+    // The capture waits for the request, which traps the instance; the restart then compiles the
+    // deployed component and fails, which answers the capture.
     let trapping = tokio::spawn({
         let units = Arc::clone(&units);
         async move {
@@ -508,8 +509,13 @@ async fn a_unit_that_cannot_start_again_fails_a_capture_waiting_for_it_and_later
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
+    let capturing = Instant::now();
     let waiting = units.capture(unit, PATIENCE).await;
-    assert!(matches!(waiting, Err(CaptureError::Host(_))), "{waiting:?}");
+    let waited = capturing.elapsed();
+    assert!(
+        matches!(waiting, Err(CaptureError::Host(_))),
+        "{waiting:?} after {waited:?}"
+    );
     assert!(matches!(
         trapping.await.unwrap(),
         Err(UnitError::Trapped(_))

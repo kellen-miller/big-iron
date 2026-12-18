@@ -18,6 +18,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # specs/check gives the same answer for the same files (the tools jar and Java are pinned in
+      # specs/check and mise.toml), so a pass is remembered under a key made from everything it
+      # reads. The cache holds one marker file, written only after the check passes. This action
+      # saves in its post step, which runs only when every step before it succeeded, so a failed
+      # check cannot leave a marker. A key is never overwritten, so a marker is only ever the
+      # result of a pass. There are no restore keys: a marker for other files means nothing.
+      # The job itself always runs and passes, because its name may be a required check.
+      - name: Look for a passed check of these files
+        id: passed
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/model-check
+          key: model-check-${{ hashFiles('specs/**', 'mise.toml', '.github/workflows/tla.yaml') }}
+      - name: Skip the model check
+        if: steps.passed.outputs.cache-hit == 'true'
+        run: echo "TLC model checking skipped, because specs/, mise.toml and tla.yaml are unchanged since a run that passed"
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        if: steps.passed.outputs.cache-hit != 'true'
       - name: Check every specification
-        run: specs/check
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: |
+          echo "TLC model checking running, because specs/, mise.toml or tla.yaml changed or no passing run is cached"
+          specs/check
+          # Reached only when specs/check passed. target/ is ignored by git.
+          mkdir -p target/model-check
+          echo passed > target/model-check/passed

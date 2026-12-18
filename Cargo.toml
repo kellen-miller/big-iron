@@ -126,5 +126,10 @@ rc_mutex = "warn"
 wildcard_imports = "warn"
 unused_async = "warn"
 
+# The tests run Wasmtime's compiler and the cryptography from dependencies, which take several
+# times longer unoptimized. This optimizes every dependency, not the workspace's own crates.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 strip = true

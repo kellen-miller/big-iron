@@ -11,8 +11,12 @@ use crate::guests::{component, get, install, send, start_units, text};
 pub(crate) const STATEFUL: &str = "stateful";
 /// A guest like [`STATEFUL`] whose memory declares a 16 MiB maximum.
 pub(crate) const BOUNDED: &str = "bounded";
-/// How long the tests let a capture wait.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+/// How long the tests let a capture wait when they expect it to be answered, not given up as
+/// busy. A capture returns as soon as it is answered, so this costs a passing run nothing; it only
+/// tells a capture left waiting for good from a slow machine, which runs the tests of a file at
+/// once and may have to compile a unit's component while a capture waits for its restart, so it
+/// is a minute and not a few seconds.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
 /// Pages the cap of 64 MiB lets a stateful unit's memory grow to.
 pub(crate) const CAP_PAGES: usize = 1024;
 /// Pages the memory of [`BOUNDED`] declares as its largest size.

@@ -34,16 +34,48 @@ jobs:
             sudo udevadm trigger --name-match=kvm
           fi
           ls -l /dev/kvm || echo "no /dev/kvm: guests will be emulated"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Compiled dependencies and the cargo registry, for the workspace (target/debug for xtask and
+      # bi, target/<triple>/release for the two musl builds) and for the three apps, which each
+      # build in their own apps/<name>/target. When Cargo.lock changed, the newest cache of this
+      # job is restored anyway and cargo rebuilds only what differs (it decides by its own
+      # fingerprints), so the restore is safe. Before it saves, the action deletes everything in
+      # those target directories that is not a dependency (the workspace's own crates, incremental
+      # data), so the cache does not grow with every push. That also deletes target/tools and
+      # target/image/cache, so they are cached separately below, and saved before this action's
+      # own save runs at the end of the job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            apps/hello -> target
+            apps/counter -> target
+            apps/front -> target
+          cache-bin: false
+          # The scenario can fail after everything is built: keep what was built.
+          cache-on-failure: true
+      # The pinned zig and cargo-zigbuild, and the downloaded kernels. Nothing here depends on
+      # Cargo.lock, so a lockfile change finds them again. No restore keys: toolchain.rs skips
+      # installing a tool that is already there, so a cache for other versions would be wrong.
+      - name: Restore pinned tools and kernel downloads
+        id: tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
             target/tools
             target/image/cache
-          key: acceptance-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'xtask/src/toolchain.rs') }}
+          key: acceptance-tools-${{ runner.os }}-${{ hashFiles('xtask/src/toolchain.rs', 'xtask/src/image.rs') }}
       - name: Run acceptance
         run: cargo xtask acceptance
+      # Only after a pass, so a partly installed tool is never kept under a key that cannot be
+      # overwritten.
+      - name: Save pinned tools and kernel downloads
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/tools
+            target/image/cache
+          key: ${{ steps.tools.outputs.cache-primary-key }}
       - name: Upload console logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

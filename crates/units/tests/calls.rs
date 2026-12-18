@@ -30,8 +30,10 @@ use guests::{component, get, install, send, start_units, text};
 const STATEFUL: &str = "stateful";
 /// The WASI 0.2 guest, whose store serves one request.
 const MISBEHAVE: &str = "misbehave";
-/// How long the tests let a capture wait, or a request reach its call.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// How long the tests let a capture wait, a request reach its call, or a request be answered.
+/// Each of those ends by itself, at once on an idle machine, so this only tells a wait for good
+/// from a slow machine, which loads the units of many tests at once, and is as long as [`HUNG`].
+const PATIENCE: Duration = HUNG;
 /// How soon a request that has ended, or whose caller has dropped it, gives back its turn and
 /// gives up its calls. Neither happens at once: the guest's task lets go of them, just after.
 const GIVEN_BACK: Duration = Duration::from_secs(1);
