@@ -153,7 +153,7 @@ fn out_of_time(app: &str, id: u64, moving: bool) -> String {
 }
 
 /// Why a move was given up, in plain words.
-fn plain(failure: MoveFailure) -> &'static str {
+pub(crate) fn plain(failure: MoveFailure) -> &'static str {
     match failure {
         MoveFailure::Busy => "it did not become idle in time",
         MoveFailure::HoldsHandles => "it holds resources that cannot be carried",

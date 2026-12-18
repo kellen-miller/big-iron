@@ -1,11 +1,12 @@
-//! The time limit of moves, decided with instants rather than waited for.
+//! The time limit of moves and of drains, decided with instants rather than waited for.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use big_iron_mainframe::{Command, MoveCommand, MoveFailure, State};
+use big_iron_mainframe::{Command, MachineCommand, MoveCommand, MoveFailure, State};
 use tokio::time::Instant;
 
-use super::{MovesSeen, overdue_moves};
+use super::{DrainsSeen, MovesSeen, overdue_drains, overdue_moves};
 use crate::join::unix_now;
 use crate::two_machines::{OTHER, THIS, app, apply, placed_on};
 
@@ -64,4 +65,65 @@ fn a_machine_that_becomes_leader_starts_the_count_again() {
 
     let now = again + Duration::from_secs(121);
     assert!(times_out(&overdue_moves(&state, 2, now, &mut seen)));
+}
+
+/// A state in which the machine [`THIS`] is draining.
+fn draining() -> State {
+    let mut state = placed_on(THIS, b"a component");
+    apply(
+        &mut state,
+        &Command::Machine(MachineCommand::Drain { node: THIS }),
+    );
+    state
+}
+
+#[test]
+fn a_drain_is_timed_from_when_the_leader_saw_it() {
+    let state = draining();
+    let mut seen = DrainsSeen::new();
+    let first = Instant::now();
+    assert!(overdue_drains(&state, 1, first, &mut seen).is_empty());
+
+    let almost = first + Duration::from_secs(119);
+    assert!(overdue_drains(&state, 1, almost, &mut seen).is_empty());
+
+    let late = first + Duration::from_secs(121);
+    assert_eq!(
+        overdue_drains(&state, 1, late, &mut seen),
+        BTreeSet::from([THIS])
+    );
+}
+
+#[test]
+fn a_machine_that_becomes_leader_starts_the_count_of_a_drain_again() {
+    let state = draining();
+    let mut seen = DrainsSeen::new();
+    let first = Instant::now();
+    assert!(overdue_drains(&state, 1, first, &mut seen).is_empty());
+
+    let again = first + Duration::from_secs(121);
+    assert!(overdue_drains(&state, 2, again, &mut seen).is_empty());
+
+    let late = again + Duration::from_secs(121);
+    assert_eq!(
+        overdue_drains(&state, 2, late, &mut seen),
+        BTreeSet::from([THIS])
+    );
+}
+
+#[test]
+fn a_machine_that_is_not_draining_is_never_overdue_and_is_forgotten() {
+    let mut state = draining();
+    let mut seen = DrainsSeen::new();
+    let first = Instant::now();
+    assert!(overdue_drains(&state, 1, first, &mut seen).is_empty());
+    assert_eq!(seen.len(), 1);
+
+    apply(
+        &mut state,
+        &Command::Machine(MachineCommand::MarkDown { node: THIS }),
+    );
+    let late = first + Duration::from_secs(300);
+    assert!(overdue_drains(&state, 1, late, &mut seen).is_empty());
+    assert!(seen.is_empty());
 }

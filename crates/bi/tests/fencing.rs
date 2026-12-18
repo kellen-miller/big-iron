@@ -286,9 +286,16 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8(output.stdout)?,
-        format!("decommissioned {retired}\n")
+    // What the command says of each app of the machine, and that the machine is down: the command
+    // went on asking the other machines once the retired one stopped answering.
+    let printed = String::from_utf8(output.stdout)?;
+    let lines: Vec<&str> = printed.lines().collect();
+    let (report, last) = lines.split_at(lines.len().saturating_sub(1));
+    assert_eq!(last, [format!("{retired} is down")], "{printed}");
+    assert!(
+        matches!(report, [line] if line.starts_with("hello moved to ")
+            || line.starts_with("hello restarted fresh on ")),
+        "{printed}"
     );
 
     let stopped = tokio::time::timeout(MARKED_DOWN_WITHIN, machine.stopped()).await?;
@@ -321,8 +328,8 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
     )
     .await?;
 
-    // A second decommission succeeds, because the first may have been cut off by the machine
-    // stopping itself. A name no machine has is refused with a sentence that says why.
+    // A second decommission succeeds, because the machine is down already. A name no machine has
+    // is refused with a sentence that says why.
     on_others.decommission(&retired).await?;
     let unknown = on_others
         .decommission("nobody")

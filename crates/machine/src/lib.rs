@@ -6,6 +6,7 @@
 pub mod boot;
 pub mod config;
 pub mod consensus;
+mod drain;
 mod ingress;
 mod join;
 mod leader;
