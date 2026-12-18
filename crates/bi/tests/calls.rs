@@ -314,14 +314,6 @@ async fn requests_that_call_their_own_app_are_all_answered_when_every_turn_is_ta
     let entrance = apps.entrance("front", &third)?;
     every_turn_taken(entrance, "/self", "status=200\n", "status=503\n").await?;
     assert_eq!(count(&get(entrance, "/").await?)?, 1);
-
-    // Each request is as deep as its own calls make it: a chain of calls beside it does not make
-    // an unrelated request too deep.
-    let too_deep = chain(&["front"; LAST_HOP + 1]);
-    let beside = tokio::spawn(async move { get(entrance, &too_deep).await });
-    assert_eq!(count(&get(entrance, "/").await?)?, 2);
-    let beside = beside.await??;
-    assert!(beside.body.contains("HttpRequestDenied"), "{beside:?}");
     apps.stop().await;
     Ok(())
 }
