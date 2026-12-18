@@ -20,7 +20,7 @@ pub use failure::{FAILURE_GRACE, SERVE_LEASE, suspects};
 pub use membership::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
 pub use raft::{LogStore, RaftMessage, StateMachine, TypeConfig};
 pub use state::{
-    APPS_BUDGET, AppCommand, AppRecord, AppStatusLine, COMPONENT_LIMIT, Claim, Command,
+    APPS_BUDGET, AppCommand, AppFate, AppRecord, AppStatusLine, COMPONENT_LIMIT, Claim, Command,
     DrainRecord, InvalidInfo, LastMove, LastMoveStatus, MAX_COMMISSIONS, MOVES_AT_ONCE,
     MachineCommand, MachineInfo, MachineRecord, MachineStatus, MachineStatusLine, Move,
     MoveCommand, MoveEnd, MoveFailure, MoveStatus, NodeId, OperatorGrant, Outcome, Placement,

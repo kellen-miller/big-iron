@@ -2,7 +2,7 @@
 //! with `{:?}`, and a state's message holds the authority's private key, so these tests compare
 //! messages and encoded bytes with `==` and never format one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{SocketAddr, SocketAddrV6};
 
@@ -15,13 +15,14 @@ use proto::__buffa::oneof::command as command_kind;
 
 use super::{WireError, WireFault};
 use crate::api::{
-    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
-    JoinResponse, Joined, MainframeStatus, Waiting,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
+    DeployRequest, JoinRequest, JoinResponse, Joined, MainframeStatus, Waiting,
 };
 use crate::app::{AppName, Component};
 use crate::state::{
-    AppCommand, AppRecord, AppStatusLine, Claim, Command, DrainRecord, MachineCommand, MachineInfo,
-    MachineRecord, MachineStatus, NodeId, OperatorGrant, Outcome, RestartReason, State,
+    AppCommand, AppFate, AppRecord, AppStatusLine, Claim, Command, DrainRecord, MachineCommand,
+    MachineInfo, MachineRecord, MachineStatus, MoveFailure, NodeId, OperatorGrant, Outcome,
+    RestartReason, State, Status,
 };
 
 mod commands;
@@ -278,7 +279,7 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
     let mut saw_down = false;
     let mut saw_drain = false;
     let mut saw_admitted_machine = false;
-    for seed in 1..=6_u64 {
+    for seed in 1..=12_u64 {
         let mut draws = Draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let keys: Vec<KeyDigest> = (0..4).map(|_| draws.key()).collect();
         let authority = Authority::create().expect("authority");
@@ -429,9 +430,15 @@ fn every_address_a_machine_info_holds_round_trips() {
 #[test]
 fn state_parts_round_trip() {
     let machine = info("alpha", "[2001:db8::1]:7443");
+    let busy = Some(MoveFailure::Busy);
     let drain = DrainRecord {
-        first_move_id: u64::MAX,
-        apps: BTreeSet::from([app("web"), app("api")]),
+        apps: BTreeMap::from([
+            (app("api"), AppFate::Staying { given_up: None }),
+            (app("cache"), AppFate::Staying { given_up: busy }),
+            (app("db"), AppFate::Left { given_up: None }),
+            (app("queue"), AppFate::Left { given_up: busy }),
+            (app("web"), AppFate::Moved { to: u64::MAX }),
+        ]),
     };
     for (status, drain) in [
         (MachineStatus::Joining, None),
@@ -489,10 +496,14 @@ fn state_parts_round_trip() {
             round_trip::<_, proto::DeployResponse>(outcome.clone()),
             outcome
         );
-        assert_eq!(
-            round_trip::<_, proto::DecommissionResponse>(outcome.clone()),
-            outcome
-        );
+        for node in [None, Some(u64::MAX)] {
+            let outcome = outcome.clone();
+            let answer = DecommissionResponse { outcome, node };
+            assert_eq!(
+                round_trip::<_, proto::DecommissionResponse>(answer.clone()),
+                answer
+            );
+        }
     }
 }
 
@@ -521,9 +532,14 @@ fn status_requests_and_answers_round_trip() {
         assert_eq!(state.apply(command), Outcome::Applied, "{command}");
     }
 
-    for leader in [Some("founder".to_owned()), None] {
+    // A change of voters is under way while there is no leader.
+    for (leader, replaced_voters) in [(Some("founder".to_owned()), None), (None, Some(vec![1, 2]))]
+    {
         let status = MainframeStatus {
-            status: state.status(),
+            status: Status {
+                replaced_voters,
+                ..state.status()
+            },
             leader,
             authority: authority.certificate().fingerprint(),
             connected: true,

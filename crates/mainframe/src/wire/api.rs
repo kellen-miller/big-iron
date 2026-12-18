@@ -11,8 +11,8 @@ use super::{
     present,
 };
 use crate::api::{
-    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
-    JoinResponse, Joined, MainframeStatus, Waiting,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
+    DeployRequest, JoinRequest, JoinResponse, Joined, MainframeStatus, Waiting,
 };
 use crate::app::{Component, digest_from_hex, digest_to_hex};
 use crate::state::{
@@ -146,6 +146,13 @@ impl TryFrom<Status> for proto::Status {
                 .collect::<Result<_, _>>()?,
             storage: proto::StorageStatus::from(status.storage).into(),
             last_move_id: status.last_move_id,
+            replaced_voters: status
+                .replaced_voters
+                .map(|nodes| proto::NodeSet {
+                    nodes,
+                    ..Default::default()
+                })
+                .into(),
             ..Default::default()
         })
     }
@@ -169,6 +176,10 @@ impl TryFrom<proto::Status> for Status {
                 .collect::<Result<_, _>>()?,
             storage: present("Status.storage", message.storage.into_option())?.into(),
             last_move_id: message.last_move_id,
+            replaced_voters: message
+                .replaced_voters
+                .into_option()
+                .map(|voters| voters.nodes),
         })
     }
 }
@@ -396,23 +407,27 @@ impl From<proto::DecommissionRequest> for DecommissionRequest {
     }
 }
 
-impl From<Outcome> for proto::DecommissionResponse {
-    fn from(result: Outcome) -> Self {
+impl From<DecommissionResponse> for proto::DecommissionResponse {
+    fn from(response: DecommissionResponse) -> Self {
         proto::DecommissionResponse {
-            outcome: proto::Outcome::from(result).into(),
+            outcome: proto::Outcome::from(response.outcome).into(),
+            node: response.node,
             ..Default::default()
         }
     }
 }
 
-impl TryFrom<proto::DecommissionResponse> for Outcome {
+impl TryFrom<proto::DecommissionResponse> for DecommissionResponse {
     type Error = WireError;
 
     fn try_from(message: proto::DecommissionResponse) -> Result<Self, Self::Error> {
-        present(
-            "DecommissionResponse.outcome",
-            message.outcome.into_option(),
-        )?
-        .try_into()
+        Ok(DecommissionResponse {
+            outcome: present(
+                "DecommissionResponse.outcome",
+                message.outcome.into_option(),
+            )?
+            .try_into()?,
+            node: message.node,
+        })
     }
 }

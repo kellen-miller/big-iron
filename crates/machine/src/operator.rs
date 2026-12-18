@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use big_iron_identity::{IdentityError, JoinCode};
 use big_iron_mainframe::api::{
-    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, MainframeStatus,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
+    DeployRequest, MainframeStatus,
 };
 use big_iron_mainframe::{
     AppCommand, AppName, COMPONENT_LIMIT, Command, InvalidAppName, MachineCommand, MachineStatus,
@@ -189,18 +190,21 @@ impl OperatorService for Operations {
         Response::ok(proto::DeployResponse::from(outcome))
     }
 
-    /// Retires the machine with a name for good by starting its drain: nothing is placed on it
-    /// or moved to it, its units move to other machines with their state, and once it holds
-    /// nothing and the requests through it are answered it marks itself down (see
+    /// Retires the machine with a name for good by proposing `Drain` for it: nothing is placed
+    /// on it or moved to it, its units move to other machines with their state, and once it
+    /// holds nothing and the requests through it are answered it marks itself down (see
     /// [`crate::drain`]). From there it is what happens to any machine marked down: it stops
     /// itself, and its vote goes to a spare if there is one. The answer comes when the drain
-    /// has begun, not when it ends.
+    /// has begun, not when it ends, and names the node it was proposed for.
     ///
-    /// A machine that is still joining holds nothing and has no requests, so it is marked down at
-    /// once. A machine that is draining already, and a name that only machines already down have,
-    /// are applied outcomes: the machine named may have stopped itself and cut its own answer
-    /// off, so the operator asks the next endpoint, which must not report the retirement that
-    /// happened as a failure.
+    /// What `Drain` does is decided when it is applied, not from this machine's view, which may
+    /// be behind: a machine still joining is marked down, one draining or down already is left as
+    /// it is and the answer is applied, so a request repeated after its answer was lost, or a
+    /// second operator, is told the retirement is under way. A drain that would leave the voters
+    /// without a majority is rejected with what to do. A name that only machines already down
+    /// have is applied with no node: the machine named may have stopped itself and cut its own
+    /// answer off, so the operator asks the next endpoint, which must not report the retirement
+    /// that happened as a failure.
     async fn decommission<'a>(
         &'a self,
         _ctx: RequestContext,
@@ -221,29 +225,38 @@ impl OperatorService for Operations {
             )));
         }
 
-        let live: Vec<(NodeId, MachineStatus)> = named
+        let live: Vec<NodeId> = named
             .into_iter()
             .filter(|(_, status)| *status != MachineStatus::Down)
+            .map(|(node, _)| node)
             .collect();
-        let outcome = match live[..] {
-            [(_, MachineStatus::Draining)] | [] => Outcome::Applied,
-            [(node, status)] => {
-                let command = if status == MachineStatus::Joining {
-                    MachineCommand::MarkDown { node }
-                } else {
-                    MachineCommand::Drain { node }
-                };
-                self.consensus
-                    .propose_through_leader(Command::Machine(command))
+        let response = match live[..] {
+            [] => DecommissionResponse {
+                outcome: Outcome::Applied,
+                node: None,
+            },
+
+            [node] => {
+                let drain = Command::Machine(MachineCommand::Drain { node });
+                let outcome = self
+                    .consensus
+                    .propose_through_leader(drain)
                     .await
-                    .map_err(|error| ConnectError::unavailable(error.to_string()))?
+                    .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+                DecommissionResponse {
+                    outcome,
+                    node: Some(node),
+                }
             }
 
-            _ => Outcome::Rejected {
-                reason: format!("more than one machine that is not down is named {name}"),
+            _ => DecommissionResponse {
+                outcome: Outcome::Rejected {
+                    reason: format!("more than one machine that is not down is named {name}"),
+                },
+                node: None,
             },
         };
-        Response::ok(proto::DecommissionResponse::from(outcome))
+        Response::ok(proto::DecommissionResponse::from(response))
     }
 
     /// Begins moving an app's unit to the one machine that is up with the name given. The move

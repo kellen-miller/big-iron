@@ -116,6 +116,7 @@ fn a_status_line_carries_its_last_restart() {
         let status = Status {
             machines: Vec::new(),
             voters: Vec::new(),
+            replaced_voters: None,
             apps: vec![line.clone()],
             storage: StorageStatus { used: 4, budget: 8 },
             last_move_id: 6,

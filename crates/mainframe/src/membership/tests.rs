@@ -325,6 +325,26 @@ fn a_down_silent_voter_is_swapped_for_a_ready_non_voter() {
 }
 
 #[test]
+fn a_draining_non_voter_never_becomes_a_voter() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4, 5], &[]);
+    assert_eq!(
+        state.apply(&Command::Machine(MachineCommand::Drain { node: 4 })),
+        Outcome::Applied
+    );
+    mark_down(&mut state, 3);
+    let all_ready = [(2, ready()), (3, gone()), (4, ready()), (5, ready())];
+
+    // The lowest ready non-voter is draining, so the next one takes the place.
+    assert_eq!(
+        next_change(&state, LEADER, &seen(&all_ready)),
+        voters(&[LEADER, 2, 5])
+    );
+    // With only the draining one ready, nobody does.
+    let only_draining = seen(&[(2, ready()), (3, gone()), (4, ready()), (5, silent())]);
+    assert_eq!(next_change(&state, LEADER, &only_draining), None);
+}
+
+#[test]
 fn a_down_voter_that_still_answers_is_not_swapped() {
     let mut state = mainframe(&[LEADER, 2, 3], &[4], &[]);
     mark_down(&mut state, 3);

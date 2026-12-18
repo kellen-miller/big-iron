@@ -31,7 +31,7 @@ use app_requests::{REQUEST_LIMIT, wait_for};
 use bi::{Operator, OperatorError};
 use big_iron::machine::{Machine, MachineError};
 use big_iron_mainframe::api::MainframeStatus;
-use big_iron_mainframe::{MachineStatus, MoveEnd};
+use big_iron_mainframe::{AppFate, MachineStatus, MoveEnd};
 use command_line::bi;
 use connectrpc::ErrorCode;
 use formation::{TestResult, build_component, form, free_port, hello_component, wait_status};
@@ -303,8 +303,14 @@ async fn nothing_is_placed_on_or_moved_to_a_draining_machine() -> TestResult {
         .find(|line| line.name == source)
         .ok_or("the machine has a line")?;
     let drain = line.drain.as_ref().ok_or("the drain is recorded")?;
-    assert_eq!(drain.apps.len(), 1, "{drain:?}");
-    assert!(drain.first_move_id >= 1, "{drain:?}");
+    // The counter, held there by the request, is still staying.
+    assert!(
+        matches!(
+            drain.apps.values().collect::<Vec<_>>()[..],
+            [AppFate::Staying { .. }]
+        ),
+        "{drain:?}"
+    );
 
     // Apps deployed now are placed on the other machines, and none can be moved to this one.
     let apps = ["hello-a", "hello-b", "hello-c", "hello-d"];

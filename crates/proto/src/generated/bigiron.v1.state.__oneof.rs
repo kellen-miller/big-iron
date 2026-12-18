@@ -246,3 +246,44 @@ pub mod outcome {
         }
     }
 }
+pub mod app_fate {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Kind {
+        Staying(::buffa::alloc::boxed::Box<super::super::super::AppStaying>),
+        Moved(::buffa::alloc::boxed::Box<super::super::super::AppMoved>),
+        Left(::buffa::alloc::boxed::Box<super::super::super::AppLeft>),
+    }
+    impl ::buffa::Oneof for Kind {}
+    impl From<super::super::super::AppStaying> for Kind {
+        fn from(v: super::super::super::AppStaying) -> Self {
+            Self::Staying(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::AppStaying> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::AppStaying) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::AppMoved> for Kind {
+        fn from(v: super::super::super::AppMoved) -> Self {
+            Self::Moved(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::AppMoved> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::AppMoved) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::AppLeft> for Kind {
+        fn from(v: super::super::super::AppLeft) -> Self {
+            Self::Left(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::AppLeft> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::AppLeft) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+}

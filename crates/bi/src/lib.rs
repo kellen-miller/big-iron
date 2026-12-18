@@ -16,8 +16,8 @@ use big_iron_identity::{
     PendingIdentity, is_operator_name, join_tls,
 };
 use big_iron_mainframe::api::{
-    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
-    JoinResponse, Joined, MainframeStatus,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
+    DeployRequest, JoinRequest, JoinResponse, Joined, MainframeStatus,
 };
 use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome, WireError};
 use big_iron_proto::connect::bigiron::v1::{JoinServiceClient, OperatorServiceClient};
@@ -420,8 +420,9 @@ impl Operator {
     ///
     /// # Errors
     ///
-    /// Fails when no machine answers, or the mainframe refuses: no machine has that name. A
-    /// machine that is draining or down already is a success, so a decommission can be repeated.
+    /// Fails when no machine answers, or the mainframe refuses: no machine has that name, or
+    /// retiring it would leave the voters without a majority. A machine that is draining or down
+    /// already is a success, so a decommission can be repeated.
     pub async fn decommission(&self, name: &str) -> Result<(), OperatorError> {
         let request = proto::DecommissionRequest::from(DecommissionRequest {
             name: name.to_owned(),
@@ -435,7 +436,10 @@ impl Operator {
                 }
             })
             .await?;
-        applied(endpoint, Outcome::try_from(answer))
+        applied(
+            endpoint,
+            DecommissionResponse::try_from(answer).map(|response| response.outcome),
+        )
     }
 
     /// Asks the mainframe to move the unit of `app` to the machine named `machine`, and returns

@@ -14,8 +14,8 @@ use bi::Operator;
 use big_iron_identity::{JoinAddress, JoinCode, is_operator_name};
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{
-    AppName, AppStatusLine, DrainRecord, MachineStatus, MoveEnd, MoveFailure, RestartReason,
-    UnitRestart,
+    AppFate, AppStatusLine, DrainRecord, MachineStatus, MoveEnd, MoveFailure, NodeId,
+    RestartReason, UnitRestart,
 };
 use clap::{Parser, Subcommand};
 
@@ -102,8 +102,9 @@ enum MachineCommand {
     },
     /// Retire a machine for good: its apps move to other machines with their state, it finishes the
     /// requests passing through it, and then it is marked down and stops itself. Says, for each
-    /// app, whether it moved or started fresh elsewhere and why. To bring the machine back, start
-    /// it again and commission its new join code.
+    /// app, whether it moved or started fresh elsewhere and why. Refused when the voters would be
+    /// left without a majority: add a machine first, or wait until a voter retired before has been
+    /// replaced. To bring the machine back, start it again and commission its new join code.
     Decommission {
         /// The machine's name.
         name: String,
@@ -293,9 +294,20 @@ fn status_table(status: &MainframeStatus) -> String {
     }
 
     parts.push(plural(status.status.voters.len(), "voter"));
+    // Until it is over, the replaced voters' majority is needed as well.
+    if status.status.replaced_voters.is_some() {
+        parts.push("a change of voters under way".to_owned());
+    }
+
     parts.push(leader);
     let summary = parts.join(", ");
 
+    let machine_name = |node: NodeId| {
+        machines
+            .iter()
+            .find(|line| line.node == node)
+            .map_or_else(|| format!("{node:016x}"), |line| line.name.clone())
+    };
     let mut rows = vec![[
         "MACHINE".to_owned(),
         "NODE".to_owned(),
@@ -319,7 +331,10 @@ fn status_table(status: &MainframeStatus) -> String {
             line.address.to_string(),
             state.to_owned(),
             if line.voter { "yes" } else { "no" }.to_owned(),
-            line.drain.as_ref().map(drain_text).unwrap_or_default(),
+            line.drain
+                .as_ref()
+                .map(|drain| drain_text(drain, machine_name))
+                .unwrap_or_default(),
         ]
     }));
 
@@ -381,17 +396,29 @@ fn move_text(line: &AppStatusLine) -> String {
     }
 }
 
-/// What a machine held when its drain began, such as `api, web from move 3`, or
-/// `nothing from move 3`: the apps it was to give up, and the first move id that can be one of
-/// the drain's.
-fn drain_text(drain: &DrainRecord) -> String {
-    let apps: Vec<&str> = drain.apps.iter().map(AppName::as_str).collect();
-    let held = if apps.is_empty() {
-        "nothing".to_owned()
-    } else {
-        apps.join(", ")
-    };
-    format!("{held} from move {}", drain.first_move_id)
+/// What a machine held when its drain began and what became of each app, such as
+/// `api moved to second, web staying (busy)`, or `held nothing`. `name_of` names a machine.
+fn drain_text(drain: &DrainRecord, name_of: impl Fn(NodeId) -> String) -> String {
+    if drain.apps.is_empty() {
+        return "held nothing".to_owned();
+    }
+
+    let apps: Vec<String> = drain
+        .apps
+        .iter()
+        .map(|(app, fate)| {
+            let (became, given_up) = match *fate {
+                AppFate::Staying { given_up } => ("staying".to_owned(), given_up),
+                AppFate::Moved { to } => (format!("moved to {}", name_of(to)), None),
+                AppFate::Left { given_up } => ("left behind".to_owned(), given_up),
+            };
+            match given_up {
+                Some(failure) => format!("{app} {became} ({})", failure_text(failure)),
+                None => format!("{app} {became}"),
+            }
+        })
+        .collect();
+    apps.join(", ")
 }
 
 /// Why a move was given up, in plain words.
@@ -465,28 +492,39 @@ fn mebibytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
-    use big_iron_mainframe::{AppName, DrainRecord};
+    use big_iron_mainframe::{AppFate, AppName, DrainRecord, MoveFailure, NodeId};
 
     use super::drain_text;
 
-    fn drain(apps: &[&str], first_move_id: u64) -> DrainRecord {
+    fn drain(apps: &[(&str, AppFate)]) -> DrainRecord {
         DrainRecord {
-            first_move_id,
             apps: apps
                 .iter()
-                .map(|app| app.parse::<AppName>().expect("app name"))
-                .collect::<BTreeSet<_>>(),
+                .map(|(app, fate)| (app.parse::<AppName>().expect("app name"), *fate))
+                .collect(),
         }
     }
 
+    fn name_of(node: NodeId) -> String {
+        format!("machine-{node}")
+    }
+
     #[test]
-    fn a_drain_is_said_as_the_apps_it_held_and_its_first_move() {
+    fn a_drain_is_said_as_the_apps_it_held_and_what_became_of_each() {
+        let record = drain(&[
+            ("web", AppFate::Moved { to: 2 }),
+            (
+                "api",
+                AppFate::Staying {
+                    given_up: Some(MoveFailure::Busy),
+                },
+            ),
+            ("db", AppFate::Left { given_up: None }),
+        ]);
         assert_eq!(
-            drain_text(&drain(&["web", "api"], 3)),
-            "api, web from move 3"
+            drain_text(&record, name_of),
+            "api staying (busy), db left behind, web moved to machine-2"
         );
-        assert_eq!(drain_text(&drain(&[], 1)), "nothing from move 1");
+        assert_eq!(drain_text(&drain(&[]), name_of), "held nothing");
     }
 }

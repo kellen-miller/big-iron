@@ -53,10 +53,11 @@ pub(crate) fn deploy(state: &mut State, component: &[u8]) {
 }
 
 /// A mainframe of [`THIS`] machine and the [`OTHER`], both up, with `component` deployed as the
-/// app and placed on `node`.
+/// app and placed on `node`. The other machine is the voter and this one a non-voting member, so
+/// this one can be drained.
 pub(crate) fn placed_on(node: NodeId, component: &[u8]) -> State {
     let mut state = State::default();
-    state.set_membership(vec![BTreeSet::from([THIS, OTHER])], BTreeSet::new());
+    state.set_membership(vec![BTreeSet::from([OTHER])], BTreeSet::from([THIS]));
     let found = Command::Found {
         authority: Authority::create().expect("authority"),
         founder: THIS,

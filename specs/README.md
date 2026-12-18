@@ -28,7 +28,7 @@ When a check fails, TLC prints the shortest behaviour that breaks the property.
 
 | Specification | Protocol | Checked |
 | --- | --- | --- |
-| `Placement.tla` | Placing app units on machines, restarting them after a machine fails, moving a unit with its state, draining a machine before it goes down, and changing the voters | Units placed only on machines not marked down, one move at a time across all apps and never towards a draining machine, nothing running on a dead machine, down is forever, odd voters, replacing a voter never strands the mainframe, growing strands it only if both new voters die, no two machines answer from the same state (`NoFork`), a unit that continues a placement never falls below a count a client was answered, across any number of moves (`Continuity`), a machine that serves as the code admits answers only for the incarnation its own view shows (`AnswersByView`), a drain marks a machine down only when nothing is placed on it or moving to or from it (`FinishDrainLeavesNothing`); while the mainframe stays healthy every deployed app is served again, a change of voters finishes and a move finishes |
+| `Placement.tla` | Placing app units on machines, restarting them after a machine fails, moving a unit with its state, draining a machine before it goes down, and changing the voters | Units placed only on machines not marked down, one move at a time across all apps and never towards a draining machine, nothing running on a dead machine, down is forever, odd voters, replacing a voter never strands the mainframe, growing strands it only if both new voters die, no two machines answer from the same state (`NoFork`), a unit that continues a placement never falls below a count a client was answered, across any number of moves (`Continuity`), a machine that serves as the code admits answers only for the incarnation its own view shows (`AnswersByView`), a drain marks a machine down only when nothing is placed on it or moving to or from it (`FinishDrainLeavesNothing`), drains alone never take a majority from the voters (`DrainsLeaveAMajority`), a drain finishes only while the voters not down stay a majority (`FinishDrainKeepsAMajority`); while the mainframe stays healthy every deployed app is served again, a change of voters finishes and a move finishes |
 
 `Placement` does not model consensus, networking or time. The replicated state
 is one record that changes atomically, and only while a majority of the voters
@@ -152,10 +152,22 @@ no move to or from it. The guard reads the record when the command applies,
 not the view of the machine that proposed it: a machine deciding from its own
 view that it is empty can be behind the record (mutation 21 below). A machine
 marked down stays in `draining`, as the code keeps the drain's record. The
-model leaves out that record (the next move id and the apps held), which no
-rule reads, and the leader's limit on a drain, which marks the machine down
-as `Suspect` does. Nothing makes a drain finish: moving the units off is left
-to the operator's `BeginMove`, and neither it nor `FinishDrain` is fair.
+model leaves out that record (what became of each app), which only the
+leader's choice of what to move next and the operator's report read, and the
+leader's limit on a drain, which marks the machine down as `Suspect` does.
+Nothing makes a drain finish: moving the units off is left to the operator's
+`BeginMove`, and neither it nor `FinishDrain` is fair.
+
+Both keep the voters a majority, through `CanStopVoting(m, counted)`: in every
+voter set in force that holds `m` (`VoterSets`: the voters, and the replaced
+voters while a change is half done), the other voters in `counted` are more
+than half the set. `Drain` counts the voters neither down nor draining, so the
+mainframe never counts on a voter that is leaving; `FinishDrain` counts the
+voters not down, so a drain waits while another voter is down and not yet
+replaced. `Replace` and `Grow` take only a machine neither down nor draining,
+as `next_change` takes only an `Up` spare. A `Drain` of a machine already
+draining or down changes nothing in the code and is left out; a `Drain` of a
+joining machine marks it down, and joining is not modelled.
 
 - `OneMoveAtATime` also says that no move in progress goes to a draining
   machine, as the snapshot check does (`check_moves` in
@@ -168,6 +180,17 @@ to the operator's `BeginMove`, and neither it nor `FinishDrain` is fair.
   drain, because a machine marked down loses its units' state by design and
   `Continuity` follows the fresh lineage the next `Place` begins (mutation 20
   passes every other property). A property of steps, under `PROPERTIES`.
+- `DrainsLeaveAMajority`: in every voter set in force, the voters that never
+  drained are a majority. A failure does not break it, since a failed voter
+  never drained. It is what `Drain`'s guard keeps, together with `Replace` and
+  `Grow` taking only machines that are up (mutations 23 and 25).
+- `FinishDrainKeepsAMajority`: a step in which a machine goes down by
+  `FinishDrain` leaves the voters not down a majority of every voter set in
+  force that holds it. Stated around the step, apart from the guard. No state
+  invariant can take its place: with no failure `Drain`'s guard already keeps
+  it, and with failures the voters not down can fall below a majority by
+  `Detect` or `Suspect` alone. Without it, removing `FinishDrain`'s guard
+  passes every other property (mutation 24).
 - A unit that moves off a draining machine keeps its count: that is
   `Continuity`, checked in the drain model at counts to 1, and the move is
   reachable (see below).
@@ -191,10 +214,10 @@ The specification was written before the code; the code follows it.
 | `Freeze(m, a)`, `Send(m, a)` | `Source::transfer` in `crates/machine/src/moves.rs`: the capture freezes the unit, `Local::mark_frozen` tells the reconciler, and `UnitService.Receive` carries the snapshot. `Source::due` starts a move only for a unit recorded as not frozen, and `capture` refuses a frozen unit (`CaptureError::Frozen`): `Freeze`'s guard. |
 | `Accept(m, c)` | `Handover::receive` in `crates/machine/src/unit_service.rs`, which restores the snapshot only while the machine's state shows that move in progress towards it, and `Local::hold` |
 | `Detect(m)`, `Suspect(m)` | `big_iron_mainframe::failure::suspects` and `MachineCommand::MarkDown`, which also ends the moves to and from the machine (`end_moves`). `Suspect` is a live machine that was silent longer than the grace period. A draining machine is treated as any other. |
-| `Drain(m)` | `MachineCommand::Drain` (`crates/mainframe/src/state/machines.rs`): applied only to an `Up` machine; it becomes `Draining`, its record keeps the next move id and the apps placed on it, and a move towards it ends `Superseded`. `placement::decide` and `AppCommand::Place` skip a draining machine, and `MoveCommand::Begin` towards it is rejected. Nothing proposes it yet. |
-| `FinishDrain(m)` | `MachineCommand::FinishDrain`: applied only to a `Draining` machine with no move to or from it and no unit placed on it, checked when it applies; then it does what `MarkDown` does and the record of the drain stays. Nothing proposes it yet. |
+| `Drain(m)` | `MachineCommand::Drain` (`crates/mainframe/src/state/machines.rs`), proposed by `bi machine decommission` through `OperatorService.Decommission`. For an `Up` machine, refused unless `State::can_stop_voting` holds counting voters `Up` or `Joining`; then it becomes `Draining`, its record lists the apps placed on it, and a move towards it ends `Superseded`. A `Joining` machine is marked down; a draining or down one is left as it is. `placement::decide` and `AppCommand::Place` skip a draining machine, and `MoveCommand::Begin` towards it is rejected. |
+| `FinishDrain(m)` | `MachineCommand::FinishDrain`, proposed by the draining machine itself (`crates/machine/src/drain.rs`): applied only to a `Draining` machine with no move to or from it and no unit placed on it, and only while `State::can_stop_voting` holds counting voters not `Down`, all checked when it applies; then it does what `MarkDown` does and the record of the drain stays. |
 | `SelfStop(m)` | the machine's serving lease, shorter than the grace period, and its reaction to seeing itself marked down |
-| `Replace(d, s)`, `Grow(s1, s2)`, `Finish` | `big_iron_mainframe::membership::next_change`. `Finish` is its first rule; the `replaced` variable is `State::replaced_voters`. |
+| `Replace(d, s)`, `Grow(s1, s2)`, `Finish` | `big_iron_mainframe::membership::next_change`, which takes only `Up` spares. `Finish` is its first rule; the `replaced` variable is `State::replaced_voters`, shown by `bi status`. |
 | `Crash(m)` | the environment |
 
 `Grow` leaves out the code's requirement that every voter acknowledged
@@ -212,7 +235,10 @@ Run times are on a 14-core laptop with the pinned tools, from `specs/check`
 run by `cargo xtask check` on 2026-12-18, on a machine busy with other work
 (load average about 16). All ten together took about 6 min 23 s; the two drain
 models about 55 s of it. Adding draining left every older model's states as
-they were. `MCPlacement.moves.cfg` and
+they were, and so did the majority guards and the drain-voters model, added
+later the same day: all eleven then took about 10 min in a `cargo xtask check`
+that shared the machine with other builds, the three drain models about 66 s
+of it, the moves model 4 min 30 s and the safety model 2 min 41 s. `MCPlacement.moves.cfg` and
 `MCPlacement.safety.cfg` are most of it. Only `MCPlacement.moves-apps.cfg` and
 `MCPlacement.admission.cfg` set `ServeByView`; none but the moves model
 restarts a unit.
@@ -227,8 +253,9 @@ restarts a unit.
 | `MCPlacement.counts.cfg` | 2 machines, 1 voter, 1 app, 2 moves, counts to 2; no suspicion, crash, deploy again or restart | none | 5,214 (19,010 generated) | under 1 s |
 | `MCPlacement.liveness.cfg` | 4 machines, 3 voters, 1 app, 1 crash, 1 suspicion; no moves, counts 0 | none | 102,146 (812,161 generated) | 16 s |
 | `MCPlacement.moves-liveness.cfg` | 3 machines, all voters, 1 app, 1 move, counts 0, 1 crash, 1 suspicion | none | 124,139 (988,697 generated) | 20 s |
-| `MCPlacement.drain.cfg` | 2 machines, 1 voter, 2 apps, 2 moves, counts to 1, 1 drain, 1 suspicion, `ServeByView`; no crash, deploy again or restart | apps | 5,307,972 (44,098,988 generated), depth 36 | 50 s |
-| `MCPlacement.drain-liveness.cfg` | 3 machines, all voters, 1 app, 1 move, counts 0, 1 drain, 1 crash; no suspicion | none | 46,364 (267,131 generated) | 5 s |
+| `MCPlacement.drain.cfg` | 2 machines, 1 voter, 2 apps, 2 moves, counts to 1, 1 drain (of the non-voter), 1 suspicion, `ServeByView`; no crash, deploy again or restart | apps | 3,523,138 (29,091,395 generated), depth 36 | 57 s |
+| `MCPlacement.drain-liveness.cfg` | 3 machines, all voters, 1 app, 1 move, counts 0, 1 drain, 1 crash; no suspicion | none | 40,424 (224,291 generated) | 9 s |
+| `MCPlacement.drain-voters.cfg` | 4 machines, 3 voters, no app, 2 drains, 2 crashes, 1 suspicion | voters, non-voters | 1,810 (4,294 generated), depth 13 | under 1 s |
 
 `Freeze` requiring a unit that is not frozen left every model's distinct
 states as they were and removed only steps: a unit frozen for a later move
@@ -289,18 +316,26 @@ states); the moves model covers the rest at counts to 1.
 
 Draining has models of its own, and every other model sets `MaxDrains` to 0,
 which leaves its states as they were: `draining` and `finished` stay empty. The
-drain model is the moves-apps instance with one drain, of either machine, and
-one false alarm: two machines, one of them the voter, two apps moved up to
-twice in all, counts to 1 and `ServeByView`. Two apps, so that a drain can
-have one unit moved off and one still to move, and a move towards the machine
-and a move away from it can both be met; counts to 1, so that `Continuity`
-holds a unit that moves off a draining machine to its answered count; the
-false alarm, so that a draining machine can be marked down before its drain
-finishes. Draining the voter is allowed: the mainframe then strands once the
-machine stops, as it does after any `MarkDown` of the only voter. The
-drain-liveness model is the moves-liveness instance with one drain and no
-false alarm: with one it reached 606,437 states and took 2 min 16 s, too much
-of the twelve minutes, and the drain model already has one.
+drain model is the moves-apps instance with one drain and one false alarm: two
+machines, one of them the voter, two apps moved up to twice in all, counts to
+1 and `ServeByView`. Two apps, so that a drain can have one unit moved off and
+one still to move, and a move towards the machine and a move away from it can
+both be met; counts to 1, so that `Continuity` holds a unit that moves off a
+draining machine to its answered count; the false alarm, so that a draining
+machine can be marked down before its drain finishes. Only the non-voter can
+drain: draining the only voter is refused. Before that guard the model drained
+either machine, with 5,307,972 states. The drain-liveness model is the
+moves-liveness instance with one drain and no false alarm: with one it reached
+606,437 states and took 2 min 16 s, too much of the twelve minutes, and the
+drain model already has one.
+
+The drain-voters model checks the majority rule: four machines, three of them
+voters, no app, two drains, two crashes and one false alarm. A voter can
+drain, finish, stop and be replaced by the spare, and then a second voter can
+drain; a voter and the spare can drain at once; a voter can be down and not
+yet replaced while another drains. It has no app because draining a machine
+with units is the drain model's: one app moved once here, with one crash,
+took 9,456,226 states and 3 min 46 s.
 
 ### Reachable states
 
@@ -328,7 +363,9 @@ checked again after `Freeze` was made to require a unit that is not frozen
 | A machine's view places the app on it under an incarnation other than its unit's: the app was deployed again there, and the machine has seen it but not yet replaced its unit | admission instance | 7 states: deploy, place on m1, deploy again, m1 observes the first placement and starts, m1 observes the second |
 | A source whose unit was frozen for a move that was aborted freezes it for the next move, after a resume | moves instance | 13 states: begin, abort, begin; the source's view lands on the first move, it starts, freezes and sends; it sees the second move, resumes, and freezes for it |
 | A client answered 1 before the first move's copy and 2 before the second's, and the second move's target runs at 2 | counts instance | 21 states: the first move is aborted after the source froze at 1 and sent; it resumes, answers 2, freezes for the second move and sends; the target adopts at 2. With both moves completed (incarnation 3): 23 states, m1 answers 1, the first move completes, m2 adopts and answers 2, the second move back to m1 completes, and m1 adopts at 2 |
-| A unit answered on a draining machine moves off it, the drain finishes, and the target runs the unit at the count answered | drain instance | 16 states: deploy, place, `Drain` of the app's machine, begin the move to the other, the source observes, starts its unit and answers 1, freezes, sends, the target observes and accepts, `CompleteMove`, the target observes and adopts at 1, `FinishDrain` of the source. Recorded on 2026-12-18 with the drain's first move id added to a scratch copy, so that the claim could require the move to be one the drain began; without it TLC first reports a move that completed before the drain began |
+| A unit answered on a draining machine moves off it, the drain finishes, and the target runs the unit at the count answered | drain instance | 16 states: deploy, place, `Drain` of the app's machine, begin the move to the other, the source observes, starts its unit and answers 1, freezes, sends, the target observes and accepts, `CompleteMove`, the target observes and adopts at 1, `FinishDrain` of the source. Recorded on 2026-12-18 with the drain's first move id added to a scratch copy, so that the claim could require the move to be one the drain began; without it TLC first reports a move that completed before the drain began. Not run again since the majority guard left only the non-voter able to drain |
+| A voter drains, is replaced, and then a second voter drains | drain-voters instance | 7 states: m1 crashes, `Drain(m1)`, `Detect(m1)`, `Replace(m1, m4)`, `Finish`, `Drain(m2)`. Recorded on 2026-12-18 |
+| Two machines drain at once, neither finished | drain-voters instance | 3 states: `Drain(m1)`, a voter, then `Drain(m4)`, the spare. Recorded on 2026-12-18 |
 
 `Freeze` relabelling a frozen unit is no longer possible. A property of steps
 saying that a unit becomes frozen only from not frozen
@@ -384,6 +421,15 @@ workers, as no counterexample was expected.
 | 21. `FinishDrain` decides from the machine's own view that it is empty (the proposer's view instead of the record) | drain | `FinishDrainLeavesNothing` | 5 states: deploy, place, `Drain` of the app's machine, `FinishDrain` of it while its view is still the first record, with nothing placed |
 | 22. `Drain` keeps a move towards the machine, and `FinishDrain` does not check for one (row 18 with the move left to arrive) | drain | `OneMoveAtATime`, then `FinishDrainLeavesNothing` | `OneMoveAtATime` first, 5 states: deploy, place, begin a move, `Drain` of its target. Without it, `FinishDrainLeavesNothing` in 6: then `FinishDrain` of the target while the move goes to it. Without both, no error over 5,397,870 distinct states: `MarkDown` ends the move and the source resumes its unit, so nothing is lost |
 
+Rows 23 to 25 were recorded on 2026-12-18 on the drain-voters model, each in
+its own scratch copy under `target/spec-mutations-voters/`, with one worker.
+
+| Mutation | Model | Caught by | Counterexample |
+| --- | --- | --- | --- |
+| 23. `Drain` without its majority guard | drain-voters | `DrainsLeaveAMajority` | 3 states: `Drain(m1)`, `Drain(m2)`; only m3 of the three voters is not leaving |
+| 24. `FinishDrain` without its majority guard | drain-voters | `FinishDrainKeepsAMajority` | 4 states: `Drain(m1)`, `Suspect(m2)`, `FinishDrain(m1)`; only m3 of the three voters is not down. With `FinishDrainKeepsAMajority` left out, no error over the model's 1,810 distinct states (all workers): `DrainsLeaveAMajority` does not see it |
+| 25. `Replace` takes a draining spare | drain-voters | `DrainsLeaveAMajority` | 6 states: m1 crashes, `Drain(m2)`, `Detect(m1)`, `Drain(m4)`, `Replace(m1, m4)`; of the new voters m2, m3 and m4, only m3 never drained |
+
 Rows 7 to 15 were run again after `Freeze` was made to require a unit that is
 not frozen and `AnswersByView` was given its own statement of the rule
 (2026-12-13); each fails as recorded, with the same length. The stale copy of
@@ -409,6 +455,7 @@ specs/
 ├── MCPlacement.admission.cfg       # the code's admission across a deploy again, one machine
 ├── MCPlacement.counts.cfg          # two moves counting to 2, two machines
 ├── MCPlacement.drain.cfg           # invariants of draining, two machines and two apps
+├── MCPlacement.drain-voters.cfg    # draining keeps the voters a majority, 3 voters and a spare
 ├── MCPlacement.liveness.cfg        # temporal properties, 3 voters and a spare
 ├── MCPlacement.moves-liveness.cfg  # temporal properties with a move, 3 voters
 └── MCPlacement.drain-liveness.cfg  # temporal properties with a drain, 3 voters

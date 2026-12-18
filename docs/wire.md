@@ -106,8 +106,8 @@ A move is carried out by machines; an operator only asks for it.
 A command is what `Propose` carries and the log replicates (`Command` in `state.proto`):
 `Found`, `Commission`, `AdmitMachine`, `MarkMachineDown`, `DrainMachine`, `FinishDrain`,
 `DeployApp`, `PlaceUnit`, `NoteUnitRestart`, `BeginMove`, `CompleteMove` and `AbortMove`.
-Operators reach only `Commission`, `Deploy`, `Decommission` (which proposes `DrainMachine`, or
-`MarkMachineDown` for a machine still joining) and `Move` (which proposes `BeginMove`); the
+Operators reach only `Commission`, `Deploy`, `Decommission` (which proposes `DrainMachine`) and
+`Move` (which proposes `BeginMove`); the
 leader proposes `PlaceUnit`, `MarkMachineDown`, the `AbortMove` of a move that took too long and,
 for a drain, `BeginMove` and `MarkMachineDown`; a machine proposes `NoteUnitRestart`, as the
 source of a move `CompleteMove` or `AbortMove`, and, when it drains, `FinishDrain` for itself.
@@ -124,30 +124,62 @@ source of a move `CompleteMove` or `AbortMove`, and, when it drains, `FinishDrai
 - The status (`AppStatusLine` in `operator.proto`) carries that last restart as `last_restart`,
   absent when there is none. `bi mainframe status` prints it as a time of day in UTC and plain
   words; `--json` carries `incarnation`, `reason` and `at`.
-- `DrainMachine { node }` is applied only to a machine that is `Up`. The machine becomes
-  `DRAINING` and its `MachineRecord` gains a `DrainRecord`: `first_move_id`, the id the next move
-  had then, and `apps`, the apps placed on it then. A move towards it ends `Superseded`; a move
-  away from it goes on. A draining machine still runs its units and still votes, and the failure
-  detector marks it down as any other, but nothing is placed on it and `BeginMove` towards it is
-  rejected. No time is recorded: the leader counts a drain's limit on its own clock. Anything
-  else is rejected with the reason.
-- `FinishDrain { node }` is applied only while the machine is `DRAINING`, no unit is placed on it
-  and no move is in progress to or from it; it then does what `MarkMachineDown` does. The check
-  is made when the command is applied, not by its proposer, because a move may end between the
-  two. `MarkMachineDown` of a draining machine works as on any other. A machine that went down
-  from draining keeps its `DrainRecord`.
+- One majority rule guards a voter's leaving (`State::can_stop_voting`): in every voter set in
+  force that holds the machine (the voters, and `replaced_voters` while a change of voters is
+  half done), the other voters that count must be more than half the set. A machine that is not
+  a voter always passes.
+- `DrainMachine { node }` means, by the machine's status:
+  - `Up`: refused, with the reason, unless the other voters that are `Up` or `JOINING` are a
+    majority. Otherwise the machine becomes `DRAINING` and its `MachineRecord` gains a
+    `DrainRecord` listing each app placed on it then. A move towards it ends `Superseded`; a
+    move away from it goes on. A draining machine still runs its units and still votes, and the
+    failure detector marks it down as any other, but nothing is placed on it, `BeginMove`
+    towards it is rejected and it is never made a voter. No time is recorded: the leader counts
+    a drain's limit on its own clock.
+  - `JOINING`: marked down, as `MarkMachineDown` does, with no `DrainRecord`.
+  - `DRAINING` or `DOWN`: nothing changes, and the command is applied.
+  - An unknown node is rejected.
+- `FinishDrain { node }` is applied only while the machine is `DRAINING`, no unit is placed on it,
+  no move is in progress to or from it, and the other voters not `DOWN` are a majority; it then
+  does what `MarkMachineDown` does. The checks are made when the command is applied, not by its
+  proposer, because a move may end, or a voter go down, between the two. `MarkMachineDown` of a
+  draining machine works as on any other. A machine that went down from draining keeps its
+  `DrainRecord`.
+- A `DrainRecord` keeps, for each app (`DrainedApp`), what became of it (`AppFate`), written
+  when it happens:
+  - `staying`, still placed on the machine, with `given_up`, the reason the last move away from
+    it ended without completing, absent while none has;
+  - `moved`, with `to`, the machine a move away from it completed to; a move already in
+    progress when the drain began counts;
+  - `left`, the machine went down with the app still placed on it, with the last `given_up`.
+
+  Nothing after that changes a fate: a later move, or deploying the app again, is not the
+  drain's. Each app is listed once, in name order.
 - The status (`MachineStatusLine` in `operator.proto`) carries the `DrainRecord` as `drain`,
   absent for a machine that never drained. `bi mainframe status` prints `draining` and, for a
-  machine that drained, the apps and the first move id, such as `api, web from move 3`;
-  `--json` carries `drain` with `first_move_id` and `apps`.
+  machine that drained, each app's fate, such as `api staying (busy), db left behind, web moved to
+  machine-2`; `--json` carries `drain.apps`, each fate as `Staying`, `Moved` or `Left`.
+- `Status.replaced_voters` is the voter set being replaced while a change of voters is half
+  done, absent otherwise. `bi mainframe status` then says that a change of voters is under way.
 
 ## A drain
 
-`bi machine decommission <name>` proposes `DrainMachine` for the one machine of that name that
-is not down. A machine that is draining already answers as applied; a name that is unknown,
-whose machines are all down, or that more than one machine not down has, is rejected. The
-command then follows the status until the machine is down, at most 200 s, and prints for each
-app of the drain either that it moved with its state or that it restarted fresh and why.
+`OperatorService.Decommission { name }` proposes `DrainMachine` for the one machine of that
+name that is not down, and never `MarkMachineDown`: what `DrainMachine` does depends on the
+machine's status, as above. It answers the outcome and `node`, the machine it proposed for. A
+name whose machines are all down answers applied with no `node`; an unknown name is `NotFound`;
+a name that more than one machine not down has is rejected. A drain that would leave the voters
+without a majority is rejected with the reason, which says what to do: add a machine, or wait
+until the voter retired before has been replaced.
+
+`bi machine decommission <name>` prints a rejection and exits with a failure. Otherwise it
+follows the status until the machine is down, at most 200 s, and prints from the machine's
+`DrainRecord` alone, for each app of the drain, one of:
+
+- `<app> moved to <machine> with its state`;
+- `<app> restarted fresh on <machine>: <reason>`, where the machine is where the app is placed
+  now;
+- `<app> is waiting for a machine`, when it is placed nowhere yet.
 
 What happens, in order:
 
@@ -159,12 +191,14 @@ What happens, in order:
    move was given up as `Busy`, `TargetFailed` or `TimedOut` is tried again, 2 s after that
    move ended, and the unit tried longest ago goes first. A unit whose move from this machine,
    in this drain, was given up as `HoldsHandles`, `Full` or `NotMovable` is not tried again.
-   A move given up before the drain does not count.
+   The leader reads that from the `DrainRecord`: a move given up before the drain does not
+   count.
 3. The leader proposes `MarkMachineDown` instead, and the units start fresh elsewhere as for a
    machine that died, when no other machine is `Up`, when only units that cannot be moved are
    left, or when the drain has lasted more than 120 s. The 120 s are counted on the leader's own
    monotonic clock from when it first saw the drain; a new leader starts the count again. The
-   leader never proposes `FinishDrain`.
+   leader never proposes `FinishDrain`. This `MarkMachineDown` is not yet held to the majority
+   rule.
 4. When the state shows the machine `DRAINING` with no unit placed on it and no move to or from
    it, the machine itself closes its app ports and waits until no request is in flight through
    it, at most 65 s. A request is counted from when the machine's ingress takes it, whether it
@@ -177,7 +211,9 @@ What happens, in order:
 
 If a unit is placed on the machine, or a move begins to or from it, while it waits or proposes,
 the state rejects `FinishDrain`; the machine opens its app ports again and starts over when it
-is empty again.
+is empty again. While another voter is down and not yet replaced, the state rejects
+`FinishDrain` too; the machine stays empty with its ports closed and proposes again every second
+until the replacement is done.
 
 Two limits, then: 120 s for the leader to give up on a drain, counted from when it first saw it,
 and 65 s for the machine to wait for requests in flight, counted from when it is empty. A request

@@ -190,6 +190,26 @@ pub use self::__buffa::view::DrainRecordView;
 #[doc(inline)]
 pub use self::__buffa::view::DrainRecordOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::DrainedAppView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainedAppOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppFateView;
+#[doc(inline)]
+pub use self::__buffa::view::AppFateOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppStayingView;
+#[doc(inline)]
+pub use self::__buffa::view::AppStayingOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppMovedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppMovedOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppLeftView;
+#[doc(inline)]
+pub use self::__buffa::view::AppLeftOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::AppRecordView;
 #[doc(inline)]
 pub use self::__buffa::view::AppRecordOwnedView;

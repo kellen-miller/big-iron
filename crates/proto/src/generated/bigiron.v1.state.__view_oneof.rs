@@ -119,3 +119,25 @@ pub mod outcome {
         ),
     }
 }
+pub mod app_fate {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub enum Kind<'a> {
+        Staying(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AppStayingView<'a>,
+            >,
+        ),
+        Moved(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AppMovedView<'a>,
+            >,
+        ),
+        Left(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AppLeftView<'a>,
+            >,
+        ),
+    }
+}

@@ -214,7 +214,7 @@ impl State {
 
     /// Ends the move `id` of `app`, which must be in progress. A move that completed puts the
     /// unit on its target under a new incarnation that carries the move's id; one that aborted
-    /// leaves the placement as it was.
+    /// leaves the placement as it was. A draining source records how it ended.
     fn end_move(&mut self, app: &AppName, id: u64, end: MoveEnd, now: u64) -> Outcome {
         let (Some(moving), Some(placement)) = (
             self.moves.get(app).filter(|moving| moving.id == id),
@@ -246,12 +246,14 @@ impl State {
 
         self.moves.remove(app);
         self.last_moves.insert(app.clone(), last);
+        self.note_drained_move(app, last.from, last.to, end);
         Outcome::Applied
     }
 
     /// Ends every move for which `failure` names a reason, given the unit's placement and the
     /// move: a machine going down or starting to drain ends the moves it breaks. The state is not
-    /// given a time, so each move ends at its start. Called before any placement changes.
+    /// given a time, so each move ends at its start. Called before any placement changes. A
+    /// draining source records how each ended.
     pub(super) fn end_moves(&mut self, failure: impl Fn(&Placement, &Move) -> Option<MoveFailure>) {
         let broken: Vec<(AppName, Placement, Move, MoveFailure)> = self
             .placements
@@ -265,6 +267,7 @@ impl State {
 
         for (app, placement, moving, failure) in broken {
             self.moves.remove(&app);
+            self.note_drained_move(&app, placement.node, moving.to, MoveEnd::Aborted(failure));
             self.last_moves.insert(
                 app,
                 LastMove {

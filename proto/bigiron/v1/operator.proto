@@ -91,6 +91,9 @@ message Status {
   // The id of the last move begun; zero before the first. A status where this is at least a
   // move's id was read after that move began.
   uint64 last_move_id = 5;
+  // Present while a change of voters is under way: the set being replaced, in ascending order,
+  // whose majority is still needed as well as the newest set's.
+  NodeSet replaced_voters = 6;
 }
 
 message GetStatusRequest {}
@@ -135,6 +138,9 @@ message DecommissionRequest {
 
 message DecommissionResponse {
   Outcome outcome = 1;
+  // The node of the machine the command proposed the drain of: the one machine of the name that
+  // was not down. Absent when every machine of the name is down and nothing was proposed.
+  uint64 node = 2 [features.field_presence = EXPLICIT];
 }
 
 message MoveRequest {

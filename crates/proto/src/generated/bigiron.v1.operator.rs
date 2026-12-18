@@ -1004,6 +1004,11 @@ pub struct Status {
     ///
     /// Field 5: `last_move_id`
     pub last_move_id: u64,
+    /// Present while a change of voters is under way: the set being replaced, in ascending order,
+    /// whose majority is still needed as well as the newest set's.
+    ///
+    /// Field 6: `replaced_voters`
+    pub replaced_voters: ::buffa::MessageField<NodeSet, ::buffa::Inline<NodeSet>>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -1015,6 +1020,7 @@ impl ::core::fmt::Debug for Status {
             .field("apps", &self.apps)
             .field("storage", &self.storage)
             .field("last_move_id", &self.last_move_id)
+            .field("replaced_voters", &self.replaced_voters)
             .finish()
     }
 }
@@ -1080,6 +1086,14 @@ impl ::buffa::Message for Status {
         if self.last_move_id != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.last_move_id) as u64;
         }
+        if self.replaced_voters.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.replaced_voters.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -1127,6 +1141,14 @@ impl ::buffa::Message for Status {
         }
         if self.last_move_id != 0u64 {
             ::buffa::types::put_uint64_field(5u32, self.last_move_id, buf);
+        }
+        if self.replaced_voters.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.replaced_voters.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1223,6 +1245,17 @@ impl ::buffa::Message for Status {
                 )?;
                 self.last_move_id = ::buffa::types::decode_uint64(buf)?;
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.replaced_voters.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1236,6 +1269,7 @@ impl ::buffa::Message for Status {
         self.apps.clear();
         self.storage = ::buffa::MessageField::none();
         self.last_move_id = 0u64;
+        self.replaced_voters = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2135,12 +2169,20 @@ impl ::buffa::ExtensionSet for DecommissionRequest {
 pub struct DecommissionResponse {
     /// Field 1: `outcome`
     pub outcome: ::buffa::MessageField<Outcome, ::buffa::Inline<Outcome>>,
+    /// The node of the machine the command proposed the drain of: the one machine of the name that
+    /// was not down. Absent when every machine of the name is down and nothing was proposed.
+    ///
+    /// Field 2: `node`
+    pub node: ::core::option::Option<u64>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for DecommissionResponse {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("DecommissionResponse").field("outcome", &self.outcome).finish()
+        f.debug_struct("DecommissionResponse")
+            .field("outcome", &self.outcome)
+            .field("node", &self.node)
+            .finish()
     }
 }
 impl DecommissionResponse {
@@ -2149,6 +2191,15 @@ impl DecommissionResponse {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.DecommissionResponse";
+}
+impl DecommissionResponse {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::node`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_node(mut self, value: u64) -> Self {
+        self.node = Some(value);
+        self
+    }
 }
 ::buffa::impl_default_instance!(DecommissionResponse);
 impl ::buffa::MessageName for DecommissionResponse {
@@ -2178,6 +2229,9 @@ impl ::buffa::Message for DecommissionResponse {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if let Some(v) = self.node {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -2195,6 +2249,9 @@ impl ::buffa::Message for DecommissionResponse {
                 buf,
             );
             self.outcome.write_to(__cache, buf);
+        }
+        if let Some(v) = self.node {
+            ::buffa::types::put_uint64_field(2u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2220,6 +2277,15 @@ impl ::buffa::Message for DecommissionResponse {
                     ctx,
                 )?;
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.node = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint64(buf)?,
+                );
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2229,6 +2295,7 @@ impl ::buffa::Message for DecommissionResponse {
     }
     fn clear(&mut self) {
         self.outcome = ::buffa::MessageField::none();
+        self.node = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
