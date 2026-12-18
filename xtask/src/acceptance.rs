@@ -4,7 +4,9 @@
 //! deployed again; the counter is moved with its state between CPU types and back while callers
 //! keep requests in flight, and reads its held memory back after each move; a third app, deployed
 //! on a machine other than the counter's, calls the counter by name, and is refused a call outside
-//! the mainframe; the machine running the first app, with the counter moved onto it and still
+//! the mainframe; a fourth machine joins, and the machine running the counter is decommissioned,
+//! the counter carrying on from another machine with its state and `front` seeing its next count,
+//! until the voters are the three machines that remain; the machine running the first app, with the counter moved onto it and still
 //! counting there, is killed, the first app answers again from another machine and the counter
 //! starts from 1. The rig plays the operator: it runs the `bi` binary the way a person would and
 //! reads each new machine's join code off that machine's console. No secret is passed to any
@@ -12,6 +14,7 @@
 
 mod bi;
 mod calls;
+mod drain;
 mod formation;
 mod http;
 mod movement;
@@ -94,7 +97,7 @@ const FRONT_NAME: &str = "front";
 /// The response header naming the machine whose unit answered.
 const MACHINE_HEADER: &str = "x-big-iron-machine";
 
-/// How many machines form the mainframe.
+/// How many machines form the mainframe. A fourth joins later, to take over from the one drained.
 const MACHINES: usize = 3;
 /// The symbols in a join code, without its dashes.
 const JOIN_CODE_SYMBOLS: usize = 20;
@@ -165,11 +168,13 @@ pub(crate) fn run(root: &Path, keep: bool) -> Result<()> {
 /// The scenario from start to finish. Any machine still running when it returns, by success or
 /// failure, is killed as its [`Vm`] is dropped.
 fn scenario(root: &Path, run_dir: &Path, keep: bool, progress: &mut Progress) -> Result<()> {
-    let mut formed = form_mainframe(root, run_dir, progress)?;
+    let (mut formed, spare) = form_mainframe(root, run_dir, progress)?;
     deploy_app(root, &formed, progress)?;
     let last_count = counter_steps(root, &formed, progress)?;
     let last_count = movement::move_steps(&formed, last_count, progress)?;
     let last_count = calls::front_steps(root, &formed, last_count, progress)?;
+    formation::join_spare(&mut formed, spare, progress)?;
+    let last_count = drain::drain_steps(&mut formed, last_count, progress)?;
     let killed = fail_over(&mut formed, last_count, progress)?;
 
     // 17. Done. Dropping the machines kills their QEMU processes; dropping the hub removes its
@@ -415,11 +420,7 @@ fn fail_over(formed: &mut Formed, last_count: u64, progress: &mut Progress) -> R
         .iter()
         .map(|index| formed.endpoints[*index])
         .collect();
-    let recovery_limit = if formed.emulated {
-        RECOVERY_LIMIT_EMULATED
-    } else {
-        RECOVERY_LIMIT
-    };
+    let recovery_limit = formed.recovery_limit();
 
     progress.step(format!(
         "16. wait for {killed} to be down and the apps placed elsewhere"
@@ -610,6 +611,16 @@ impl Formed {
             CALLS_LIMIT_EMULATED
         } else {
             CALLS_LIMIT
+        }
+    }
+
+    /// How long a lost or drained machine may take to be down, its apps to be placed elsewhere and
+    /// the voters to be replaced.
+    fn recovery_limit(&self) -> Duration {
+        if self.emulated {
+            RECOVERY_LIMIT_EMULATED
+        } else {
+            RECOVERY_LIMIT
         }
     }
 
