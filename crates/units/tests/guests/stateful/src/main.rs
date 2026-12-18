@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use wasip3::http::types::Fields;
 use wstd::http::body::util::BodyExt;
-use wstd::http::{Body, Client, Error, ErrorCode, Request, Response, Uri};
+use wstd::http::{Body, Client, Error, ErrorCode, Method, Request, Response, Uri};
 use wstd::task;
 use wstd::time::{Duration, Instant};
 
@@ -29,6 +29,16 @@ static KEPT: Mutex<Vec<Body>> = Mutex::new(Vec::new());
 static KEPT_CALLS: Mutex<Vec<Response<Body>>> = Mutex::new(Vec::new());
 /// What the last `/call` answered, for `/last-call`.
 static LAST_CALL: Mutex<String> = Mutex::new(String::new());
+/// What `/leave-call` leaves for `/take-call`.
+static LEFT: Mutex<Option<Left>> = Mutex::new(None);
+
+/// A call one request leaves for another to make.
+enum Left {
+    /// The call to make, as the path `/call` takes.
+    Call(String),
+    /// What the call answered.
+    Answered(String),
+}
 
 /// Answers `/` by counting; every other route misbehaves:
 ///
@@ -60,6 +70,12 @@ static LAST_CALL: Mutex<String> = Mutex::new(String::new());
 ///   machine's, and answers with the status and body it got, or the error.
 /// - `/keep-call/<host>/<path>` makes the same call and keeps its answer, body and all, after its
 ///   own answer, which an app may not do.
+/// - `/upload/<host>/<path>` posts 1 MiB to `http://<host>/<path>` and answers as `/call` does.
+/// - `/leave-call/<host>/<path>` leaves a call to `http://<host>/<path>` for another request to
+///   make, as a runtime does that runs work one request started in the task of another, which
+///   woke it; and answers with what the call answered, as `/call` does.
+/// - `/take-call?ms=N` makes the call a `/leave-call` left, hands over its answer and answers
+///   `made` N ms later; or answers `nothing left` at once when no call is left yet.
 /// - `/last-call` answers with what the last `/call` answered, or with nothing before one has.
 /// - `/drop-call/<host>/<path>?times=N&ms=M` calls `http://<host>/<path>` N times, at least once,
 ///   drops each answer unread, works on M ms and answers with the status of the last.
@@ -67,29 +83,35 @@ static LAST_CALL: Mutex<String> = Mutex::new(String::new());
 ///   while it works on, and drops them only then.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
-    match request.uri().path() {
-        "/echo" | "/read" | "/first" | "/keep" => receiving(request).await,
-        "/big" => big(request.uri()),
-        path if path.starts_with("/call/") || path.starts_with("/keep-call/") => {
-            Ok(Response::new(Body::from(calling(path).await?)))
-        }
-        path if path.starts_with("/drop-call/") || path.starts_with("/hold-call/") => {
-            Ok(Response::new(Body::from(dropping(request.uri()).await?)))
-        }
-        _ => Ok(Response::new(Body::from(text(request.uri()).await?))),
-    }
+    let path = request.uri().path();
+    // Routed by the first segment of the path; the calls take the rest as their target.
+    let content = match path.split('/').nth(1).unwrap_or_default() {
+        "echo" | "read" | "first" | "keep" => return receiving(request).await,
+        "big" => return big(request.uri()),
+        "call" | "keep-call" | "upload" => calling(path).await?,
+        "leave-call" => leaving_call(path).await,
+        "drop-call" | "hold-call" => dropping(request.uri()).await?,
+        _ => text(request.uri()).await?,
+    };
+    Ok(Response::new(Body::from(content)))
 }
 
-/// `/call/<host>/<path>` and `/keep-call/<host>/<path>`.
+/// `/call/<host>/<path>`, `/keep-call/<host>/<path>` and `/upload/<host>/<path>`.
 async fn calling(path: &str) -> Result<String, Error> {
-    let (keep, target) = match path.strip_prefix("/keep-call/") {
-        Some(target) => (true, target),
-        None => (false, path.strip_prefix("/call/").unwrap_or_default()),
+    let (keep, target, method, body) = if let Some(target) = path.strip_prefix("/keep-call/") {
+        (true, target, Method::GET, Body::empty())
+    } else if let Some(target) = path.strip_prefix("/upload/") {
+        (false, target, Method::POST, Body::from(vec![b'x'; MIB]))
+    } else {
+        let target = path.strip_prefix("/call/").unwrap_or_default();
+        (false, target, Method::GET, Body::empty())
     };
-    let request = Request::get(format!("http://{target}"))
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("http://{target}"))
         .header("x-big-iron-hops", "0")
         .header("x-big-iron-caller", "forged")
-        .body(Body::empty())?;
+        .body(body)?;
     let answer = match Client::new().send(request).await {
         Ok(response) if keep => {
             lock(&KEPT_CALLS).push(response);
@@ -108,6 +130,38 @@ async fn calling(path: &str) -> Result<String, Error> {
     };
     lock(&LAST_CALL).clone_from(&answer);
     Ok(answer)
+}
+
+/// `/leave-call/<host>/<path>`.
+async fn leaving_call(path: &str) -> String {
+    let call = format!(
+        "/call/{}",
+        path.strip_prefix("/leave-call/").unwrap_or_default()
+    );
+    *lock(&LEFT) = Some(Left::Call(call));
+    // Looks again every few milliseconds, rather than waiting to be woken from another request's
+    // task.
+    loop {
+        if let Some(Left::Answered(answer)) =
+            lock(&LEFT).take_if(|left| matches!(left, Left::Answered(_)))
+        {
+            return answer;
+        }
+
+        task::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `/take-call?ms=N`.
+async fn taking_call(uri: &Uri) -> Result<String, Error> {
+    let Some(Left::Call(call)) = lock(&LEFT).take_if(|left| matches!(left, Left::Call(_))) else {
+        return Ok("nothing left\n".to_owned());
+    };
+
+    let answer = calling(&call).await?;
+    *lock(&LEFT) = Some(Left::Answered(answer));
+    task::sleep(Duration::from_millis(number(uri, "ms"))).await;
+    Ok("made\n".to_owned())
 }
 
 /// `/drop-call/<host>/<path>` and `/hold-call/<host>/<path>`.
@@ -153,6 +207,7 @@ async fn text(uri: &Uri) -> Result<String, Error> {
         }
 
         "/trap" | "/hang" | "/late" | "/fail" => waiting(uri).await?,
+        "/take-call" => taking_call(uri).await?,
         "/after" | "/linger" => working_on(uri),
         "/grow" | "/pin" | "/usepin" | "/last-call" => holding(uri)?,
         "/pad" | "/hoard" | "/streams" | "/try-grow" => taking(uri)?,

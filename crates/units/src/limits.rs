@@ -24,19 +24,23 @@
 //! (A stateless unit's bodies go with the store, at the end of the request.)
 //!
 //! A call the guest makes holds two bodies, the one it writes and the one it reads the answer
-//! from, and a store may have [`UNIT_CALLS`] calls open. Every body the guest writes, to a call
-//! or as an answer, is cut into pieces of at most [`UNIT_BODY_CHUNK`], and the host holds the
-//! piece being sent and one more; the answer holds what is left of the piece it last read,
-//! which comes from a guest on this machine, also cut into such pieces, or from a frame of the
-//! connection to another machine, which is smaller. That is four pieces, 256 KiB, a call, and
-//! 8 MiB for all of them. What another machine's answers have sent and nobody has read yet is
-//! held by the connection to that machine, at most its window of 5 MiB for every unit of this
-//! machine together, and counted here for none.
+//! from, and a store may have [`UNIT_CALLS`] calls open. Every body a guest writes, to a call or
+//! as an answer, is cut into pieces of at most [`UNIT_BODY_CHUNK`], and the host holds the piece
+//! being sent and one more: two pieces, 128 KiB, for the body of the call. The answer holds one
+//! piece of the callee's, as the callee's body, and what is left of the frame it last read. That
+//! frame is such a piece too, or a smaller frame of the connection to another machine, unless
+//! the callee is a WASI 0.3 guest on this machine that passed on, as its answer, a body it
+//! received: the host does not cut such a body, and its frames are those hyper read it in, each
+//! of which over HTTP/1 keeps the whole of hyper's read buffer, 408 KiB. That is at most
+//! 128 + 64 + 408 = 600 KiB a call, and 19 MiB for all of them. Nothing in the host cuts such a
+//! frame smaller: a piece cut from it would keep the same buffer. What another machine's answers
+//! have sent and nobody has read yet is held by the connection to that machine, at most its
+//! window of 5 MiB for every unit of this machine together, and counted here for none.
 //!
-//! Together some 158 MiB at the very most (96 + 16 + 12 + 26 + 8): less than two and a half
-//! times what a stateful unit may hold of linear memory
-//! ([`STATEFUL_MEMORY`](crate::STATEFUL_MEMORY)), 160 MiB, and, for a stateless one, whose bodies
-//! of requests are not counted, some 132 MiB, less than five times what one of its requests may
+//! Together some 169 MiB at the very most (96 + 16 + 12 + 26 + 19): less than two and three
+//! quarter times what a stateful unit may hold of linear memory
+//! ([`STATEFUL_MEMORY`](crate::STATEFUL_MEMORY)), 176 MiB, and, for a stateless one, whose bodies
+//! of requests are not counted, some 143 MiB, less than five times what one of its requests may
 //! ([`UNIT_MEMORY`](crate::UNIT_MEMORY)).
 
 use wasmtime::ResourceLimiter;

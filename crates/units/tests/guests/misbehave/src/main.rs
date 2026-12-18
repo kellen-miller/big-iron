@@ -7,7 +7,9 @@ use std::hint::black_box;
 
 use futures_lite::stream;
 use wstd::http::body::Bytes;
-use wstd::http::{Body, Client, Error, ErrorCode, Method, Request, Response, StatusCode};
+use wstd::http::{
+    Body, Client, Error, ErrorCode, HeaderValue, Method, Request, Response, StatusCode,
+};
 use wstd::time::Duration;
 
 /// Answers `GET /` with `misbehave`; see each function for the other paths.
@@ -42,9 +44,13 @@ fn not_found() -> Result<Response<Body>, Error> {
     Ok(response)
 }
 
+/// Bytes `/upload` sends.
+const UPLOAD: usize = 1024 * 1024;
+
 /// The paths that wait for something: `/slow` answers `slow` after 200 ms, `/fetch` tries a host
-/// outside, `/call/<host>/<path>` calls `http://<host>/<path>`, and `/held-call/<host>/<path>`
-/// does so as [`holding_call`] says. `None` for any other path.
+/// outside, `/call/<host>/<path>` calls `http://<host>/<path>`, `/upload/<host>/<path>` posts
+/// [`UPLOAD`] bytes to it, and `/held-call/<host>/<path>` calls it as [`holding_call`] says.
+/// `None` for any other path.
 async fn waiting(path: &str) -> Result<Option<Response<Body>>, Error> {
     let content = match path {
         "/slow" => {
@@ -58,10 +64,14 @@ async fn waiting(path: &str) -> Result<Option<Response<Body>>, Error> {
                 return holding_call(target).await.map(Some);
             }
 
-            match path.strip_prefix("/call/") {
-                Some(target) => calling(target).await?,
-                None => return Ok(None),
-            }
+            let request = if let Some(target) = path.strip_prefix("/upload/") {
+                Request::post(format!("http://{target}")).body(Body::from(vec![b'x'; UPLOAD]))?
+            } else if let Some(target) = path.strip_prefix("/call/") {
+                Request::get(format!("http://{target}")).body(Body::empty())?
+            } else {
+                return Ok(None);
+            };
+            calling(request).await?
         }
     };
     Ok(Some(Response::new(Body::from(content))))
@@ -96,12 +106,12 @@ fn cut() -> Body {
     }))
 }
 
-/// Calls `http://<target>`, trying to set a header that is the machine's, and answers with the
-/// status and body it got, or the `wasi:http` error code.
-async fn calling(target: &str) -> Result<String, Error> {
-    let request = Request::get(format!("http://{target}"))
-        .header("x-big-iron-hops", "0")
-        .body(Body::empty())?;
+/// Sends `request`, trying to set a header that is the machine's, and answers with the status
+/// and body it got, or the `wasi:http` error code.
+async fn calling(mut request: Request<Body>) -> Result<String, Error> {
+    request
+        .headers_mut()
+        .insert("x-big-iron-hops", HeaderValue::from_static("0"));
     let mut response = match Client::new().send(request).await {
         Ok(response) => response,
         Err(error) => {

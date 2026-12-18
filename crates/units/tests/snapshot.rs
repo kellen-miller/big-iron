@@ -246,6 +246,20 @@ async fn a_fragmented_memory_that_a_second_module_imports_is_refused_and_keeps_t
 }
 
 #[tokio::test]
+async fn a_component_with_a_module_whose_state_wizer_cannot_read_serves_and_is_not_movable() {
+    // A module with a memory, and one with a mutable `i32` global starting at 0, neither with an
+    // export section, which Wizer adds the accessors for their state to.
+    let memory = module(&[section(5, &[1, 0, 1])]);
+    let global = module(&[section(6, &[1, 0x7f, 1, 0x41, 0, 0x0b])]);
+    for stateful in [memory, global] {
+        let component = with_modules(&component(STATEFUL), &stateful, 1);
+        let (units, unit) = counting(&component).await;
+
+        assert_not_movable(&units, unit, "no export section").await;
+    }
+}
+
+#[tokio::test]
 async fn a_restored_unit_continues_the_count_and_the_history() {
     let (source, unit) = started(COUNTER).await;
     for count in 1..=3 {

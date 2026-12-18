@@ -6,9 +6,9 @@
 //! - [`supervise`], the supervisor, runs outside the store loop, because nothing inside it can be
 //!   relied on while a guest computes: timers there do not fire and a guest cannot be cancelled.
 //!   It ends a request's wait for its caller at [`UNIT_DEADLINE`], and when a request is still
-//!   in flight [`STUCK_GRACE`] later it ends the driver task and starts a fresh instance. It also
-//!   starts a fresh instance when the driver ends by itself: a trap, a panic or the memory cap
-//!   kills the store, and every request in it.
+//!   in flight [`STUCK_GRACE`](crate::STUCK_GRACE) later it ends the driver task and starts a
+//!   fresh instance. It also starts a fresh instance when the driver ends by itself: a trap, a
+//!   panic or the memory cap kills the store, and every request in it.
 //!
 //! A request is in flight from the moment its turn is given until nothing of it is left: the
 //! driver has handed its answer to the caller, the response body has ended or been dropped, and
@@ -35,10 +35,10 @@
 //! The supervisor enforces deadlines while it starts a fresh instance too: no driver runs then,
 //! and a caller waits no longer than its deadline for a unit that is restarting.
 //!
-//! The calls a request's guest makes are the request's (see [`crate::calls`]): the driver tells
-//! the store's task-group hook which request each group is, and that hook tells the store's
-//! `wasi:http` hooks whose code runs. A request's calls end when it leaves flight, and at its
-//! deadline, whatever the guest still does.
+//! A call is the request's whose task sends it (see [`crate::calls`]): the driver tells the
+//! store's task-group hook which request each group is, and that hook tells the store's
+//! `wasi:http` hooks whose task runs, and how deep the deepest request in flight is. A request's
+//! calls end when it leaves flight, and at its deadline, whatever the guest still does.
 //!
 //! A call waits for a turn at its callee only while the callee is frozen, and holds its caller's
 //! turn meanwhile. A move of the caller therefore waits for the call as for any request in
@@ -54,20 +54,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wasmtime::component::{Instance, Linker};
 use wasmtime::{Engine, Store};
 use wasmtime_wasi_http::WasiBody;
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 
-use crate::calls::{CallHooks, Origin};
+use crate::calls::{CallHooks, Origin, Sending};
 use crate::limits::{UNIT_BODIES, UNIT_CALLS};
 use crate::snapshot::Handles;
 use crate::{
     CaptureError, Compiled, EpochTicks, Outbound, Queue, Restart, START_LIMIT, STATEFUL_MEMORY,
-    STATEFUL_TURNS, STUCK_GRACE, UNIT_DEADLINE, UnitError, UnitId, UnitState, Units,
-    compile_blocking, new_store,
+    STATEFUL_TURNS, UNIT_DEADLINE, UnitError, UnitId, UnitState, Units, compile_blocking,
+    new_store,
 };
 pub(crate) use caller::Turn;
 use caller::{Answer, BodyHold, BodySlot, Registered};
@@ -297,7 +296,7 @@ impl Unit {
     /// of its guest tasks and tells the store's calls which request makes them.
     pub(crate) async fn instantiate(&self, build: &Build) -> Result<Started, UnitError> {
         let invalid = |error: wasmtime::Error| UnitError::InvalidComponent(format!("{error:#}"));
-        let entered = Arc::new(Mutex::new(None));
+        let entered = Sending::none();
         let hooks = CallHooks {
             outbound: Arc::clone(&self.outbound),
             running: Arc::clone(&entered),
@@ -573,177 +572,5 @@ impl Unit {
         let forgotten = self.requests().by_id.remove(&id);
         drop(forgotten);
         self.changed.notify_one();
-    }
-
-    /// Fails every request in flight with `error` and forgets them: the instance that served them
-    /// is gone, so no work on them is left.
-    fn fail_all(&self, error: &UnitError) {
-        // Dropped once the lock is released.
-        let failed = std::mem::take(&mut self.requests().by_id);
-        for (_, mut request) in failed {
-            if let Some(fail) = request.fail.take() {
-                drop(fail.send(error.clone()));
-            }
-        }
-
-        self.changed.notify_one();
-    }
-
-    /// Waits until the next moment a request runs out of time or the unit is found stuck, as the
-    /// requests are now; forever while none is in flight. Whoever waits for it waits for
-    /// [`Unit::changed`] too, which says that the moment may have moved.
-    fn next_check(&self) -> impl Future<Output = ()> + use<> {
-        let at = self
-            .requests()
-            .by_id
-            .values()
-            .map(|request| {
-                if request.fail.is_some() {
-                    request.turn + UNIT_DEADLINE
-                } else {
-                    request.turn + UNIT_DEADLINE + STUCK_GRACE
-                }
-            })
-            .min();
-        async move {
-            match at {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        }
-    }
-
-    /// Fails for their callers the requests past [`UNIT_DEADLINE`] and drops their response
-    /// bodies, so that a caller that does not read cannot keep a request in flight. A request
-    /// the driver never took leaves flight then (see [`InFlight::over`]). A guest still
-    /// answering, or still working after its answer, carries on. Returns whether any request is
-    /// still in flight [`STUCK_GRACE`] after its deadline, which only one the driver took can be.
-    fn enforce(&self, now: Instant) -> bool {
-        let mut requests = self.requests();
-        let mut origins = Vec::new();
-        let mut bodies = Vec::new();
-        for request in requests.by_id.values_mut() {
-            if now < request.turn + UNIT_DEADLINE {
-                continue;
-            }
-
-            if let Some(fail) = request.fail.take() {
-                drop(fail.send(UnitError::DeadlineExceeded));
-            }
-
-            origins.extend(request.origin.clone());
-            bodies.extend(request.body.take());
-        }
-
-        let over: Vec<u64> = requests
-            .by_id
-            .iter()
-            .filter(|(_, request)| request.over())
-            .map(|(id, _)| *id)
-            .collect();
-        let left: Vec<InFlight> = over
-            .iter()
-            .filter_map(|id| requests.by_id.remove(id))
-            .collect();
-        let stuck = requests
-            .by_id
-            .values()
-            .any(|request| now >= request.turn + UNIT_DEADLINE + STUCK_GRACE);
-        drop(requests);
-
-        // The guest may go on, but its calls stop.
-        for origin in origins {
-            origin.end();
-        }
-
-        // Dropping the body ends the guest's write; the guest's task can then end.
-        for body in bodies {
-            let cut = body.lock().unwrap_or_else(PoisonError::into_inner).take();
-            drop(cut);
-        }
-
-        drop(left);
-        self.changed.notify_one();
-
-        stuck
-    }
-
-    /// Fails everything in flight, reports the restart and starts a fresh instance. Returns its
-    /// driver, or `None` when the unit is gone, also while it starts, or could not start again.
-    /// A unit that could not start again is dead with the reason: its queue is closed, and the
-    /// orders to capture in it are answered with the reason.
-    ///
-    /// Wherever this leaves the unit without a driver, which ends the supervisor, it sees the
-    /// unit gone or dead first and fails the requests after. That order is the safe one:
-    /// [`Unit::admit`] registers a request before it looks whether the unit is gone or dead, so
-    /// a request either registered before the failing, which fails it, or looks after this
-    /// saw the unit gone or dead, and sees it too. Failing first and looking after would miss a
-    /// request that registered in between, saw the unit there and queued its job, with no driver
-    /// left to answer it and nobody to fail it: its caller would wait forever.
-    async fn restart(
-        self: &Arc<Self>,
-        restart: Restart,
-        error: UnitError,
-    ) -> Option<JoinHandle<Restart>> {
-        self.fail_all(&error);
-        if self.gone.is_closed() {
-            // Requests that registered since the failing above.
-            self.fail_all(&UnitError::Gone);
-            return None;
-        }
-
-        let reason = restart.reason;
-        // A feed nobody reads any more is not an error.
-        drop(
-            self.feed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .send((self.id, restart)),
-        );
-        let error = match self.start_enforcing().await? {
-            Ok(started) => return Some(tokio::spawn(drive(Arc::clone(self), started))),
-            Err(error) => error,
-        };
-
-        let reason = format!("could not start again after {reason:?}: {error}");
-        *self.dead.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.clone());
-        // Requests that took a turn while the new instance failed to start.
-        self.fail_all(&UnitError::InvalidComponent(reason.clone()));
-        // No driver holds the queue: the last one has ended, and no other will start.
-        let mut queue = self.queue.lock().await;
-        queue.close();
-        while let Ok(work) = queue.try_recv() {
-            if let Work::Capture(order) = work {
-                drop(order.reply.send(Err(CaptureError::Host(reason.clone()))));
-            }
-        }
-
-        None
-    }
-
-    /// Starts a fresh instance, which can take a compile and [`START_LIMIT`], and enforces the
-    /// deadlines of the requests admitted meanwhile as at any other time. No driver runs, so none
-    /// of them is taken and none can be stuck: each fails at its deadline and leaves flight.
-    /// `None` when the unit is unloaded first, which ends the start, with every request failed.
-    async fn start_enforcing(&self) -> Option<Result<Started, UnitError>> {
-        let starting = self.start_fresh();
-        tokio::pin!(starting);
-        loop {
-            let check = self.next_check();
-            tokio::select! {
-                biased;
-                // `gone` has no permits, so waiting for one ends only when it is closed. Seen
-                // first, failed after: see `restart`.
-                _ = self.gone.acquire() => {
-                    self.fail_all(&UnitError::Gone);
-                    return None;
-                }
-                started = &mut starting => return Some(started),
-                () = check => {
-                    self.enforce(Instant::now());
-                }
-                () = self.changed.notified() => {}
-            }
-        }
     }
 }
