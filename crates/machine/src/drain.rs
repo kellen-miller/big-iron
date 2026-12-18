@@ -63,6 +63,8 @@ fn progress(state: &State, node: NodeId) -> Progress {
 /// proposes `FinishDrain` every [`PROPOSE_EVERY`] for as long as the state shows the machine
 /// still draining and empty. If a unit or a move reaches the machine before the proposal applies,
 /// the state rejects it, and the ports open again and the wait for an empty machine starts over.
+/// While the voters would be left without a majority, the state rejects it too; the machine stays
+/// empty and closed, and proposes again until another voter that is down has been replaced.
 /// It ends when the machine is not draining any more, which is when it is marked down, and the
 /// ports stay closed: the machine is stopping.
 pub(crate) async fn run(consensus: Arc<Consensus>, ingress: Arc<Ingress>, node: NodeId) {
@@ -112,7 +114,8 @@ pub(crate) async fn run(consensus: Arc<Consensus>, ingress: Arc<Ingress>, node: 
 
 /// Proposes `FinishDrain` for `node` once, waiting at most [`CALL_LIMIT`]. Whether it was
 /// applied is read from the state, by [`run`], not from here: a rejection is expected when
-/// something reached the machine after the proposer looked.
+/// something reached the machine after the proposer looked, or while a voter that is down has not
+/// been replaced.
 async fn propose_finish(consensus: &Consensus, node: NodeId) {
     let finish = Command::Machine(MachineCommand::FinishDrain { node });
     match tokio::time::timeout(CALL_LIMIT, consensus.propose_through_leader(finish)).await {

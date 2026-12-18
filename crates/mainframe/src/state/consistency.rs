@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 
-use super::{MOVES_AT_ONCE, MachineStatus, NodeId, State};
+use super::{AppFate, MOVES_AT_ONCE, MachineStatus, NodeId, State};
+use crate::app::AppName;
 
 impl State {
     /// Checks that the numbers and names of the state agree with each other.
@@ -21,21 +22,41 @@ impl State {
     }
 
     /// A draining machine has the record of its drain, and a machine that is not draining and
-    /// never was has none; one that went down may have it. The drain's first move id was the
-    /// next one when it began, and the counter only grows, so it is at most the next one now.
+    /// never was has none; one that went down may have it. Every app placed on a draining
+    /// machine is in its record: nothing is placed on a draining machine, so it was there when
+    /// the drain began. Every app of a record is deployed, an app is staying exactly while it is
+    /// placed on the machine, and one that moved moved to a registered machine.
     fn check_drains(&self) -> Result<(), &'static str> {
-        for record in self.machines.values() {
+        for (node, record) in &self.machines {
             let as_status_says = match record.status {
                 MachineStatus::Joining | MachineStatus::Up => record.drain.is_none(),
                 MachineStatus::Draining => record.drain.is_some(),
                 MachineStatus::Down => true,
             };
             require(as_status_says, "MachineRecord.drain")?;
-            if let Some(drain) = &record.drain {
-                require(
-                    (1..=self.next_move_id()).contains(&drain.first_move_id),
-                    "DrainRecord.first_move_id",
-                )?;
+            let Some(drain) = &record.drain else {
+                continue;
+            };
+
+            let placed_here = |app: &AppName| {
+                self.placements
+                    .get(app)
+                    .is_some_and(|placement| placement.node == *node)
+            };
+            require(
+                self.placements.iter().all(|(app, placement)| {
+                    placement.node != *node || drain.apps.contains_key(app)
+                }),
+                "DrainRecord.apps",
+            )?;
+            for (app, fate) in &drain.apps {
+                require(self.apps.contains_key(app), "DrainedApp.app")?;
+                let fits = match fate {
+                    AppFate::Staying { .. } => placed_here(app),
+                    AppFate::Moved { to } => self.machines.contains_key(to),
+                    AppFate::Left { .. } => record.status == MachineStatus::Down,
+                };
+                require(fits, "DrainedApp.fate")?;
             }
         }
 

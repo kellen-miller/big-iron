@@ -103,7 +103,7 @@ impl From<MoveFailure> for proto::MoveFailure {
 }
 
 /// Refuses the zero value and any value this build does not know.
-fn move_failure(
+pub(super) fn move_failure(
     field: &'static str,
     failure: EnumValue<proto::MoveFailure>,
 ) -> Result<MoveFailure, WireError> {

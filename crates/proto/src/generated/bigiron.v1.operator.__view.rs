@@ -1806,6 +1806,13 @@ pub struct StatusView<'a> {
     ///
     /// Field 5: `last_move_id`
     pub last_move_id: u64,
+    /// Present while a change of voters is under way: the set being replaced, in ascending order,
+    /// whose majority is still needed as well as the newest set's.
+    ///
+    /// Field 6: `replaced_voters`
+    pub replaced_voters: ::buffa::MessageFieldView<
+        super::super::__buffa::view::NodeSetView<'a>,
+    >,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for StatusView<'a> {
@@ -1865,6 +1872,27 @@ impl<'a> ::buffa::MessageView<'a> for StatusView<'a> {
                     ::buffa::encoding::WireType::Varint,
                 )?;
                 view.last_move_id = ::buffa::types::decode_uint64(&mut cur)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                match view.replaced_voters.as_mut() {
+                    Some(existing) => {
+                        ::buffa::MessageView::merge_into_view(existing, sub, __sub_ctx)?
+                    }
+                    None => {
+                        view.replaced_voters = ::buffa::MessageFieldView::set(
+                            <super::super::__buffa::view::NodeSetView as ::buffa::MessageView>::decode_view_ctx(
+                                sub,
+                                __sub_ctx,
+                            )?,
+                        );
+                    }
+                }
             }
             1u32 => {
                 ::buffa::encoding::check_wire_type(
@@ -1968,6 +1996,15 @@ impl<'a> ::buffa::MessageView<'a> for StatusView<'a> {
                 None => ::buffa::MessageField::none(),
             },
             last_move_id: self.last_move_id,
+            replaced_voters: match self.replaced_voters.as_option() {
+                Some(v) => {
+                    ::buffa::MessageField::<
+                        super::super::NodeSet,
+                        ::buffa::Inline<super::super::NodeSet>,
+                    >::some(v.to_owned_from_source(__buffa_src)?)
+                }
+                None => ::buffa::MessageField::none(),
+            },
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -2013,6 +2050,14 @@ impl<'a> ::buffa::ViewEncode<'a> for StatusView<'a> {
         }
         if self.last_move_id != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.last_move_id) as u64;
+        }
+        if self.replaced_voters.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.replaced_voters.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
@@ -2062,6 +2107,14 @@ impl<'a> ::buffa::ViewEncode<'a> for StatusView<'a> {
         }
         if self.last_move_id != 0u64 {
             ::buffa::types::put_uint64_field(5u32, self.last_move_id, buf);
+        }
+        if self.replaced_voters.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.replaced_voters.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2192,6 +2245,16 @@ impl StatusOwnedView {
     #[must_use]
     pub fn last_move_id(&self) -> u64 {
         self.0.reborrow().last_move_id
+    }
+    /// Present while a change of voters is under way: the set being replaced, in ascending order,
+    /// whose majority is still needed as well as the newest set's.
+    ///
+    /// Field 6: `replaced_voters`
+    #[must_use]
+    pub fn replaced_voters(
+        &self,
+    ) -> &::buffa::MessageFieldView<super::super::__buffa::view::NodeSetView<'_>> {
+        &self.0.reborrow().replaced_voters
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<StatusView<'static>>> for StatusOwnedView {
@@ -4063,6 +4126,11 @@ impl ::buffa::HasMessageView for super::super::DecommissionRequest {
 pub struct DecommissionResponseView<'a> {
     /// Field 1: `outcome`
     pub outcome: ::buffa::MessageFieldView<super::super::__buffa::view::OutcomeView<'a>>,
+    /// The node of the machine the command proposed the drain of: the one machine of the name that
+    /// was not down. Absent when every machine of the name is down and nothing was proposed.
+    ///
+    /// Field 2: `node`
+    pub node: ::core::option::Option<u64>,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for DecommissionResponseView<'a> {
@@ -4116,6 +4184,13 @@ impl<'a> ::buffa::MessageView<'a> for DecommissionResponseView<'a> {
                     }
                 }
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                view.node = Some(::buffa::types::decode_uint64(&mut cur)?);
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -4153,6 +4228,7 @@ impl<'a> ::buffa::MessageView<'a> for DecommissionResponseView<'a> {
                 }
                 None => ::buffa::MessageField::none(),
             },
+            node: self.node,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -4172,6 +4248,9 @@ impl<'a> ::buffa::ViewEncode<'a> for DecommissionResponseView<'a> {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if let Some(v) = self.node {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -4190,6 +4269,9 @@ impl<'a> ::buffa::ViewEncode<'a> for DecommissionResponseView<'a> {
                 buf,
             );
             self.outcome.write_to(__cache, buf);
+        }
+        if let Some(v) = self.node {
+            ::buffa::types::put_uint64_field(2u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -4292,6 +4374,14 @@ impl DecommissionResponseOwnedView {
         &self,
     ) -> &::buffa::MessageFieldView<super::super::__buffa::view::OutcomeView<'_>> {
         &self.0.reborrow().outcome
+    }
+    /// The node of the machine the command proposed the drain of: the one machine of the name that
+    /// was not down. Absent when every machine of the name is down and nothing was proposed.
+    ///
+    /// Field 2: `node`
+    #[must_use]
+    pub fn node(&self) -> ::core::option::Option<u64> {
+        self.0.reborrow().node
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<DecommissionResponseView<'static>>>

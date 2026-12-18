@@ -5,7 +5,7 @@ use std::error::Error;
 use std::time::Duration;
 
 use bi::Operator;
-use big_iron_mainframe::{AppName, DrainRecord, MachineStatus, MoveEnd, Status};
+use big_iron_mainframe::{AppFate, AppName, MachineStatus, NodeId, Status};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::app_move::plain;
@@ -73,47 +73,59 @@ pub(crate) async fn decommission(operator: &Operator, name: &str) -> Result<(), 
 }
 
 /// What became of each app the drain of `name` recorded, in name order, from a status that shows
-/// the machine down.
+/// the machine down, read from the drain's record alone: the mainframe writes there what became
+/// of each app as it happens.
 ///
-/// An app moved with its state when its last move is from the machine, one of the drain's, and
-/// completed. Otherwise it started fresh, on the machine it is placed on, for the reason the last
-/// move was given up if that was a move of the drain from the machine, or because the machine
-/// stopped before the app could be moved; or it is not placed.
+/// An app moved with its state when the record says so, to the machine it names. Otherwise the
+/// machine went down with it: it started fresh on the machine it is placed on now, for the reason
+/// its last move away was given up, or because the machine stopped before it could be moved; or
+/// it is not placed yet.
 ///
-/// The drain is the newest of the machines of that name, so a name that was decommissioned before
-/// is said again as it was. A machine that never drained held nothing.
+/// When several machines of the name drained, the record of the one listed last is said. A
+/// machine that never drained held nothing.
 fn fates<'a>(status: &'a Status, name: &str) -> Vec<(&'a AppName, Fate)> {
-    let drain: Option<&DrainRecord> = status
+    let Some(drain) = status
         .machines
         .iter()
         .filter(|line| line.name == name)
         .filter_map(|line| line.drain.as_ref())
-        .max_by_key(|drain| drain.first_move_id);
-    let first_move_id = drain.map_or(0, |drain| drain.first_move_id);
-    status
+        .next_back()
+    else {
+        return Vec::new();
+    };
+
+    let machine_name = |node: NodeId| {
+        status
+            .machines
+            .iter()
+            .find(|line| line.node == node)
+            .map_or_else(|| format!("{node:016x}"), |line| line.name.clone())
+    };
+    let placed_on = |app: &AppName| {
+        status
+            .apps
+            .iter()
+            .find(|line| line.name == *app)
+            .and_then(|line| line.placed_on.clone())
+    };
+    drain
         .apps
         .iter()
-        .filter(|line| drain.is_some_and(|drain| drain.apps.contains(&line.name)))
-        .map(|line| {
-            let last = line
-                .last_move
-                .as_ref()
-                .filter(|last| last.from == name && last.id >= first_move_id);
-            let fate = match (last, &line.placed_on) {
-                (Some(last), _) if matches!(last.end, MoveEnd::Completed { .. }) => Fate::Moved {
-                    to: last.to.clone(),
+        .map(|(app, fate)| {
+            let fate = match (*fate, placed_on(app)) {
+                (AppFate::Moved { to }, _) => Fate::Moved {
+                    to: machine_name(to),
                 },
 
                 (_, None) => Fate::Waiting,
-                (last, Some(on)) => Fate::Fresh {
-                    on: on.clone(),
-                    why: match last.map(|last| last.end) {
-                        Some(MoveEnd::Aborted(failure)) => plain(failure),
-                        _ => "the machine stopped before it could be moved",
-                    },
-                },
+                (AppFate::Staying { given_up } | AppFate::Left { given_up }, Some(on)) => {
+                    Fate::Fresh {
+                        on,
+                        why: given_up.map_or("the machine stopped before it could be moved", plain),
+                    }
+                }
             };
-            (&line.name, fate)
+            (app, fate)
         })
         .collect()
 }

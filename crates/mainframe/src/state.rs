@@ -115,15 +115,29 @@ pub enum MachineStatus {
     Draining,
 }
 
-/// What a machine held when its drain began, kept while it drains and after it went down from
-/// draining. No time is recorded: the leader counts a drain's limit on its own clock.
+/// What a machine held when its drain began, and what became of each of those apps, kept while
+/// it drains and after it went down from draining. No time is recorded: the leader counts a
+/// drain's limit on its own clock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DrainRecord {
-    /// [`State::next_move_id`] when the drain began: a move of the drain has this id or a larger
-    /// one, so a move of a unit that ended before the drain is not taken for one of the drain's.
-    pub first_move_id: u64,
-    /// The apps placed on the machine when the drain began.
-    pub apps: BTreeSet<AppName>,
+    /// The apps placed on the machine when the drain began, each with what became of it.
+    pub apps: BTreeMap<AppName, AppFate>,
+}
+
+/// What became of one app a drain recorded, written when it happened: when a move of the app
+/// away from the draining machine ended, and when the machine went down with the app still on
+/// it. A move that was already under way when the drain began counts. `Moved` and `Left` are
+/// final: nothing that happens to the app later, a move elsewhere or a deploy, changes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum AppFate {
+    /// The unit is still on the draining machine. `given_up` is why the last move of it away
+    /// from the machine was given up, if one was.
+    Staying { given_up: Option<MoveFailure> },
+    /// The unit moved to `to` with its state.
+    Moved { to: NodeId },
+    /// The machine went down with the unit on it, so the unit starts fresh wherever the app is
+    /// placed next. `given_up` is as it was while the unit was staying.
+    Left { given_up: Option<MoveFailure> },
 }
 
 /// What a key asks to be admitted as, and what it was admitted as.
@@ -250,6 +264,9 @@ pub struct Status {
     pub machines: Vec<MachineStatusLine>,
     /// The newest voter set, in ascending order.
     pub voters: Vec<NodeId>,
+    /// While a change of voters is under way, the set being replaced, in ascending order: its
+    /// majority is still needed as well as the newest set's. `None` once the change is over.
+    pub replaced_voters: Option<Vec<NodeId>>,
     /// Sorted by name.
     pub apps: Vec<AppStatusLine>,
     pub storage: StorageStatus,
@@ -299,8 +316,8 @@ pub struct MachineStatusLine {
     pub status: MachineStatus,
     /// Whether the node is in the newest voter set.
     pub voter: bool,
-    /// What the machine held when its drain began, while it drains and after it went down from
-    /// draining.
+    /// What the machine held when its drain began and what became of it, while it drains and
+    /// after it went down from draining.
     pub drain: Option<DrainRecord>,
 }
 
@@ -445,6 +462,34 @@ impl State {
         self.replaced_voters.as_ref()
     }
 
+    /// Whether `node` can stop being counted on as a voter: in every voter set in force that has
+    /// it (the voters, and the replaced voters while a change of voters is half done), the other
+    /// members whose status `counted` accepts are a majority of that set. A machine in no set
+    /// always can. A down voter is replaced only once a spare is ready, and the replacement
+    /// itself needs a majority of the old set, so a mainframe that let its voters fall below a
+    /// majority could never commit again. `Drain` asks it counting members neither down nor
+    /// draining, `FinishDrain` members not down.
+    #[must_use]
+    pub fn can_stop_voting(&self, node: NodeId, counted: impl Fn(MachineStatus) -> bool) -> bool {
+        [Some(&self.voters), self.replaced_voters.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|set| set.contains(&node))
+            .all(|set| {
+                let others = set
+                    .iter()
+                    .filter(|other| {
+                        **other != node
+                            && self
+                                .machines
+                                .get(other)
+                                .is_some_and(|record| counted(record.status))
+                    })
+                    .count();
+                2 * others > set.len()
+            })
+    }
+
     /// Members that do not vote.
     #[must_use]
     pub fn learners(&self) -> &BTreeSet<NodeId> {
@@ -533,6 +578,10 @@ impl State {
         Status {
             machines,
             voters: self.voters.iter().copied().collect(),
+            replaced_voters: self
+                .replaced_voters
+                .as_ref()
+                .map(|voters| voters.iter().copied().collect()),
             apps,
             storage: StorageStatus {
                 used: u64::try_from(self.apps_bytes()).unwrap_or(u64::MAX),

@@ -14,8 +14,8 @@ use std::time::Duration;
 use bi::Operator;
 use big_iron_identity::{Authority, JoinAddress, KeyDigest, PendingIdentity};
 use big_iron_mainframe::{
-    AppName, AppStatusLine, Component, LastMoveStatus, MoveEnd, MoveFailure, MoveStatus,
-    OperatorGrant, Status, StorageStatus,
+    AppName, AppStatusLine, Component, LastMoveStatus, MachineStatus, MoveEnd, MoveFailure,
+    MoveStatus, OperatorGrant, Status, StorageStatus,
 };
 use command_line::bi;
 use formation::{
@@ -214,9 +214,19 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
             "connected",
             "leader",
             "machines",
+            "replaced_voters",
             "storage",
             "voters"
         ]
+    );
+    // Null once the change of voters that made three is over, and the set replaced until then.
+    let replaced = &status["replaced_voters"];
+    assert!(
+        replaced.is_null()
+            || replaced
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().all(Value::is_u64)),
+        "{replaced}"
     );
     assert!(status["authority"].is_string());
     assert!(status["connected"].is_boolean());
@@ -338,6 +348,7 @@ async fn the_status_shows_a_move_in_progress_and_the_last_move() -> TestResult {
     let status = Status {
         machines: Vec::new(),
         voters: Vec::new(),
+        replaced_voters: None,
         apps,
         storage: StorageStatus { used: 0, budget: 1 },
         last_move_id: 4,
@@ -384,6 +395,38 @@ async fn the_status_shows_a_move_in_progress_and_the_last_move() -> TestResult {
     assert!(apps[3]["last_move"].is_null());
 
     machine.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decommission_that_would_leave_the_voters_without_a_majority_is_refused() -> TestResult {
+    let config = scratch("decommission-refused")?.join("operator.toml");
+    let grant = Operator::init(&config, OPERATOR)?;
+    let founder = found("first", Ipv4Addr::LOCALHOST, &grant).await?;
+    let operator = Operator::connect(&config, &founder.join_address(), Vec::new()).await?;
+
+    // The founder is the only voter: retiring it would leave nobody who can vote.
+    let output = bi(&config, &["machine", "decommission", "first"]).await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains(
+            "the voters would be left without a majority: add a machine, or wait until the \
+             voter retired before has been replaced"
+        ),
+        "{stderr}"
+    );
+    let status = operator.status().await?;
+    let statuses: Vec<MachineStatus> = status
+        .status
+        .machines
+        .iter()
+        .map(|line| line.status)
+        .collect();
+    assert_eq!(statuses, [MachineStatus::Up]);
+
+    founder.stop().await;
     Ok(())
 }
 

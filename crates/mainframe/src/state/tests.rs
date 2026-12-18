@@ -598,6 +598,10 @@ fn two_voter_sets_mean_a_change_of_voters_is_half_done() {
     let status = state.status();
     assert_eq!(status.voters, vec![FOUNDER, 20, 21]);
     assert!(status.machines.iter().all(|line| line.voter));
+    // The status says the change is under way, and when it is over.
+    assert_eq!(status.replaced_voters, Some(vec![FOUNDER]));
+    state.set_membership(vec![set(&[FOUNDER, 20, 21])], set(&[]));
+    assert_eq!(state.status().replaced_voters, None);
 }
 
 #[test]
@@ -715,3 +719,4 @@ mod apps;
 mod consistency;
 mod drain;
 mod moves;
+mod voters;

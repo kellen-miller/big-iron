@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use crate::app::AppName;
 use crate::placement;
 use crate::state::{
-    Command, DrainRecord, MachineCommand, MachineStatus, MoveCommand, MoveEnd, MoveFailure, NodeId,
+    AppFate, Command, DrainRecord, MachineCommand, MachineStatus, MoveCommand, MoveFailure, NodeId,
     State,
 };
 
@@ -36,11 +36,12 @@ const RETRY_AFTER: u64 = 2;
 ///    unit to the machine [`placement`] chooses, with the next move id. The unit whose last
 ///    attempt in this drain is the oldest goes first, so a unit that is always busy does not
 ///    keep the others from being tried. The state's one move at a time may reject it; it is
-///    proposed again on a later pass. A unit can be tried again unless its last move is from this
-///    machine, is one of this drain's, and was given up as `HoldsHandles`, `Full` or
+///    proposed again on a later pass. A unit can be tried again unless the drain's record says
+///    its last move away from this machine was given up as `HoldsHandles`, `Full` or
 ///    `NotMovable`: `Busy`, `TargetFailed` and `TimedOut` are tried again, once [`RETRY_AFTER`]
-///    seconds have passed since that move ended. When every unit that can be tried is waiting
-///    for that, nothing is proposed.
+///    seconds have passed since that move ended. A move given up before the drain began is not
+///    in the record and does not count. When every unit that can be tried is waiting for that,
+///    nothing is proposed.
 /// 3. Units are placed on it and none can be tried: `MarkDown`.
 ///
 /// A draining machine with nothing placed on it gets nothing. It finishes the drain itself.
@@ -90,17 +91,18 @@ fn step(
                 .is_some_and(|placed| placed.node == node)
         })
         .map(|(app, _)| {
-            let attempt = state
-                .last_move(app)
-                .filter(|last| last.from == node && last.id >= drain.first_move_id);
-            let given_up = attempt.is_some_and(|last| {
-                matches!(
-                    last.end,
-                    MoveEnd::Aborted(
-                        MoveFailure::HoldsHandles | MoveFailure::Full | MoveFailure::NotMovable
-                    )
-                )
-            });
+            // The record says whether a move of the unit from the machine was given up in this
+            // drain, and why; that move is then the unit's last, as nothing moves to a draining
+            // machine and a deploy forgets it.
+            let failure = match drain.apps.get(app) {
+                Some(AppFate::Staying { given_up }) => *given_up,
+                _ => None,
+            };
+            let attempt = failure.and_then(|_| state.last_move(app));
+            let given_up = matches!(
+                failure,
+                Some(MoveFailure::HoldsHandles | MoveFailure::Full | MoveFailure::NotMovable)
+            );
             Unit {
                 app,
                 attempt: attempt.map_or(0, |last| last.id),

@@ -6,9 +6,10 @@ use std::fmt;
 use big_iron_identity::{JoinCode, KeyDigest};
 
 use super::{
-    Claim, DrainRecord, MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus, MoveFailure,
-    NodeId, Outcome, State,
+    AppFate, Claim, DrainRecord, MAX_COMMISSIONS, MachineInfo, MachineRecord, MachineStatus,
+    MoveEnd, MoveFailure, NodeId, Outcome, State,
 };
+use crate::app::AppName;
 
 /// A change to the machines of the mainframe.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,14 +29,20 @@ pub enum MachineCommand {
     },
     /// Marks a machine down for good, clears every placement on it and ends every move that has
     /// it as its target or its source. Marking one that is already down is applied and changes
-    /// nothing. A draining machine keeps the record of its drain.
+    /// nothing. A draining machine keeps the record of its drain, which says of each app still on
+    /// it that the machine went down with it.
     MarkDown { node: NodeId },
-    /// Starts draining an `Up` machine: records the next move id and the apps placed on it, and
-    /// ends any move towards it as `Superseded`. It keeps serving its units and voting.
+    /// Retires a machine, whatever the proposer last saw of it. An `Up` machine starts draining:
+    /// it records the apps placed on it, and ends any move towards it as `Superseded`; it keeps
+    /// serving its units and voting. Applied only if the voters keep a majority without it (see
+    /// [`State::can_stop_voting`]). A `Joining` machine holds nothing, since placements and moves
+    /// need `Up`, so it is marked down at once with no drain recorded. A machine that is draining
+    /// or down already is left as it is, and the command is applied.
     Drain { node: NodeId },
     /// Marks a draining machine down as `MarkDown` does, applied only while nothing is placed on
-    /// it and no move is in progress to or from it. Checked here, when it is applied, because a
-    /// move that completed after the proposer looked may have put a unit on the machine.
+    /// it, no move is in progress to or from it, and the voters keep a majority without it.
+    /// Checked here, when it is applied, because a move that completed after the proposer looked
+    /// may have put a unit on the machine, and a voter may have gone down since.
     FinishDrain { node: NodeId },
 }
 
@@ -157,9 +164,10 @@ impl State {
 
     /// Implements `MarkDown(m)` of `specs/Placement.tla`, the effect `Detect` and `Suspect`
     /// share: marks the machine down and clears every placement on it. Marking a machine that is
-    /// already down changes nothing and is applied, because the failure detector and an operator
+    /// already down changes nothing and is applied, because the failure detector and the leader
     /// can race to retire the same machine and both must see it done. A draining machine keeps
-    /// the record of its drain.
+    /// the record of its drain, in which every app still staying is left behind, before a move of
+    /// it is ended: the move was cut off by the machine going down.
     fn mark_down(&mut self, node: NodeId) -> Outcome {
         match self.machines.get_mut(&node) {
             None => Outcome::rejected("no such machine"),
@@ -167,6 +175,16 @@ impl State {
 
             Some(record) => {
                 record.status = MachineStatus::Down;
+                for fate in record
+                    .drain
+                    .iter_mut()
+                    .flat_map(|drain| drain.apps.values_mut())
+                {
+                    if let AppFate::Staying { given_up } = *fate {
+                        *fate = AppFate::Left { given_up };
+                    }
+                }
+
                 self.end_moves(|placement, moving| {
                     if moving.to == node {
                         Some(MoveFailure::TargetFailed)
@@ -184,39 +202,75 @@ impl State {
         }
     }
 
-    /// Implements `Drain(m)` of `specs/Placement.tla`: an `Up` machine starts draining. Its
-    /// record keeps the next move id and the apps placed on it, and a move towards it ends as
-    /// `Superseded`; moves away from it go on.
+    /// Implements `Drain(m)` of `specs/Placement.tla`, decided from the state the command meets
+    /// rather than from what its proposer saw. An `Up` machine starts draining if the voters keep
+    /// a majority without it: its record keeps the apps placed on it, and a move towards it ends
+    /// as `Superseded`; moves away from it go on. A `Joining` machine is marked down. A draining
+    /// or down machine is left as it is.
     fn drain(&mut self, node: NodeId) -> Outcome {
-        let first_move_id = self.next_move_id();
+        match self.machines.get(&node).map(|record| record.status) {
+            None => return Outcome::rejected("no such machine"),
+            Some(MachineStatus::Joining) => return self.mark_down(node),
+            Some(MachineStatus::Draining | MachineStatus::Down) => return Outcome::Applied,
+            Some(MachineStatus::Up) => {}
+        }
+
+        if !self.can_stop_voting(node, |status| {
+            matches!(status, MachineStatus::Up | MachineStatus::Joining)
+        }) {
+            return Outcome::rejected(
+                "the voters would be left without a majority: add a machine, or wait until the \
+                 voter retired before has been replaced",
+            );
+        }
+
         let apps = self
             .placements
             .iter()
             .filter(|(_, placement)| placement.node == node)
-            .map(|(app, _)| app.clone())
+            .map(|(app, _)| (app.clone(), AppFate::Staying { given_up: None }))
             .collect();
-        let Some(record) = self.machines.get_mut(&node) else {
-            return Outcome::rejected("no such machine");
-        };
-        match record.status {
-            MachineStatus::Up => {}
-            MachineStatus::Joining => return Outcome::rejected("the machine is still joining"),
-            MachineStatus::Draining => return Outcome::rejected("the machine is already draining"),
-            MachineStatus::Down => return Outcome::rejected("the machine is down"),
+        if let Some(record) = self.machines.get_mut(&node) {
+            record.status = MachineStatus::Draining;
+            record.drain = Some(DrainRecord { apps });
         }
 
-        record.status = MachineStatus::Draining;
-        record.drain = Some(DrainRecord {
-            first_move_id,
-            apps,
-        });
         self.end_moves(|_, moving| (moving.to == node).then_some(MoveFailure::Superseded));
         Outcome::Applied
     }
 
+    /// Writes in the drain of `from`, if it recorded `app` and the app is still staying, how a
+    /// move of the app from `from` to `to` ended: it moved, or it stays and this is why the move
+    /// was given up. Called whenever a move ends, by a command or by the state.
+    pub(super) fn note_drained_move(
+        &mut self,
+        app: &AppName,
+        from: NodeId,
+        to: NodeId,
+        end: MoveEnd,
+    ) {
+        let fate = self
+            .machines
+            .get_mut(&from)
+            .and_then(|record| record.drain.as_mut())
+            .and_then(|drain| drain.apps.get_mut(app));
+        if let Some(fate) = fate
+            && matches!(fate, AppFate::Staying { .. })
+        {
+            *fate = match end {
+                MoveEnd::Completed { .. } => AppFate::Moved { to },
+                MoveEnd::Aborted(failure) => AppFate::Staying {
+                    given_up: Some(failure),
+                },
+            };
+        }
+    }
+
     /// Implements `FinishDrain(m)` of `specs/Placement.tla`: a draining machine that holds
-    /// nothing goes down as by `MarkDown`. Whether it holds nothing is decided here, from the
-    /// state the command meets, not from the state its proposer read.
+    /// nothing goes down as by `MarkDown`, if the voters keep a majority without it. Both are
+    /// decided here, from the state the command meets, not from the state its proposer read. A
+    /// finish refused for the voters is proposed again by the machine every second, and applies
+    /// once the voter that is down has been replaced.
     fn finish_drain(&mut self, node: NodeId) -> Outcome {
         let Some(record) = self.machines.get(&node) else {
             return Outcome::rejected("no such machine");
@@ -242,6 +296,13 @@ impl State {
             .any(|placement| placement.node == node)
         {
             return Outcome::rejected("a unit is still placed on the machine");
+        }
+
+        if !self.can_stop_voting(node, |status| status != MachineStatus::Down) {
+            return Outcome::rejected(
+                "the voters would be left without a majority: wait until the voter that is down \
+                 has been replaced",
+            );
         }
 
         self.mark_down(node)

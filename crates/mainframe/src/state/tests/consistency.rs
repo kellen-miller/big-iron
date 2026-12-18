@@ -1,6 +1,6 @@
 //! A state that was read must be consistent, and its counters end rather than wrap.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use big_iron_proto::generated::bigiron::v1 as proto;
 use buffa::Message as _;
@@ -9,8 +9,8 @@ use super::apps::{deploy, incarnation_of, mainframe, name, place};
 use super::{FOUNDER, NOW, assert_rejected_without_change};
 use crate::app::AppName;
 use crate::state::{
-    AppCommand, Command, DrainRecord, MachineCommand, MachineRecord, MachineStatus, Move,
-    MoveCommand, NodeId, Outcome, Placement, RestartReason, State,
+    AppCommand, AppFate, Command, DrainRecord, MachineCommand, MachineRecord, MachineStatus, Move,
+    MoveCommand, MoveFailure, NodeId, Outcome, Placement, RestartReason, State,
 };
 use crate::wire::tests::refused;
 use crate::wire::{WireError, WireFault};
@@ -97,20 +97,24 @@ fn record(state: &mut State, node: NodeId) -> &mut MachineRecord {
     state.machines.get_mut(&node).expect("registered")
 }
 
-/// A drain that began before move `first_move_id`, of no app.
-fn drained(first_move_id: u64) -> DrainRecord {
+/// The record of a drain of the apps of `apps`, each with its fate.
+fn drained(apps: &[(&str, AppFate)]) -> DrainRecord {
     DrainRecord {
-        first_move_id,
-        apps: BTreeSet::new(),
+        apps: apps.iter().map(|(app, fate)| (name(app), *fate)).collect(),
     }
 }
 
-/// Sets `node` draining since move `first_move_id`, without the rest of the drain's rule.
-fn draining(state: &mut State, node: NodeId, first_move_id: u64) {
+/// Sets `node` draining with the record of `apps`, without the rest of the drain's rule.
+fn draining(state: &mut State, node: NodeId, apps: &[(&str, AppFate)]) {
     let record = record(state, node);
     record.status = MachineStatus::Draining;
-    record.drain = Some(drained(first_move_id));
+    record.drain = Some(drained(apps));
 }
+
+/// An app still on the draining machine.
+const STAYING: AppFate = AppFate::Staying { given_up: None };
+/// An app left on the machine when it went down.
+const LEFT: AppFate = AppFate::Left { given_up: None };
 
 /// Puts the entry of `from` under the name `to`.
 fn rename<V>(entries: &mut BTreeMap<AppName, V>, from: &str, to: &str) {
@@ -203,36 +207,57 @@ fn a_drain_that_contradicts_the_state_is_refused() {
     assert_refused(&[
         // The learner is up and never drained; the founder drains with no record of it.
         corrupt("MachineRecord.drain", |s| {
-            record(s, LEARNER).drain = Some(drained(1))
+            record(s, LEARNER).drain = Some(drained(&[]));
         }),
         corrupt("MachineRecord.drain", |s| {
             record(s, FOUNDER).status = MachineStatus::Draining;
         }),
-        // The next move id is 3.
-        corrupt("DrainRecord.first_move_id", |s| draining(s, FOUNDER, 4)),
-        corrupt("DrainRecord.first_move_id", |s| draining(s, FOUNDER, 0)),
-        corrupt("DrainRecord.first_move_id", |s| {
-            record(s, GONE).drain = Some(drained(4));
+        // `api` is placed on the founder and missing from its drain.
+        corrupt("DrainRecord.apps", |s| draining(s, FOUNDER, &[])),
+        corrupt("DrainRecord.apps", |s| {
+            draining(s, FOUNDER, &[("web", AppFate::Moved { to: LEARNER })]);
+        }),
+        corrupt("DrainedApp.app", |s| {
+            draining(s, FOUNDER, &[("api", STAYING), ("ghost", STAYING)]);
+        }),
+        // `idle` is not placed, `web` is on the learner, and a machine that drains is not down.
+        corrupt("DrainedApp.fate", |s| {
+            draining(s, FOUNDER, &[("api", STAYING), ("idle", STAYING)]);
+        }),
+        corrupt("DrainedApp.fate", |s| {
+            draining(s, FOUNDER, &[("api", STAYING), ("web", STAYING)]);
+        }),
+        corrupt("DrainedApp.fate", |s| {
+            draining(s, FOUNDER, &[("api", LEFT)])
+        }),
+        corrupt("DrainedApp.fate", |s| {
+            record(s, GONE).drain = Some(drained(&[("web", AppFate::Moved { to: NOBODY })]));
         }),
         // `api` is on its way to the learner.
-        corrupt("MoveEntry.to", |s| draining(s, LEARNER, 3)),
+        corrupt("MoveEntry.to", |s| {
+            draining(s, LEARNER, &[("web", STAYING)])
+        }),
     ]);
 }
 
 #[test]
 fn a_draining_machine_and_one_that_went_down_from_draining_are_read() {
     let mut state = consistent();
-    // At its bounds: the drain began before move 1, or just now.
-    draining(&mut state, FOUNDER, 1);
+    draining(&mut state, FOUNDER, &[("api", STAYING)]);
     assert!(read_back(&state).is_ok());
-    draining(&mut state, FOUNDER, 3);
+    // An app the drain recorded may have moved away already.
+    let given_up = AppFate::Staying {
+        given_up: Some(MoveFailure::Busy),
+    };
+    let moved = AppFate::Moved { to: LEARNER };
+    draining(&mut state, FOUNDER, &[("api", given_up), ("web", moved)]);
     assert!(read_back(&state).is_ok());
 
-    record(&mut state, GONE).drain = Some(drained(2));
+    record(&mut state, GONE).drain = Some(drained(&[("idle", LEFT), ("web", moved)]));
     assert!(read_back(&state).is_ok());
 
     let mut drained_by_commands = consistent();
-    let command = Command::Machine(MachineCommand::Drain { node: FOUNDER });
+    let command = Command::Machine(MachineCommand::Drain { node: LEARNER });
     assert_eq!(drained_by_commands.apply(&command), Outcome::Applied);
     assert!(read_back(&drained_by_commands).is_ok());
 }

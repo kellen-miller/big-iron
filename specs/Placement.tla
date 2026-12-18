@@ -55,8 +55,13 @@
 (* placed on it or moved to it; moves away from it go on.  FinishDrain    *)
 (* marks it down once the record shows nothing placed on it and no move   *)
 (* to or from it, checked when it applies, not on any machine's view.     *)
-(* Which unit moves off a draining machine, and when, is left to the      *)
-(* operator's BeginMove, so no drain is bound to finish.                  *)
+(* Both keep the voters a majority (CanStopVoting): Drain counts the other *)
+(* voters neither down nor draining, FinishDrain those not down, in every *)
+(* voter set in force that holds the machine.  A machine that is draining *)
+(* or down is never made a voter.  Which unit moves off a draining        *)
+(* machine, and when, is left to the operator's BeginMove, so no drain is *)
+(* bound to finish.  A Drain of a machine already draining or down        *)
+(* changes nothing, so it is left out.                                    *)
 (*                                                                         *)
 (* `alive` is the environment's truth.  The leader never reads it: a dead  *)
 (* machine stays eligible until it is detected, and a live machine that    *)
@@ -77,16 +82,18 @@
 (* time).  Copies sent for a move stay in flight for ever, so any of them *)
 (* may arrive late or twice.  Machines never come back, so a mainframe    *)
 (* that loses CanCommit is stranded for good.  Joining is not modelled:   *)
-(* every machine is a member from the start.  The implementation's choice *)
-(* of the least loaded machine, its requirement that every voter          *)
-(* acknowledged recently before growing, its Prepare call, its routing of *)
-(* requests between machines and its serving lease (beyond SelfStop) are  *)
-(* left out; they only remove behaviours.  A drain's record of the next   *)
-(* move id and of the apps it held is left out too: no rule reads it.  A  *)
-(* leader that marks a draining machine down at its time limit does what  *)
-(* Suspect does.  The model stops once the bounds are used up and every   *)
-(* duty is done; that is correct, so the model configurations turn        *)
-(* deadlock checking off.                                                  *)
+(* every machine is a member from the start, so a Drain of a joining      *)
+(* machine, which marks it down, is not modelled either.  The             *)
+(* implementation's choice of the least loaded machine, its requirement   *)
+(* that every voter acknowledged recently before growing, its Prepare     *)
+(* call, its routing of requests between machines and its serving lease   *)
+(* (beyond SelfStop) are left out; they only remove behaviours.  A        *)
+(* drain's record of what became of each app is left out too: only the    *)
+(* leader's choice of what to move next reads it, and the model leaves    *)
+(* that choice to BeginMove.  A leader that marks a draining machine down *)
+(* at its time limit does what Suspect does.  The model stops once the    *)
+(* bounds are used up and every duty is done; that is correct, so the     *)
+(* model configurations turn deadlock checking off.                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -236,6 +243,15 @@ MajorityAlive(s) == 2 * Cardinality(s \cap alive) > Cardinality(s)
 CanCommit ==
     /\ MajorityAlive(voters)
     /\ replaced # NoChange => MajorityAlive(replaced)
+
+\* The voter sets in force: the voters, and the replaced voters too while a
+\* change of voters is half done.
+VoterSets == IF replaced = NoChange THEN {voters} ELSE {voters, replaced}
+
+\* m may stop voting: in every voter set in force that holds m, the other
+\* voters in `counted` are a majority of the set (State::can_stop_voting).
+CanStopVoting(m, counted) ==
+    \A s \in VoterSets : m \in s => 2 * Cardinality((s \ {m}) \cap counted) > Cardinality(s)
 
 \* The record's placements and moves change to p and mv.  Machines see the
 \* new value only when they observe it.  A step that leaves them as they
@@ -604,11 +620,14 @@ SelfStop(m) ==
 
 \* A machine that is not marked down and not draining starts to drain: an
 \* operator decommissions it.  Any move towards it ends; a move away from
-\* it goes on.  It keeps its units, its view and its vote.
+\* it goes on.  It keeps its units, its view and its vote.  It is refused
+\* when the other voters neither down nor draining would not be a majority:
+\* the mainframe must not count on a voter that is leaving.
 Drain(m) ==
     /\ CanCommit
     /\ m \notin down
     /\ m \notin draining
+    /\ CanStopVoting(m, Machines \ (down \cup draining))
     /\ Cardinality(draining) < MaxDrains
     /\ draining' = draining \cup {m}
     /\ Commit(placement, [a \in Apps |-> IF moving[a].to = m THEN NotMoving ELSE moving[a]])
@@ -620,10 +639,13 @@ Drain(m) ==
 \* it and no move to it or from it (a move from it is of a unit placed on
 \* it).  The guard reads the record as the command applies, not the view of
 \* the machine that proposed it.  It may apply after the machine has died;
-\* its effect is then Detect's.
+\* its effect is then Detect's.  It is refused while the other voters not
+\* marked down would not be a majority: a voter that is down and not yet
+\* replaced must be replaced first.
 FinishDrain(m) ==
     /\ m \in draining
     /\ \A a \in Apps : placement[a].node # m /\ moving[a].to # m
+    /\ CanStopVoting(m, Machines \ down)
     /\ MarkDown(m)
     /\ finished' = finished \cup {m}
     /\ UNCHANGED <<alive, voters, deployed, incarnations, moves, view, unit, held,
@@ -634,12 +656,11 @@ FinishDrain(m) ==
 (* Who votes *)
 
 \* The leader starts swapping voter d, which is marked down and not alive,
-\* for s, which is not a voter and not marked down.  The implementation
-\* requires that d has stopped acknowledging the leader, which is what the
-\* leader can see of "not alive".  s need not be alive: the leader last
-\* heard from it a moment ago and it may have died since.  s may be
-\* draining, as in the implementation, where only a machine marked down is
-\* never made a voter.
+\* for s, which is not a voter, not marked down and not draining: the
+\* implementation takes only a machine that is up.  It requires that d has
+\* stopped acknowledging the leader, which is what the leader can see of
+\* "not alive".  s need not be alive: the leader last heard from it a
+\* moment ago and it may have died since.
 Replace(d, s) ==
     /\ CanCommit
     /\ replaced = NoChange
@@ -648,6 +669,7 @@ Replace(d, s) ==
     /\ d \notin alive
     /\ s \notin voters
     /\ s \notin down
+    /\ s \notin draining
     /\ replaced' = voters
     /\ voters' = (voters \ {d}) \cup {s}
     /\ UNCHANGED <<alive, down, deployed, incarnations, moves, log, view, unit, held,
@@ -655,14 +677,14 @@ Replace(d, s) ==
                    answered>>
     /\ UNCHANGED drainVars
 
-\* The leader starts adding two non-voters at once.  As with Replace, they
-\* need not be alive.
+\* The leader starts adding two non-voters at once, neither marked down nor
+\* draining.  As with Replace, they need not be alive.
 Grow(s1, s2) ==
     /\ CanCommit
     /\ replaced = NoChange
     /\ voters \cap down = {}
     /\ s1 # s2
-    /\ {s1, s2} \cap (voters \cup down) = {}
+    /\ {s1, s2} \cap (voters \cup down \cup draining) = {}
     /\ replaced' = voters
     /\ voters' = voters \cup {s1, s2}
     /\ UNCHANGED <<alive, down, deployed, incarnations, moves, log, view, unit, held,
@@ -835,6 +857,23 @@ FinishDrainLeavesNothing ==
           /\ placement[a].node # m
           /\ moving[a].to # m
           /\ moving[a] # NotMoving => placement[a].node # m]_vars
+
+\* Drains alone never take a majority from the voters: in every voter set
+\* in force, the voters that never drained are a majority.  A failure does
+\* not break it, as a failed voter never drained; it is what Drain's guard
+\* keeps, and Replace and Grow, which take only machines that are up.
+DrainsLeaveAMajority ==
+    \A s \in VoterSets : 2 * Cardinality(s \ draining) > Cardinality(s)
+
+\* A machine goes down by FinishDrain only if, in every voter set in force
+\* that holds it, the voters not marked down after the step are a majority:
+\* a drain never retires a voter while too many others are down.  Stated
+\* on the record around the step, apart from FinishDrain's guard, so that a
+\* weaker guard does not weaken it.  A property of steps, so a
+\* configuration lists it under PROPERTIES.
+FinishDrainKeepsAMajority ==
+    [][\A m \in finished' \ finished, s \in VoterSets :
+          m \in s => 2 * Cardinality(s \ down') > Cardinality(s)]_vars
 
 -----------------------------------------------------------------------------
 (* Liveness *)

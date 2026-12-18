@@ -9,7 +9,7 @@ use big_iron_identity::{
 use serde::Serialize;
 
 use crate::app::Component;
-use crate::state::{Claim, Outcome, Status};
+use crate::state::{Claim, NodeId, Outcome, Status};
 
 /// A join request: a key and what it asks to be admitted as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,10 +65,20 @@ pub struct DeployRequest {
 }
 
 /// Retire the machine named `name` for good. The name is checked by the machine, so a refusal
-/// can say why. A deploy and a decommission are answered with the command's [`Outcome`].
+/// can say why. A deploy is answered with the command's [`Outcome`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecommissionRequest {
     pub name: String,
+}
+
+/// The answer to a decommission request: the outcome of the drain command, and the node of the
+/// machine it was proposed for, the one of that name that was not down. A name can outlive a
+/// machine, since one that starts again joins under a new node, so the node is what to follow.
+/// `None` when every machine of the name was down already and nothing was proposed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecommissionResponse {
+    pub outcome: Outcome,
+    pub node: Option<NodeId>,
 }
 
 /// The answer to a status request: the replicated status, the leader, the authority's

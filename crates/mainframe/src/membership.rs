@@ -64,13 +64,13 @@ pub(crate) fn is_responsive(
 ///    silent, because a machine learns that it was marked down through replication: dropped
 ///    while it still listens, it might never find out and would keep running.
 /// 4. `Replace(d, s)` of `specs/Placement.tla`: the lowest-numbered voter that is `Down` and not
-///    responsive is swapped for the lowest-numbered ready non-voting member that is not `Down`,
-///    and the voter set keeps its size. A `Down` voter that still acknowledges the leader is left
+///    responsive is swapped for the lowest-numbered ready non-voting member that is `Up` (not
+///    down, and not draining), and the voter set keeps its size. A `Down` voter that still acknowledges the leader is left
 ///    alone until it stops: swapping it out while it still answers is the one case in which a
 ///    replacement could strand the mainframe. A `Down` voter with no replacement stays a voter.
 /// 5. `Grow(s1, s2)` of `specs/Placement.tla`: when no voter is down, every voter is responsive
-///    and at least two non-voting members are ready, the two lowest-numbered ready ones become
-///    voters. Growing needs one more vote than before, so the leader must see every voter.
+///    and at least two `Up` non-voting members are ready, the two lowest-numbered ready ones
+///    become voters. Growing needs one more vote than before, so the leader must see every voter.
 #[must_use]
 pub fn next_change(
     state: &State,
@@ -117,8 +117,14 @@ pub fn next_change(
         return Some(MembershipChange::DropLearner(gone));
     }
 
-    // A non-voting member that is down never becomes a voter.
-    let mut spares = non_voters().filter(|node| !down(*node) && ready(*node));
+    // Only a non-voting member that is `Up` becomes a voter: one that is down never comes back,
+    // and one that is draining is on its way out.
+    let up = |node: NodeId| {
+        state
+            .machine(node)
+            .is_some_and(|record| record.status == MachineStatus::Up)
+    };
+    let mut spares = non_voters().filter(|node| up(*node) && ready(*node));
     if voters.iter().any(|node| down(*node)) {
         let dead = voters
             .iter()
