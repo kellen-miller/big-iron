@@ -27,6 +27,8 @@ static HOARD: Mutex<Vec<Fields>> = Mutex::new(Vec::new());
 static KEPT: Mutex<Vec<Body>> = Mutex::new(Vec::new());
 /// What `/keep-call` holds on to: the answers to its calls.
 static KEPT_CALLS: Mutex<Vec<Response<Body>>> = Mutex::new(Vec::new());
+/// What the last `/call` answered, for `/last-call`.
+static LAST_CALL: Mutex<String> = Mutex::new(String::new());
 
 /// Answers `/` by counting; every other route misbehaves:
 ///
@@ -58,6 +60,11 @@ static KEPT_CALLS: Mutex<Vec<Response<Body>>> = Mutex::new(Vec::new());
 ///   machine's, and answers with the status and body it got, or the error.
 /// - `/keep-call/<host>/<path>` makes the same call and keeps its answer, body and all, after its
 ///   own answer, which an app may not do.
+/// - `/last-call` answers with what the last `/call` answered, or with nothing before one has.
+/// - `/drop-call/<host>/<path>?times=N&ms=M` calls `http://<host>/<path>` N times, at least once,
+///   drops each answer unread, works on M ms and answers with the status of the last.
+/// - `/hold-call/<host>/<path>?times=N&ms=M` makes the same calls but keeps their answers unread
+///   while it works on, and drops them only then.
 #[wstd::http_server]
 async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
     match request.uri().path() {
@@ -65,6 +72,9 @@ async fn main(request: Request<Body>) -> Result<Response<Body>, Error> {
         "/big" => big(request.uri()),
         path if path.starts_with("/call/") || path.starts_with("/keep-call/") => {
             Ok(Response::new(Body::from(calling(path).await?)))
+        }
+        path if path.starts_with("/drop-call/") || path.starts_with("/hold-call/") => {
+            Ok(Response::new(Body::from(dropping(request.uri()).await?)))
         }
         _ => Ok(Response::new(Body::from(text(request.uri()).await?))),
     }
@@ -96,7 +106,32 @@ async fn calling(path: &str) -> Result<String, Error> {
             None => format!("error={error}\n"),
         },
     };
+    lock(&LAST_CALL).clone_from(&answer);
     Ok(answer)
+}
+
+/// `/drop-call/<host>/<path>` and `/hold-call/<host>/<path>`.
+async fn dropping(uri: &Uri) -> Result<String, Error> {
+    let path = uri.path();
+    let (target, keep) = match path.strip_prefix("/hold-call/") {
+        Some(target) => (target, true),
+        None => (path.strip_prefix("/drop-call/").unwrap_or_default(), false),
+    };
+    let mut kept = Vec::new();
+    let mut status = 0;
+    for _ in 0..number(uri, "times").max(1) {
+        let request = Request::get(format!("http://{target}")).body(Body::empty())?;
+        let answer = Client::new().send(request).await?;
+        status = answer.status().as_u16();
+        // An answer not kept is dropped here, unread.
+        if keep {
+            kept.push(answer);
+        }
+    }
+
+    task::sleep(Duration::from_millis(number(uri, "ms"))).await;
+    drop(kept);
+    Ok(format!("status={status}\n"))
 }
 
 /// `/big`: an answer whose body is written as its reader takes it.
@@ -119,7 +154,7 @@ async fn text(uri: &Uri) -> Result<String, Error> {
 
         "/trap" | "/hang" | "/late" | "/fail" => waiting(uri).await?,
         "/after" | "/linger" => working_on(uri),
-        "/grow" | "/pin" | "/usepin" => holding(uri)?,
+        "/grow" | "/pin" | "/usepin" | "/last-call" => holding(uri)?,
         "/pad" | "/hoard" | "/streams" | "/try-grow" => taking(uri)?,
         _ => count(),
     };
@@ -204,6 +239,8 @@ fn holding(uri: &Uri) -> Result<String, Error> {
             *lock(&PINNED) = Some(Fields::new());
             "pinned\n".to_owned()
         }
+
+        "/last-call" => lock(&LAST_CALL).clone(),
 
         _ => match lock(&PINNED).as_ref() {
             Some(fields) => match fields.append("x-pinned", b"yes") {

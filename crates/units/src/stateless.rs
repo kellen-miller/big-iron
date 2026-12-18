@@ -1,6 +1,7 @@
 //! A WASI 0.2 unit: every request gets a fresh store and instance, so no state survives between
-//! requests. A request is held to [`UNIT_DEADLINE`] from its turn and to [`UNIT_MEMORY`] bytes.
-//! Its store is its own, so the calls its guest makes are the request's, and go with the store.
+//! requests. A request is held to [`UNIT_DEADLINE`] from its turn and to [`UNIT_MEMORY`] bytes:
+//! its guest's work ends at the deadline, whether or not anyone reads its answer. Its store is its
+//! own, so the calls its guest makes are the request's, and go with the store.
 
 use std::error::Error;
 use std::pin::Pin;
@@ -163,16 +164,24 @@ impl Turn {
         // guest has stopped and the body is complete or abandoned.
         let place = Arc::new(self.held);
         let task_place = Arc::clone(&place);
+        let work = async move {
+            let _place = task_place;
+            let proxy = unit.pre.instantiate_async(&mut store).await?;
+            // Every memory exists now, so the limiter keeps its records as few as they are.
+            store.data_mut().limits.started();
+            proxy
+                .wasi_http_incoming_handler()
+                .call_handle(&mut store, incoming, outparam)
+                .await
+        };
+        // The guest's work ends at the deadline whether or not anyone reads its answer: the store
+        // goes with it, and the calls in it.
         let mut guest = Guest {
             task: tokio::spawn(async move {
-                let _place = task_place;
-                let proxy = unit.pre.instantiate_async(&mut store).await?;
-                // Every memory exists now, so the limiter keeps its records as few as they are.
-                store.data_mut().limits.started();
-                proxy
-                    .wasi_http_incoming_handler()
-                    .call_handle(&mut store, incoming, outparam)
-                    .await
+                match tokio::time::timeout_at(deadline, work).await {
+                    Ok(ended) => ended.map_err(|trap| UnitError::Trapped(format!("{trap:#}"))),
+                    Err(_) => Err(UnitError::DeadlineExceeded),
+                }
             }),
             _place: place,
         };
@@ -206,7 +215,8 @@ impl Turn {
 /// A request's hold on the guest that serves it. Dropping it ends the task that drives the guest,
 /// so a finished or abandoned request never leaves a guest running.
 struct Guest {
-    task: JoinHandle<wasmtime::Result<()>>,
+    /// Fails with [`UnitError::DeadlineExceeded`] when the guest is still at work at the deadline.
+    task: JoinHandle<Result<(), UnitError>>,
     _place: Arc<Held>,
 }
 
@@ -225,10 +235,10 @@ impl Drop for Guest {
 }
 
 /// Why a guest task ended without delivering a complete response.
-fn guest_failure(ended: Result<wasmtime::Result<()>, JoinError>) -> UnitError {
+fn guest_failure(ended: Result<Result<(), UnitError>, JoinError>) -> UnitError {
     match ended {
         Ok(Ok(())) => UnitError::Abandoned,
-        Ok(Err(trap)) => UnitError::Trapped(format!("{trap:#}")),
+        Ok(Err(error)) => error,
         Err(error) => UnitError::Trapped(error.to_string()),
     }
 }
