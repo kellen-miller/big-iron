@@ -111,8 +111,8 @@ fn report(app: &str, machine: &str, id: u64, end: Option<MoveEnd>) -> Result<(),
     match end {
         Some(MoveEnd::Completed { frozen_millis }) => {
             println!(
-                "moved {app} to {machine} with its state (frozen {:.1} s)",
-                f64::from(frozen_millis) / 1000.0
+                "moved {app} to {machine} with its state (frozen {})",
+                frozen_time(frozen_millis)
             );
             Ok(())
         }
@@ -125,6 +125,17 @@ fn report(app: &str, machine: &str, id: u64, end: Option<MoveEnd>) -> Result<(),
             "move {id} of {app} ended, but its result was replaced by a later change; see bi mainframe status"
         )
         .into()),
+    }
+}
+
+/// How long a unit was frozen, as `bi` says it: whole milliseconds below a second, such as
+/// `42 ms`, so that a real freeze is not rounded to nothing, and seconds with a decimal from a
+/// second on, such as `1.4 s`.
+pub(crate) fn frozen_time(millis: u32) -> String {
+    if millis < 1000 {
+        format!("{millis} ms")
+    } else {
+        format!("{:.1} s", f64::from(millis) / 1000.0)
     }
 }
 
@@ -156,7 +167,17 @@ fn plain(failure: MoveFailure) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::out_of_time;
+    use super::{frozen_time, out_of_time};
+
+    #[test]
+    fn a_freeze_below_a_second_is_said_in_milliseconds() {
+        assert_eq!(frozen_time(0), "0 ms");
+        assert_eq!(frozen_time(42), "42 ms");
+        assert_eq!(frozen_time(999), "999 ms");
+        assert_eq!(frozen_time(1000), "1.0 s");
+        assert_eq!(frozen_time(1449), "1.4 s");
+        assert_eq!(frozen_time(20_000), "20.0 s");
+    }
 
     #[test]
     fn only_a_move_seen_in_progress_is_said_not_to_have_ended() {

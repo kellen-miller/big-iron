@@ -35,8 +35,9 @@ an outcome or not-leader, `Deploy` answers applied or rejected, `Move` answers a
 when applied, the id of the move). Errors are gRPC status codes: `InvalidArgument` for a
 message that does not convert or a request that fails validation, `PermissionDenied`,
 `NotFound`, `FailedPrecondition` (the machine's state does not show what the call needs, or the
-machine cannot do what the call asks), `Unavailable` (try another machine or retry),
-`ResourceExhausted` and `DeadlineExceeded`.
+machine cannot do what the call asks), `OutOfRange` (only `UnitService.Prepare`: the machine
+cannot run the component), `Unavailable` (try another machine or retry), `ResourceExhausted` and
+`DeadlineExceeded`.
 
 ## Moving a unit
 
@@ -78,8 +79,9 @@ A move is carried out by machines; an operator only asks for it.
   again on its own clock, as its `CompleteMove` may already be committed.
 - A move the source gives up says why. A call to the target that runs out of time, on the
   source's clock or the target's, is `TimedOut`. A `Prepare` the target refuses because it cannot
-  run the component is `NotMovable`. A target that cannot be reached or fails otherwise is
-  `TargetFailed`.
+  run the component is answered `OutOfRange`, which no other refusal of `Prepare` uses, and the
+  source ends the move `NotMovable` for that status alone, not for the words of the message.
+  A target that cannot be reached or fails otherwise, with any other status, is `TargetFailed`.
 - The target answers only while its own state shows that move, by id, in progress towards it,
   and the caller is the machine the app is placed on. It waits up to 2 s for its state to catch
   up. A snapshot for any other move, or for one that is over, is refused with
@@ -176,6 +178,17 @@ A request may wait 25 s in all, from its arrival at the first machine. `x-big-ir
 carries what is left as a length, because the clocks of two machines cannot be compared, so the
 time to connect to the next machine and to cross to it is not counted: the wait can exceed 25 s
 by that much for each time the request is passed on.
+
+The headers of a message between machines have one limit, on every path an app's request or
+answer takes: an outside request passed on, a call, and the answer to either, in both directions.
+It is what HTTP/2 counts for the headers (each name and value and 32 bytes a header): 164 KiB,
+a guest's 32 KiB of header names and values, 4096 names at 32 bytes each, and 4 KiB for the
+headers the machines add. Both ends of every connection between machines advertise it, so a
+header that a unit can set or be sent is carried the same whether its app's unit is on the
+machine the request entered or on another. An app's port, which speaks HTTP/1.1, counts the
+headers of a request the same way and answers 431 when they come to more than 160 KiB, the limit
+less the room for the headers the machines add, so that a request it accepts is never too large
+to cross, and is refused the same whichever machine has the unit.
 
 The calls of `UnitService` use no such headers: they are gRPC, and name the move in the message.
 

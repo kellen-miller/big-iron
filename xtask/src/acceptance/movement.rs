@@ -133,7 +133,7 @@ fn move_counter(
     )?;
 
     println!(
-        "acceptance: moved {COUNTER_NAME} from {} ({}) to {} ({}), frozen {frozen} s",
+        "acceptance: moved {COUNTER_NAME} from {} ({}) to {} ({}), frozen {frozen}",
         source.name, source.arch, target.name, target.arch
     );
     println!(
@@ -195,32 +195,51 @@ pub(super) fn move_counter_onto(
 }
 
 /// Runs `bi app move <app> <machine>`, requires the `moved` line with a frozen time that passes
-/// [`check_frozen`], and returns that time in seconds as it prints it.
+/// [`check_frozen`], and returns that time as it prints it, such as `42 ms` or `1.4 s`.
 pub(super) fn run_move(bi: &Bi, app: &str, machine: &str) -> Result<String> {
     let output = bi.run(&["app", "move", app, machine])?;
+    frozen_in(&output, app, machine).map(str::to_owned)
+}
+
+/// The frozen time on the `moved` line of `bi app move <app> <machine>`'s `output`, once
+/// [`check_frozen`] has passed it.
+fn frozen_in<'a>(output: &'a str, app: &str, machine: &str) -> Result<&'a str> {
     let prefix = format!("moved {app} to {machine} with its state (frozen ");
     let frozen = output
         .lines()
         .find_map(|line| {
             line.strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(" s)"))
+                .and_then(|rest| rest.strip_suffix(')'))
         })
         .with_context(|| format!("bi app move did not print the moved line: {output:?}"))?;
     check_frozen(frozen)?;
-    Ok(frozen.to_owned())
+    Ok(frozen)
 }
 
-/// Requires the frozen time `bi` printed to be a number of seconds above zero and at most
-/// [`FROZEN_LIMIT_SECONDS`].
+/// Requires the frozen time `bi` printed to be what it prints for a freeze that completed a move
+/// and at most [`FROZEN_LIMIT_SECONDS`]: whole milliseconds below a second (`0 ms` is a freeze
+/// shorter than a millisecond), and seconds with one decimal from a second on.
 fn check_frozen(printed: &str) -> Result<()> {
-    let seconds: f64 = printed
-        .parse()
-        .with_context(|| format!("the frozen time {printed:?} is not a number"))?;
-    if seconds > 0.0 && seconds <= FROZEN_LIMIT_SECONDS {
+    let seconds = match printed.split_once(' ') {
+        Some((millis, "ms")) => millis
+            .parse::<u32>()
+            .ok()
+            .filter(|millis| *millis < 1000)
+            .map(|millis| f64::from(millis) / 1000.0),
+        Some((seconds, "s")) => seconds
+            .parse::<f64>()
+            .ok()
+            .filter(|seconds| *seconds >= 1.0),
+        _ => None,
+    };
+    let seconds = seconds.with_context(|| {
+        format!("the frozen time {printed:?} is not `<n> ms` below a second or `<n.n> s` above it")
+    })?;
+    if seconds <= FROZEN_LIMIT_SECONDS {
         return Ok(());
     }
 
-    bail!("the frozen time {printed} s is not above 0 and at most {FROZEN_LIMIT_SECONDS} s")
+    bail!("the frozen time {printed} is above the limit of {FROZEN_LIMIT_SECONDS} s")
 }
 
 /// Requires every recorded call to have been answered 200 with counts that run on from `baseline`
@@ -495,14 +514,35 @@ mod tests {
     }
 
     #[test]
-    fn a_frozen_time_must_be_a_number_above_zero_and_within_the_limit() {
-        for printed in ["0.1", "2.9", "20.0"] {
+    fn a_frozen_time_must_be_one_a_move_can_print_and_within_the_limit() {
+        // `bi` says a freeze under a second in milliseconds, so a move frozen for under 50 ms,
+        // which would print as `0.0 s` in seconds, or for under a millisecond, is a good move.
+        for printed in [
+            "0 ms", "7 ms", "42 ms", "999 ms", "1.0 s", "2.9 s", "20.0 s",
+        ] {
             assert!(check_frozen(printed).is_ok(), "{printed}");
         }
 
-        for printed in ["0.0", "25.0", "a while", "NaN"] {
+        for printed in [
+            "20.1 s", "25.0 s", "0.0 s", "1000 ms", "42", "42 s", "a while", "NaN s", "-1 ms",
+        ] {
             assert!(check_frozen(printed).is_err(), "{printed}");
         }
+    }
+
+    #[test]
+    fn the_moved_line_of_a_move_frozen_for_under_50_ms_is_accepted() {
+        let said = "moved counter to machine-2 with its state (frozen 42 ms)\n";
+        assert_eq!(frozen_in(said, "counter", "machine-2").unwrap(), "42 ms");
+
+        let said = "moved counter to machine-2 with its state (frozen 0 ms)\n";
+        assert_eq!(frozen_in(said, "counter", "machine-2").unwrap(), "0 ms");
+
+        let said = "moved counter to machine-2 with its state (frozen 3.1 s)\n";
+        assert_eq!(frozen_in(said, "counter", "machine-2").unwrap(), "3.1 s");
+
+        let other = "moved front to machine-2 with its state (frozen 42 ms)\n";
+        assert!(frozen_in(other, "counter", "machine-2").is_err());
     }
 
     /// Answers the request that proves a connection, then closes it at the next one.

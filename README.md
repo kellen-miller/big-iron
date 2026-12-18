@@ -84,8 +84,10 @@ Each move prints two times. `frozen` runs from the start of the counter's
 capture to the new machine's acknowledgement of the snapshot; it does not cover
 what follows, which is the mainframe committing the move, the new machine
 starting to serve and requests being sent its way. The run requires it to be
-above 0 and at most the 20 s limit. `longest wait` is the longest any caller
-waited for an answer during the move, less the 200 ms the call itself takes.
+at most the 20 s limit. `bi app move` prints it in milliseconds below a second
+(`frozen 42 ms`) and in seconds from a second on (`frozen 1.4 s`). `longest wait`
+is the longest any caller waited for an answer during the move, less the 200 ms
+the call itself takes.
 One of the machines is emulated on any host, which makes the move toward or
 from it the slow one.
 
