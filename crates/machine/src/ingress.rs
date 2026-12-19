@@ -31,9 +31,11 @@
 //! a turn only while the callee is frozen for a move. How it waits, how many calls deep it is
 //! and who calls travel with it when it is passed on.
 //!
-//! [`Ingress::answer`] also counts the requests in flight, in one place, whichever way they came
-//! in, in [`Traffic`]. A machine that drains ([`crate::drain`]) closes the app ports through it
-//! and waits for the count to reach zero before it asks to be marked down.
+//! Every request is let in through [`Traffic`] before [`Ingress::answer`] routes it, whichever way
+//! it came in, and counted until its response is over. A machine that drains ([`crate::drain`])
+//! closes admission there: from then on a request is answered 503 at once, to be tried again,
+//! every app's port closes, and every app connection finishes the request it serves, writes the
+//! answer and closes. The machine waits for all of that to end before it asks to be marked down.
 
 mod calls;
 mod traffic;
@@ -55,12 +57,13 @@ use big_iron_units::{
 };
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Incoming};
-use hyper::header::{CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
+use hyper::header::{CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use hyper::http::HeaderMap;
 use hyper::http::uri::PathAndQuery;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{oneshot, watch};
@@ -68,6 +71,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 pub(crate) use calls::Calls;
+use traffic::Counted;
 pub(crate) use traffic::Traffic;
 
 use crate::consensus::Consensus;
@@ -81,6 +85,8 @@ use crate::transport::{
 const UNIT_PATH: &str = "/unit/";
 /// The answer to every app request while this machine is out of contact with the mainframe.
 const DISCONNECTED: &str = "machine is disconnected from the mainframe\n";
+/// The answer to every request that arrives once a draining machine has closed admission.
+const DRAINING: &str = "machine is draining\n";
 /// The answer to a request that waited as long as it may for a turn at a busy unit.
 const BUSY: &str = "machine is busy\n";
 /// The answer to a call from a unit that found no turn free at the app it called.
@@ -144,7 +150,7 @@ pub(crate) struct Ingress {
     /// placement has this incarnation, which a deploy of the same bytes changes too, so a
     /// redeployed unit never answers with the state of the one it replaced.
     local: Local,
-    /// The requests in flight, and whether the app ports are open: what a drain watches and sets.
+    /// Admission, the requests in flight and the app listeners: what a drain closes and watches.
     pub(crate) traffic: Traffic,
 }
 
@@ -252,7 +258,8 @@ impl Ingress {
     /// `/unit/<app>/<path>`, which another machine calls with a request that arrived on `app`'s
     /// port. It is for machines only and has no body limit, so a request behaves the same
     /// whichever machine it entered through. It restores the original path and query, reads the
-    /// headers the sender added, and routes the request like one that arrived on the port.
+    /// headers the sender added, and routes the request like one that arrived on the port. Once
+    /// this machine has closed admission it answers 503 with `retry-after: 1` instead.
     pub(crate) fn route(self: &Arc<Self>) -> Route {
         let ingress = Arc::clone(self);
         Route::new(
@@ -288,7 +295,12 @@ impl Ingress {
                     for name in ROUTING_HEADERS {
                         request.headers_mut().remove(name);
                     }
-                    ingress.answer(&app, hop, request).await
+
+                    // The machine that passed it on gives the client this answer.
+                    let Some(passing) = ingress.traffic.begin() else {
+                        return unavailable(DRAINING);
+                    };
+                    ingress.answer(&app, hop, request, passing).await
                 }
             },
         )
@@ -308,19 +320,20 @@ impl Ingress {
     /// The headers of the client's connection are removed first. The request's body is not read
     /// until it is handed to the unit or passed on.
     ///
-    /// Every request is counted in [`Traffic`] from here, and until its response is over, body
-    /// included, so a machine that drains can tell when nothing passes through it any more.
+    /// `passing` is the request's count in [`Traffic`], taken when it was let in. It lasts until
+    /// the response is over, body included, so a machine that drains can tell when nothing
+    /// passes through it any more.
     async fn answer<B>(
         &self,
         app: &AppName,
         hop: Hop,
         request: Request<B>,
+        passing: Counted,
     ) -> Response<ResponseBody>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BodyError>,
     {
-        let passing = self.traffic.begin();
         let (parts, body) = self.route_to_answer(app, hop, request).await.into_parts();
         // The closure owns the count, which ends when the body is dropped: finished or abandoned.
         let counted = body.map_frame(move |frame| {
@@ -619,13 +632,13 @@ fn restart_note(local: &Local, unit: UnitId, restart: &Restart) -> Option<(AppNa
 struct OpenListener {
     /// Ends the accept task and every connection it has.
     task: AbortHandle,
-    /// Sending on it closes the port: the accept task stops accepting and ends with its last
-    /// connection.
+    /// Sending on it closes the port: the accept task stops accepting, tells its connections to
+    /// finish, and ends with the last of them.
     close: oneshot::Sender<()>,
 }
 
 impl OpenListener {
-    /// Closes the port. The connections made go on.
+    /// Closes the port. The connections made finish the requests they serve.
     fn close(self) {
         // The task may have ended already, and then there is nothing to close.
         let _already_closed = self.close.send(());
@@ -646,17 +659,17 @@ struct Listeners {
 /// Keeps a listener on every app's port in line with the replicated state until the state stops
 /// changing: on every change, and every [`REBIND_EVERY`] while a port could not be bound, it
 /// opens the ports of new apps and closes those of apps that are gone. Listeners bind to `ip`,
-/// the address the machine listens on. While [`Traffic`] says the ports are closed, as for a
-/// machine that drains, it opens none and closes every one that is open, leaving the connections
-/// made. Aborting it closes every app's port, with every connection.
+/// the address the machine listens on. Once [`Traffic`] says admission is closed, as for a
+/// machine that drains, it opens none and closes every one that is open, and each of those tells
+/// its connections to finish. Aborting it closes every app's port, with every connection.
 pub(crate) async fn run(ingress: Arc<Ingress>, ip: IpAddr) {
     let mut changes = ingress.state.clone();
-    let mut accepting = ingress.traffic.accepting();
+    let mut admission = ingress.traffic.admission();
     let mut listeners = Listeners::default();
     loop {
         let state = Arc::clone(&changes.borrow_and_update());
-        let accept = *accepting.borrow_and_update();
-        listeners.align(&ingress, &state, ip, accept);
+        let open = admission.borrow_and_update().open;
+        listeners.align(&ingress, &state, ip, open);
 
         tokio::select! {
             changed = changes.changed() => {
@@ -664,7 +677,9 @@ pub(crate) async fn run(ingress: Arc<Ingress>, ip: IpAddr) {
                     return;
                 }
             }
-            changed = accepting.changed() => {
+            // Admission changes with every request counted in or out; only its opening and
+            // closing matter here.
+            changed = admission.wait_for(|now| now.open != open) => {
                 if changed.is_err() {
                     return;
                 }
@@ -679,10 +694,11 @@ impl Listeners {
     /// Opens a listener on the port of every app that has none, and closes the listeners of apps
     /// that no longer exist. A port that cannot be bound, for example because another machine on
     /// the same computer has it, is warned about once and tried again at the next alignment. An
-    /// app keeps its port for as long as it exists. With `accept` false it closes every
-    /// listener instead and opens none: their connections go on until they end.
-    fn align(&mut self, ingress: &Arc<Ingress>, state: &State, ip: IpAddr, accept: bool) {
-        if !accept {
+    /// app keeps its port for as long as it exists. With `open` false it closes every listener
+    /// instead and opens none: their connections finish what they serve. A listener is counted
+    /// in [`Traffic`] from before it binds, so none opens once admission is closed.
+    fn align(&mut self, ingress: &Arc<Ingress>, state: &State, ip: IpAddr, open: bool) {
+        if !open {
             for (_, open) in std::mem::take(&mut self.open) {
                 open.close();
             }
@@ -696,6 +712,10 @@ impl Listeners {
                 continue;
             }
 
+            // Admission closed since `open` was read: the next alignment closes the others.
+            let Some(listening) = ingress.traffic.listen() else {
+                return;
+            };
             let address = SocketAddr::new(ip, record.port);
             match listen(address) {
                 Ok(listener) => {
@@ -706,6 +726,7 @@ impl Listeners {
                         app.clone(),
                         listener,
                         closed,
+                        listening,
                     ));
                     self.open.insert(app.clone(), OpenListener { task, close });
                     tracing::info!(%app, %address, "listening for the app");
@@ -780,15 +801,18 @@ fn listen(address: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Accepts connections on `app`'s port and answers every request on them with
-/// [`Ingress::answer`], over HTTP/1.1, once the headers a client must not send are removed.
-/// Aborting it closes every connection with it. When `closed` resolves, which it does when its
-/// sender is dropped, it closes the port and ends only with its last connection.
+/// [`Ingress::answer`], over HTTP/1.1, once the headers a client must not send are removed and
+/// the request is let in. Aborting it closes every connection with it. When `closed` resolves,
+/// which it does when its sender is dropped, it closes the port and tells every connection to
+/// finish, and ends, dropping its count `listening`, only once the last has ended.
 async fn serve_app(
     ingress: Arc<Ingress>,
     app: AppName,
     listener: TcpListener,
     mut closed: oneshot::Receiver<()>,
+    listening: Counted,
 ) {
+    let graceful = GracefulShutdown::new();
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -811,15 +835,24 @@ async fn serve_app(
                                 ));
                             }
 
-                            Ok(ingress.answer(&app, Hop::arrived(), request).await)
+                            // The client tries again on a new connection, which reaches another
+                            // machine once this one's port is closed.
+                            let Some(passing) = ingress.traffic.begin() else {
+                                let mut refused = unavailable(DRAINING);
+                                refused
+                                    .headers_mut()
+                                    .insert(CONNECTION, HeaderValue::from_static("close"));
+                                return Ok(refused);
+                            };
+                            Ok(ingress.answer(&app, Hop::arrived(), request, passing).await)
                         }
                     });
+                    let connection = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .serve_connection(TokioIo::new(tcp), service);
+                    let served = graceful.watch(connection);
                     connections.spawn(async move {
-                        let served = hyper::server::conn::http1::Builder::new()
-                            .timer(TokioTimer::new())
-                            .serve_connection(TokioIo::new(tcp), service)
-                            .await;
-                        if let Err(error) = served {
+                        if let Err(error) = served.await {
                             tracing::debug!(%error, "app connection ended");
                         }
                     });
@@ -834,9 +867,13 @@ async fn serve_app(
         }
     }
 
-    // The port is closed, and the requests on connections already made are answered.
+    // The port is closed. Every connection is told to finish: one that serves a request answers
+    // it, writes the answer out and closes; an idle one closes at once. A connection ends only
+    // after its last write, so the count ends after every answer this port owes is written.
     drop(listener);
+    graceful.shutdown().await;
     while connections.join_next().await.is_some() {}
+    drop(listening);
 }
 
 /// A one-line text answer.

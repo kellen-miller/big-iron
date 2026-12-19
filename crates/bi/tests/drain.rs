@@ -7,9 +7,12 @@
 //! On Linux the machines get `127.0.0.1`, `127.0.0.2` and `127.0.0.3`, so requests can enter
 //! through a chosen machine. macOS has only `127.0.0.1`, where one machine wins each app port and
 //! another binds it within a second of that machine stopping; the tests that need a request to
-//! pass through the draining machine send it to the machine's `/unit/` route.
+//! pass through the draining machine send it to the machine's `/unit/` route, or deploy the app
+//! while the founder is alone, so that the founder holds its port everywhere ([`on_founder`]),
+//! and drain the founder.
 
 mod answered_by;
+mod app_connection;
 mod app_reply;
 mod app_requests;
 mod command_line;
@@ -23,25 +26,32 @@ mod unit_route;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use app_connection::{keep_sending, read_slowly};
 use app_reply::Reply;
-use app_requests::{REQUEST_LIMIT, wait_for};
+use app_requests::{POLL, REQUEST_LIMIT, wait_for, wait_ok};
 use bi::{Operator, OperatorError};
 use big_iron::machine::{Machine, MachineError};
 use big_iron_mainframe::api::MainframeStatus;
 use big_iron_mainframe::{AppFate, MachineStatus, MoveEnd};
 use command_line::bi;
 use connectrpc::ErrorCode;
-use formation::{TestResult, build_component, form, free_port, hello_component, wait_status};
+use entrances::loopbacks;
+use formation::{
+    TestResult, build_component, form, found_alone, free_port, hello_component, join_others,
+    wait_status,
+};
 use guests::guests;
-use held::Held;
-use hyper::StatusCode;
+use held::{Held, in_the_unit};
+use hyper::{Request, StatusCode};
 use machine_identity::machine_tls;
 use moving::{Counting, counted_by};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_rustls::rustls::ClientConfig;
 
 /// The node of the machine certificate the tests call `/unit/` routes with.
 const CERTIFIED_NODE: u64 = 9_000_005;
@@ -53,6 +63,14 @@ const DRAINED_WITHIN: Duration = Duration::from_secs(150);
 const RECOVERED_WITHIN: Duration = Duration::from_secs(120);
 /// How long the slow request takes in a unit.
 const SLOW: Duration = Duration::from_secs(3);
+/// The size of the large answer read slowly.
+const LARGE_ANSWER_MIB: usize = 8;
+/// How much of it is read slowly, at the end: more than the kernel buffers of a connection hold
+/// on the systems the tests run on, so the machine's HTTP connection still holds part of the
+/// answer, unwritten, when the machine has handed it the last of the body.
+const SLOW_TAIL_MIB: usize = 5;
+/// How long a draining machine that has closed admission may take to be seen to.
+const CLOSED_WITHIN: Duration = Duration::from_secs(10);
 
 /// What the machine does when its state shows it down, as `big-iron` does: stops at once. Returns
 /// when it stopped, and why.
@@ -142,6 +160,38 @@ async fn answer_of(entrance: SocketAddr, path: &str) -> TestResult<Reply> {
     .await?;
     assert!(!reply.retry_after, "{reply:?}");
     Ok(reply)
+}
+
+/// Three machines with `app` deployed while the founder, `first`, was alone, and then moved to
+/// `second`. `first` holds the app's port on every system, as the others joined only after it had
+/// bound it, and it holds no unit, so it is empty from the first moment of its drain.
+async fn on_founder(
+    test: &str,
+    app: &'static str,
+    component: &Path,
+    ready: &str,
+) -> TestResult<Counting> {
+    let ips = loopbacks();
+    let mut formation = found_alone(test, ips[0]).await?;
+    let port = free_port()?;
+    formation
+        .operator
+        .deploy(app, port, std::fs::read(component)?)
+        .await?;
+    wait_ok(SocketAddr::from((ips[0], port)), ready).await?;
+    join_others(&mut formation, [ips[1], ips[2]]).await?;
+
+    let counting = Counting::deployed(formation, ips, app, port, ready).await?;
+    let moved = counting.moved_to("second").await?;
+    assert!(matches!(moved.end, MoveEnd::Completed { .. }), "{moved:?}");
+    Ok(counting)
+}
+
+/// `GET path` on the `/unit/` route of the machine at `at`, as another machine passes a request
+/// on, read whole.
+async fn passed_on(tls: &Arc<ClientConfig>, at: SocketAddr, path: &str) -> TestResult<Reply> {
+    let response = unit_route::get(Arc::clone(tls), at, path, &[]).await?;
+    Reply::read(response, REQUEST_LIMIT).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,6 +287,123 @@ async fn a_request_passing_through_the_draining_machine_is_answered_and_only_the
     .await?;
     let reply = answer_of(entrance, "/").await?;
     assert_eq!(reply.body, counted(5), "{reply:?}");
+    counting.stop_all().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_keeps_sending_on_one_connection_to_the_draining_machine_is_never_cut_off()
+-> TestResult {
+    let mut counting = on_founder("drain-kept", "counter", &guests()?.counter, "/history").await?;
+    let entrance = counting.entrance("first")?;
+    let stopped = retire(&mut counting, "first")?;
+
+    // One connection to the port of the machine that drains, busy all the time: each request
+    // waits 200 ms in the unit, on the other machine, and counts; the next is sent as soon as the
+    // last is answered. Requests go on being sent after the machine is empty and has begun to
+    // wait, until the machine closes the connection.
+    let sending = tokio::spawn(async move { keep_sending(entrance, "/slow?ms=200").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    counting.operator.decommission("first").await?;
+
+    let kept = sending.await??;
+    assert!(kept.answered > 0, "{kept:?}");
+    let (_, result) = stopped.await?;
+    marked_down(&result);
+
+    // Every request the unit counted was answered: the next count is the one after them.
+    let reply = answer_of(counting.entrance("second")?, "/").await?;
+    assert_eq!(reply.body, counted(kept.answered + 1), "{reply:?} {kept:?}");
+    counting.stop_all().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_answer_read_slowly_through_the_draining_machine_is_received_whole() -> TestResult {
+    let mut counting = on_founder(
+        "drain-slow-reader",
+        "stateful",
+        &guests()?.stateful,
+        "/peek",
+    )
+    .await?;
+    let entrance = counting.entrance("first")?;
+    let stopped = retire(&mut counting, "first")?;
+
+    // The drain begins as the answer begins to arrive. The client reads the last part of it
+    // slowly, so the request's count ends, with the last of the body handed to the machine's
+    // connection, while part of it is still to be written; the machine must stay up to write it.
+    let (headed, head) = oneshot::channel();
+    let path = format!("/big?mib={LARGE_ANSWER_MIB}");
+    let fast = (LARGE_ANSWER_MIB - SLOW_TAIL_MIB) * 1024 * 1024;
+    let reading = tokio::spawn(async move { read_slowly(entrance, &path, fast, headed).await });
+    head.await?;
+    counting.operator.decommission("first").await?;
+
+    let read = reading.await??;
+    assert_eq!(read.status, StatusCode::OK, "{read:?}");
+    assert_eq!(read.bytes, LARGE_ANSWER_MIB * 1024 * 1024, "{read:?}");
+    let (_, result) = stopped.await?;
+    marked_down(&result);
+    counting.stop_all().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_passed_to_the_draining_machine_after_it_closed_admission_is_told_to_try_again()
+-> TestResult {
+    let mut counting =
+        Counting::start("drain-closed", "counter", &guests()?.counter, "/history").await?;
+    let source = counting.placed_on().await?;
+    let (drained, _) = Counting::others(&source)?;
+    let at = counting
+        .machines
+        .get(&drained)
+        .ok_or("the drained machine runs")?
+        .address();
+    let authority = counting.operator.status().await?.authority;
+    let tls = machine_tls(&counting.operator, &authority, at, CERTIFIED_NODE).await?;
+    let stopped = retire(&mut counting, &drained)?;
+
+    // A request let in before the drain, passed through the drained machine and held in the
+    // unit, keeps the machine waiting with admission closed.
+    let holding = Arc::clone(&tls);
+    let held = Held::sent(|body| async move {
+        let request = Request::post("/unit/counter/hold").body(body)?;
+        unit_route::send(holding, at, request).await
+    });
+    in_the_unit(counting.entrance(&source)?).await?;
+    counting.operator.decommission(&drained).await?;
+
+    // Requests that another machine passes on from now on, asking for a path that does not count
+    // until the drained machine has applied the drain.
+    let deadline = Instant::now() + CLOSED_WITHIN;
+    let refused = loop {
+        let reply = passed_on(&tls, at, "/unit/counter/history").await?;
+        if reply.status == StatusCode::SERVICE_UNAVAILABLE {
+            break reply;
+        }
+
+        if Instant::now() >= deadline {
+            return Err(format!("the drained machine still lets requests in: {reply:?}").into());
+        }
+
+        tokio::time::sleep(POLL).await;
+    };
+    let counting_path = passed_on(&tls, at, "/unit/counter/").await?;
+    for reply in [&refused, &counting_path] {
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{reply:?}");
+        assert!(reply.retry_after, "{reply:?}");
+        assert_eq!(reply.body, "machine is draining\n", "{reply:?}");
+    }
+
+    // The held request is answered and counts; the one refused did not count.
+    let reply = held.release().await?;
+    assert_eq!(reply.body, counted(1), "{reply:?}");
+    let (_, result) = stopped.await?;
+    marked_down(&result);
+    let reply = answer_of(counting.entrance(&source)?, "/").await?;
+    assert_eq!(reply.body, counted(2), "{reply:?}");
     counting.stop_all().await;
     Ok(())
 }

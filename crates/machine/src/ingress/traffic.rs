@@ -1,70 +1,128 @@
-//! What passes through the ingress, for a drain to watch: how many requests are in flight, and
-//! whether the app ports are open. A request is counted from the moment [`Ingress::answer`]
-//! routes it, wherever it came from (an app's port, another machine's `/unit/` route or a call a
-//! unit made), until its response has been sent, body included, or given up.
+//! What passes through the ingress, for a drain to close and watch: whether requests are let in,
+//! how many let in are not over yet, and how many app listeners are open or still finishing their
+//! connections. The three are one value, changed in one step, so closing admission and reading
+//! what is in flight cannot interleave with a request being let in.
 //!
-//! [`Ingress::answer`]: super::Ingress
+//! A request is counted from the moment it is let in, wherever it came from (an app's port,
+//! another machine's `/unit/` route or a call a unit made), until its response has been handed
+//! to the connection, body included, or given up. An app listener is counted from when it opens
+//! until its task ends, which is after its last connection has written its last answer and
+//! closed.
 
 use std::sync::Arc;
 
 use tokio::sync::watch;
 
-/// The count of requests in flight and the switch of the app ports.
+/// Admission and what it let in, shared by everything that counts in and out.
 pub(crate) struct Traffic {
-    in_flight: Arc<watch::Sender<usize>>,
-    accepting: watch::Sender<bool>,
+    admission: Arc<watch::Sender<Admission>>,
 }
 
-/// One request in flight. It is counted until this is dropped.
-pub(super) struct Passing {
-    in_flight: Arc<watch::Sender<usize>>,
+/// Whether requests are let in, and what was let in that is not over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Admission {
+    /// Whether requests are let in and the app ports are open.
+    pub(super) open: bool,
+    /// Requests let in whose response is not over.
+    requests: usize,
+    /// App listeners whose task has not ended.
+    listeners: usize,
+}
+
+/// What a [`Counted`] counts.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Request,
+    Listener,
+}
+
+impl Admission {
+    fn count(&mut self, kind: Kind) -> &mut usize {
+        match kind {
+            Kind::Request => &mut self.requests,
+            Kind::Listener => &mut self.listeners,
+        }
+    }
+}
+
+/// One request in flight, or one app listener with its connections: counted until dropped.
+pub(super) struct Counted {
+    admission: Arc<watch::Sender<Admission>>,
+    kind: Kind,
 }
 
 impl Traffic {
-    /// No request in flight, and the app ports open.
+    /// Requests let in, and nothing in flight.
     pub(crate) fn new() -> Traffic {
         Traffic {
-            in_flight: Arc::new(watch::Sender::new(0)),
-            accepting: watch::Sender::new(true),
+            admission: Arc::new(watch::Sender::new(Admission {
+                open: true,
+                requests: 0,
+                listeners: 0,
+            })),
         }
     }
 
-    /// Counts a request until the returned value is dropped.
-    pub(super) fn begin(&self) -> Passing {
-        self.in_flight.send_modify(|count| *count += 1);
-        Passing {
-            in_flight: Arc::clone(&self.in_flight),
-        }
+    /// Lets a request in and counts it until the returned value is dropped; `None`, counting
+    /// nothing, once admission is closed.
+    pub(super) fn begin(&self) -> Option<Counted> {
+        self.count_in(Kind::Request)
     }
 
-    /// Whether the app ports are open, as it changes. The ingress closes or opens them to match.
-    pub(super) fn accepting(&self) -> watch::Receiver<bool> {
-        self.accepting.subscribe()
+    /// Counts an app listener that opens until the returned value is dropped; `None` once
+    /// admission is closed, when no listener may open.
+    pub(super) fn listen(&self) -> Option<Counted> {
+        self.count_in(Kind::Listener)
     }
 
-    /// Closes every app's port: no connection is accepted from now on. Requests on connections
-    /// already made are answered.
-    pub(crate) fn stop_accepting(&self) {
-        self.accepting.send_replace(false);
+    fn count_in(&self, kind: Kind) -> Option<Counted> {
+        let admitted = self.admission.send_if_modified(|admission| {
+            if admission.open {
+                *admission.count(kind) += 1;
+            }
+
+            admission.open
+        });
+        admitted.then(|| Counted {
+            admission: Arc::clone(&self.admission),
+            kind,
+        })
     }
 
-    /// Opens the app ports again.
-    pub(crate) fn accept_again(&self) {
-        self.accepting.send_replace(true);
+    /// Admission as it changes. The ingress opens or closes the app ports to match.
+    pub(super) fn admission(&self) -> watch::Receiver<Admission> {
+        self.admission.subscribe()
     }
 
-    /// Resolves once no request is in flight. New ones may arrive on connections already made
-    /// while the ports are closed, and a caller that must see none waits again.
-    pub(crate) async fn idle(&self) {
-        let mut counts = self.in_flight.subscribe();
-        // The sender is held by `self`, so the wait ends only when the count is zero.
-        drop(counts.wait_for(|count| *count == 0).await);
+    /// Closes admission: from now on no request is let in and no app listener opens. What was
+    /// let in goes on. Nothing opens it again: a draining machine only ever goes down.
+    pub(crate) fn close(&self) {
+        self.admission
+            .send_modify(|admission| admission.open = false);
+    }
+
+    /// Resolves once admission is closed, no request is in flight and every app listener's task
+    /// has ended. Nothing is counted in while admission is closed, so it stays so.
+    pub(crate) async fn quiet(&self) {
+        let mut admission = self.admission.subscribe();
+        // The sender is held by `self`, so the wait ends only when the condition holds.
+        drop(
+            admission
+                .wait_for(|now| !now.open && now.requests == 0 && now.listeners == 0)
+                .await,
+        );
     }
 }
 
-impl Drop for Passing {
+impl Drop for Counted {
     fn drop(&mut self) {
-        self.in_flight
-            .send_modify(|count| *count = count.saturating_sub(1));
+        let kind = self.kind;
+        self.admission.send_modify(|admission| {
+            let count = admission.count(kind);
+            *count = count.saturating_sub(1);
+        });
     }
 }
+
+#[cfg(test)]
+mod tests;

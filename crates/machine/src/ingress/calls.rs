@@ -24,7 +24,7 @@ use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Response, Uri};
 use tokio::time::Instant;
 
-use super::{Hop, Ingress, WAIT_LIMIT};
+use super::{DRAINING, Hop, Ingress, WAIT_LIMIT, unavailable};
 
 /// How many calls deep a call may be: the request from outside is 0, its call 1.
 pub(crate) const MAX_HOPS: u32 = 8;
@@ -66,6 +66,7 @@ impl Ingress {
     /// Routes `request`, a call `from` a unit, to the app its target names, if that is
     /// `http://<app>.internal` of a deployed app and the call is no deeper than [`MAX_HOPS`]. It
     /// waits for a turn only while the callee is frozen, and no later than the caller's deadline.
+    /// Once this machine has closed admission the call is answered 503, as any request is.
     async fn call(
         &self,
         from: &Caller,
@@ -95,7 +96,10 @@ impl Ingress {
             deadline: (Instant::now() + WAIT_LIMIT).min(from.deadline),
             queue: Queue::OnlyWhileFrozen,
         };
-        let response = self.answer(&app, hop, request).await;
+        let response = match self.traffic.begin() {
+            Some(passing) => self.answer(&app, hop, request, passing).await,
+            None => unavailable(DRAINING),
+        };
         Ok(response.map(|body| {
             body.map_err(|error| UnitError::Failed(error.to_string()))
                 .boxed_unsync()
