@@ -17,6 +17,9 @@ use super::{
 /// The most a completed move may report as its frozen time: `FROZEN_LIMIT` in
 /// `crates/machine/src/moves.rs`, in seconds.
 const FROZEN_LIMIT_SECONDS: f64 = 20.0;
+/// What `bi app move` says of a move given up because it took too long: `plain` for
+/// `MoveFailure::TimedOut` in `crates/bi/src/app_move.rs`.
+const MOVE_TOO_SLOW: &str = "was not moved: the move took too long";
 /// How often the rig counts the callers' finished calls while it waits for them.
 const CALLER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -112,7 +115,7 @@ fn move_counter(
         target.name
     ));
     let move_started = Instant::now();
-    let frozen = run_move(&formed.bi, COUNTER_NAME, &target.name)?;
+    let frozen = run_move(&formed.bi, &formed.endpoints, COUNTER_NAME, &target.name)?;
     callers.wait_for_more(CALLS_AFTER_MOVE, formed.calls_limit())?;
     let mut calls = callers.stop()?;
 
@@ -171,10 +174,25 @@ fn check_held_memory(formed: &Formed, machine: &str) -> Result<()> {
     Ok(())
 }
 
-/// Moves the counter onto `machine` with no callers, unless it is already there.
+/// What [`move_counter_onto`] does when `bi` reports the move given up because it took too long.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WhenTooSlow {
+    /// Fails: the move is what the step proves, or the machines are not under such strain.
+    Fail,
+    /// Says so and tries the move once more, failing if that is given up as well. For a move that
+    /// only sets up what the step after it proves, and that may land on the emulated machine
+    /// seconds after it became leader, while the host starves its CPUs: preparing there compiles
+    /// the component with nothing cached.
+    TryOnceMore,
+}
+
+/// Moves the counter onto `machine` with no callers, unless it is already there. `step` names the
+/// step of the scenario it is part of. `bi` is given every machine the rig still runs.
 pub(super) fn move_counter_onto(
     formed: &Formed,
     machine: &str,
+    step: &str,
+    when_too_slow: WhenTooSlow,
     progress: &mut Progress,
 ) -> Result<()> {
     let status = formed.bi.status(&formed.endpoints)?;
@@ -182,8 +200,19 @@ pub(super) fn move_counter_onto(
         return Ok(());
     }
 
-    progress.step(format!("15. bi app move {COUNTER_NAME} {machine}"));
-    run_move(&formed.bi, COUNTER_NAME, machine)?;
+    progress.step(format!("{step}. bi app move {COUNTER_NAME} {machine}"));
+    let mut moved = run_move(&formed.bi, &formed.endpoints, COUNTER_NAME, machine);
+    if let Err(error) = &moved
+        && when_too_slow == WhenTooSlow::TryOnceMore
+        && format!("{error:#}").contains(MOVE_TOO_SLOW)
+    {
+        println!(
+            "acceptance: the move of {COUNTER_NAME} to {machine} was given up as too slow ({error:#}); trying once more"
+        );
+        moved = run_move(&formed.bi, &formed.endpoints, COUNTER_NAME, machine);
+    }
+
+    moved?;
     formed.bi.poll_status(
         &formed.endpoints,
         &format!("{COUNTER_NAME} placed on {machine}"),
@@ -194,10 +223,16 @@ pub(super) fn move_counter_onto(
     Ok(())
 }
 
-/// Runs `bi app move <app> <machine>`, requires the `moved` line with a frozen time that passes
-/// [`check_frozen`], and returns that time as it prints it, such as `42 ms` or `1.4 s`.
-pub(super) fn run_move(bi: &Bi, app: &str, machine: &str) -> Result<String> {
-    let output = bi.run(&["app", "move", app, machine])?;
+/// Runs `bi app move <app> <machine>` reaching the mainframe at `endpoints`, requires the `moved`
+/// line with a frozen time that passes [`check_frozen`], and returns that time as it prints it,
+/// such as `42 ms` or `1.4 s`.
+pub(super) fn run_move(
+    bi: &Bi,
+    endpoints: &[SocketAddr],
+    app: &str,
+    machine: &str,
+) -> Result<String> {
+    let output = bi.run_at(endpoints, &["app", "move", app, machine])?;
     frozen_in(&output, app, machine).map(str::to_owned)
 }
 

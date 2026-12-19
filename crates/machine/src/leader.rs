@@ -25,7 +25,7 @@ const CALL_LIMIT: Duration = Duration::from_secs(5);
 /// How long a move may be in progress, by the leader's clock, before the leader aborts it. A
 /// machine that carries a move out gives up long before, so this ends only a move whose machine
 /// is gone or cannot propose.
-const MOVE_LIMIT: Duration = Duration::from_secs(120);
+pub(crate) const MOVE_LIMIT: Duration = Duration::from_secs(120);
 /// How long a machine may drain, by the leader's clock, before the leader marks it down, whatever
 /// is left on it. The machine finishes a drain itself long before, once its units have moved and
 /// the requests through it are answered; this ends a drain that cannot finish.

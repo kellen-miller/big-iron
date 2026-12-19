@@ -21,6 +21,9 @@ const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) struct StatusView {
     pub(super) machines: Vec<MachineView>,
     pub(super) voters: Vec<u64>,
+    /// While a change of voters is under way, the set being replaced, whose majority is still
+    /// needed as well as the newest set's; null once the change is over.
+    pub(super) replaced_voters: Option<Vec<u64>>,
     pub(super) apps: Vec<AppView>,
     pub(super) leader: Option<String>,
     /// Whether the machine that answered was in contact with the mainframe.
@@ -114,25 +117,28 @@ impl Bi {
         Ok(stdout.trim().to_owned())
     }
 
-    /// The `bi mainframe status` command reaching the mainframe at `endpoints`, as words.
-    pub(super) fn status_args(endpoints: &[SocketAddr], json: bool) -> Vec<String> {
-        let mut args = vec!["mainframe".to_owned(), "status".to_owned()];
-        if json {
-            args.push("--json".to_owned());
-        }
-
+    /// `args` followed by one `--endpoint` for each of `endpoints`, in order: the command reaching
+    /// the mainframe at those machines and not at the ones the operator file stores, which is
+    /// only the founder.
+    pub(super) fn with_endpoints(args: &[&str], endpoints: &[SocketAddr]) -> Vec<String> {
+        let mut words: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         for endpoint in endpoints {
-            args.extend(["--endpoint".to_owned(), endpoint.to_string()]);
+            words.extend(["--endpoint".to_owned(), endpoint.to_string()]);
         }
 
-        args
+        words
+    }
+
+    /// Runs `bi <args>` reaching the mainframe at `endpoints`, as [`Bi::run`] does.
+    pub(super) fn run_at(&self, endpoints: &[SocketAddr], args: &[&str]) -> Result<String> {
+        let words = Self::with_endpoints(args, endpoints);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        self.run(&words)
     }
 
     /// `bi mainframe status --json`, reaching the mainframe at `endpoints`.
     pub(super) fn status(&self, endpoints: &[SocketAddr]) -> Result<StatusView> {
-        let args = Self::status_args(endpoints, true);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let json = self.run(&args)?;
+        let json = self.run_at(endpoints, &["mainframe", "status", "--json"])?;
         serde_json::from_str(&json).with_context(|| format!("unreadable status: {json}"))
     }
 
@@ -167,5 +173,55 @@ impl Bi {
 
             thread::sleep(STATUS_POLL_INTERVAL);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::Bi;
+
+    fn endpoints(ports: &[u16]) -> Vec<SocketAddr> {
+        ports
+            .iter()
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], *port)))
+            .collect()
+    }
+
+    #[test]
+    fn a_command_is_given_every_endpoint_it_is_run_with_in_order() {
+        let every_machine = endpoints(&[2001, 2002, 2003, 2004]);
+
+        let words = Bi::with_endpoints(&["machine", "decommission", "machine-1"], &every_machine);
+
+        assert_eq!(
+            words,
+            [
+                "machine",
+                "decommission",
+                "machine-1",
+                "--endpoint",
+                "127.0.0.1:2001",
+                "--endpoint",
+                "127.0.0.1:2002",
+                "--endpoint",
+                "127.0.0.1:2003",
+                "--endpoint",
+                "127.0.0.1:2004",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_run_after_the_drain_is_given_only_the_survivors() {
+        let mut machines = endpoints(&[2001, 2002, 2003, 2004]);
+        machines.remove(0);
+
+        let words = Bi::with_endpoints(&["app", "move", "counter", "machine-2"], &machines);
+
+        assert_eq!(words.iter().filter(|word| *word == "--endpoint").count(), 3);
+        assert!(!words.contains(&"127.0.0.1:2001".to_owned()), "{words:?}");
+        assert_eq!(&words[..4], ["app", "move", "counter", "machine-2"]);
     }
 }

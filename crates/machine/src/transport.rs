@@ -62,7 +62,7 @@ const GRPC_FRAME_PREFIX: usize = 5;
 /// sends its headers and then stalls; and the most a caller may ask for. Both cover receiving the
 /// request as well as handling it.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
-const MAX_DEADLINE: Duration = Duration::from_secs(120);
+pub(crate) const MAX_DEADLINE: Duration = Duration::from_secs(120);
 /// How many calls to one machine may wait at once while its gRPC connection is being opened.
 const CALLS_WAITING: usize = 64;
 /// The bytes of header names and values a guest may set on one message: `UNIT_FIELD_BYTES` in

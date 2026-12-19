@@ -99,9 +99,17 @@ fn retire(
 }
 
 /// Runs `bi machine decommission name` as a person does, reaching the mainframe through every
-/// machine: the one drained stops, and the others answer in its place. Returns what it printed.
+/// machine: the one drained stops, and the others answer in its place. Requires that it names the
+/// node of the machine drained once, first, and returns what it printed after that.
 async fn decommission(operator: &Operator, path: &Path, name: &str) -> TestResult<String> {
     let status = operator.status().await?;
+    let node = status
+        .status
+        .machines
+        .iter()
+        .find(|machine| machine.name == name)
+        .map(|machine| machine.node)
+        .ok_or_else(|| format!("{name} is not in the status"))?;
     let mut arguments: Vec<String> = status
         .status
         .machines
@@ -115,7 +123,16 @@ async fn decommission(operator: &Operator, path: &Path, name: &str) -> TestResul
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Ok(String::from_utf8(output.stdout)?)
+    let printed = String::from_utf8(output.stdout)?;
+    let announced = format!("decommissioning {name}, node {node:016x}\n");
+    let after = printed
+        .strip_prefix(&announced)
+        .ok_or_else(|| format!("bi did not begin with {announced:?}: {printed:?}"))?;
+    assert!(
+        !after.contains("node "),
+        "the node is named once: {printed:?}"
+    );
+    Ok(after.to_owned())
 }
 
 /// Asserts that `stopped` is a machine that stopped because it was marked down.

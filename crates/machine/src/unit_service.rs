@@ -28,6 +28,7 @@ use connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
 use tokio::sync::{Mutex, watch};
+use tokio::time::Instant;
 
 use crate::local::Local;
 use crate::moves::FROZEN_LIMIT;
@@ -162,10 +163,16 @@ impl UnitService for Handover {
         let record = state.app(&app).ok_or_else(|| {
             ConnectError::internal("a move is in progress for an app with no record")
         })?;
+        // Preparing can take long on a machine that is short of CPU, so the log says when it began
+        // and what it cost: a move that gives up on it shows whether the request ever arrived.
+        let move_id = request.move_id;
+        tracing::info!(%app, move_id, "preparing for a move");
+        let began = Instant::now();
         let loaded = self.units.load(record.component.bytes()).await;
         loaded.map(drop).map_err(|error| {
             ConnectError::failed_precondition(format!("this machine cannot run {app}: {error}"))
         })?;
+        tracing::info!(%app, move_id, took = ?began.elapsed(), "prepared for a move");
         Response::ok(proto::PrepareResponse::default())
     }
 
