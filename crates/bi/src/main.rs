@@ -105,6 +105,10 @@ enum MachineCommand {
     /// app, whether it moved or started fresh elsewhere and why. Refused when the voters would be
     /// left without a majority: add a machine first, or wait until a voter retired before has been
     /// replaced. To bring the machine back, start it again and commission its new join code.
+    ///
+    /// Follows the machine the mainframe retires until it is down. Give more than one --endpoint:
+    /// the machine bi talks to may be the one that stops, and then bi asks the next. When no
+    /// machine answers any more, bi says so and what it last saw, not that the drain goes on.
     Decommission {
         /// The machine's name.
         name: String,

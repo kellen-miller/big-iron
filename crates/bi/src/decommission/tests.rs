@@ -7,7 +7,11 @@ use big_iron_mainframe::{
     Outcome, State, Status, StorageStatus,
 };
 
-use super::{fates, out_of_time, report, shown};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::{FOLLOW_FOR, Follow, fates, out_of_time, report, shown};
 
 /// The node of the machine `first`.
 const FIRST: NodeId = 1;
@@ -18,7 +22,7 @@ const NOW: u64 = 1_800_000_000;
 
 /// What `bi` prints for the machine `third` that is down in `status`.
 fn printed(status: &Status) -> Vec<String> {
-    report(&fates(status, "third"), "third")
+    report(status, &fates(status, THIRD), "third", THIRD)
 }
 
 /// One situation of an app at the end of a drain, and the line `bi` says of it.
@@ -274,13 +278,110 @@ fn a_drain_that_did_not_end_says_what_the_last_status_showed() {
     );
     draining.machines[2].status = MachineStatus::Draining;
 
-    let shown = shown(&draining, "third");
+    let shown = shown(&draining, "third", THIRD);
     assert_eq!(shown, "third was draining and still held app");
-    let said = out_of_time("third", Some(&shown));
+    let said = out_of_time("third", Some(&shown), None);
     assert!(said.contains("not down after 200 seconds"), "{said}");
     assert!(said.contains(&shown), "{said}");
     assert!(said.contains("still under way"), "{said}");
 
-    let unread = out_of_time("third", None);
+    let unread = out_of_time("third", None, None);
     assert!(unread.contains("could not read the status"), "{unread}");
+}
+
+#[test]
+fn after_contact_is_lost_the_message_says_so_and_not_that_the_drain_is_under_way() {
+    let silent = FOLLOW_FOR - Duration::from_secs(3);
+
+    let said = out_of_time(
+        "third",
+        Some("third was draining and still held app"),
+        Some(silent),
+    );
+
+    assert!(
+        said.contains("no machine has answered for 197 seconds"),
+        "{said}"
+    );
+    assert!(
+        said.contains("what was last seen: third was draining and still held app"),
+        "{said}"
+    );
+    assert!(!said.contains("under way"), "{said}");
+    assert!(!said.contains("is not down after"), "{said}");
+}
+
+/// A follow of the node `node` of the machine `third`, which has read nothing yet.
+fn following(node: NodeId) -> Follow<'static> {
+    Follow {
+        name: "third",
+        node,
+        deadline: Instant::now() + FOLLOW_FOR,
+        last: None,
+        placed_by: None,
+    }
+}
+
+#[test]
+fn a_machine_of_the_same_name_that_joins_does_not_keep_the_follow_waiting() {
+    let moved = AppFate::Moved { to: FIRST };
+    let mut joined = status(
+        Some(&[("app", moved)]),
+        vec![app_line("app", Some("first"))],
+    );
+    joined
+        .machines
+        .push(machine(4, "third", MachineStatus::Joining));
+
+    let lines = following(THIRD).read(&joined, Instant::now());
+
+    let again = "another machine named third is not down (node 0000000000000004): run bi machine decommission third again to retire it";
+    assert_eq!(
+        lines.as_deref(),
+        Some(
+            ["app moved to first with its state", "third is down", again]
+                .map(str::to_owned)
+                .as_slice()
+        )
+    );
+}
+
+#[test]
+fn the_node_followed_is_not_down_while_it_drains_whatever_a_machine_of_its_name_was_before() {
+    let mut draining = status(None, vec![app_line("app", Some("third"))]);
+    draining.machines[2].status = MachineStatus::Draining;
+    draining
+        .machines
+        .push(machine(1_000, "third", MachineStatus::Down));
+
+    assert_eq!(following(THIRD).read(&draining, Instant::now()), None);
+}
+
+#[test]
+fn of_two_machines_of_one_name_the_lines_are_those_of_the_node_followed() {
+    let busy = AppFate::Left {
+        given_up: Some(MoveFailure::Busy),
+    };
+    let moved = AppFate::Moved { to: FIRST };
+    let mut both = status(
+        Some(&[("app", moved)]),
+        vec![app_line("app", Some("first"))],
+    );
+    let mut earlier = machine(1_000, "third", MachineStatus::Down);
+    earlier.drain = Some(DrainRecord {
+        apps: [(app_name("app"), busy)].into(),
+    });
+    both.machines.push(earlier);
+
+    assert_eq!(
+        report(&both, &fates(&both, THIRD), "third", THIRD),
+        ["app moved to first with its state", "third is down"]
+    );
+    assert_eq!(
+        report(&both, &fates(&both, 1_000), "third", 1_000),
+        [
+            "app restarted fresh on first: it did not become idle in time",
+            "third is down"
+        ]
+    );
 }

@@ -5,7 +5,7 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -220,6 +220,36 @@ impl Vm {
                 self.qemu_log.display(),
                 self.log.display()
             );
+        }
+    }
+
+    /// Waits for the QEMU process to exit by itself, as it does when the program in the guest
+    /// stops and the guest does not reboot, and returns how it exited. Unlike [`Vm::kill`] it
+    /// never stops the process, so it tells a machine that stopped from one that was killed.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the process is still running after `limit`, or cannot be checked.
+    pub(crate) fn wait_for_exit(&mut self, limit: Duration) -> Result<ExitStatus> {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self
+                .child
+                .try_wait()
+                .with_context(|| format!("cannot check QEMU for {}", self.name))?
+            {
+                return Ok(status);
+            }
+
+            if started.elapsed() >= limit {
+                bail!(
+                    "QEMU for {} was still running {} seconds after it was expected to exit by itself",
+                    self.name,
+                    limit.as_secs()
+                );
+            }
+
+            thread::sleep(POLL_INTERVAL);
         }
     }
 

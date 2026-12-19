@@ -180,14 +180,25 @@ a name that more than one machine not down has is rejected. A drain that would l
 without a majority is rejected with the reason, which says what to do: add a machine, or wait
 until the voter retired before has been replaced.
 
-`bi machine decommission <name>` prints a rejection and exits with a failure. Otherwise it
-follows the status until the machine is down, at most 200 s, and prints from the machine's
+`bi machine decommission <name>` prints a rejection and exits with a failure. When the answer
+carries no `node` it prints `<name> is down already` and succeeds. Otherwise it prints
+`decommissioning <name>, node <id>` and follows that node, and only that node, in the status
+until it is down, at most 200 s. A machine of the same name that joins meanwhile, as one started
+again does, is not followed: when one is not down once the node is, `bi` adds a line saying so
+and that the command can be run again for it, and still succeeds. It prints from the node's
 `DrainRecord` alone, for each app of the drain, one of:
 
 - `<app> moved to <machine> with its state`;
 - `<app> restarted fresh on <machine>: <reason>`, where the machine is where the app is placed
   now;
-- `<app> is waiting for a machine`, when it is placed nowhere yet.
+- `<app> is waiting for a machine`, when it is placed nowhere yet, after waiting up to 10 s for
+  the leader to place it (an election comes first when the machine that went down led).
+
+`bi` asks the endpoints in order for each status, so a person gives it more than one: the machine
+it asks may be the one that stops. A read that fails is remembered. When the 200 s pass and the
+last attempt did not get an answer, the message says that no machine has answered for so many
+seconds and gives the last status as what was last seen, and does not say the drain goes on. The
+exit status is a success only when the node was seen down.
 
 What happens, in order:
 
@@ -277,8 +288,10 @@ other path is a raw route, such as `/unit/`, and gets 404 unless a route lists i
   entries or a snapshot. The same value goes to the server as the call's time limit, so both
   ends stop. A failure to reach the named machine makes openraft back off; any other failure is
   a network error it retries.
-- Unit calls: `Prepare` 30 s, and `Receive` what is left of 20 s since the capture began, both
-  as the call's time limit. No `Receive` is sent when less than 5 s is left.
+- Unit calls: `Prepare` 60 s (it freezes nothing; with the 20 s below and 30 s of room it fits
+  inside the leader's 120 s limit for a move, and inside the server's 120 s maximum), and
+  `Receive` what is left of 20 s since the capture began, both as the call's time limit.
+  No `Receive` is sent when less than 5 s is left.
 - `bi` and a joining machine allow 15 s per attempt at each endpoint. `bi` makes one attempt, at
   one endpoint, to send `Move`.
 

@@ -4,13 +4,17 @@
 //! deployed again; the counter is moved with its state between CPU types and back while callers
 //! keep requests in flight, and reads its held memory back after each move; a third app, deployed
 //! on a machine other than the counter's, calls the counter by name, and is refused a call outside
-//! the mainframe; a fourth machine joins, and the machine running the counter is decommissioned,
-//! the counter carrying on from another machine with its state and `front` seeing its next count,
-//! until the voters are the three machines that remain; the machine running the first app, with the counter moved onto it and still
-//! counting there, is killed, the first app answers again from another machine and the counter
-//! starts from 1. The rig plays the operator: it runs the `bi` binary the way a person would and
-//! reads each new machine's join code off that machine's console. No secret is passed to any
-//! machine.
+//! the mainframe; a fourth machine joins, and the founder, which was the first leader and is the
+//! endpoint `bi connect` stored, is decommissioned while it runs the counter, which is moved onto
+//! it first if it was elsewhere. The counter carries on from another machine with its state and
+//! `front` sees its next count; the founder stops by itself, and the run goes on once the voters
+//! are the three machines that remain and no change of voters is under way. Every `bi` command
+//! after the join of the first machines is given every endpoint the run still has: the survivors
+//! only, once the founder is gone. The machine running the first app, with the counter moved onto
+//! it and still counting there, is killed, the first app answers again from another machine and
+//! the counter starts from 1. The rig plays the operator: it runs the `bi` binary the way a person
+//! would and reads each new machine's join code off that machine's console. No secret is passed
+//! to any machine.
 
 mod bi;
 mod calls;
@@ -265,12 +269,10 @@ fn deploy(
     progress.step(format!("{step}. bi deploy {name}"));
     let incarnation_before = formed.bi.status(&formed.endpoints)?.incarnation(name);
     let port = port.to_string();
-    let endpoint_args: Vec<String> = formed.endpoints.iter().map(ToString::to_string).collect();
-    let mut args = vec!["deploy", name, component, "--port", &port];
-    for endpoint in &endpoint_args {
-        args.extend(["--endpoint", endpoint]);
-    }
-    formed.bi.run(&args)?;
+    formed.bi.run_at(
+        &formed.endpoints,
+        &["deploy", name, component, "--port", &port],
+    )?;
 
     progress.step(format!("{step}. wait for {name} to be placed"));
     // Each machine is asked by itself, so none still answers for the old unit.
@@ -379,7 +381,8 @@ fn expect_count(
 }
 
 /// Steps 15 and 16: moves the counter onto the machine that runs the app, requires it to count on
-/// there from `last_count`, kills that machine, like pulling its power, and waits until the
+/// there from `last_count` (a move given up as too slow is tried once more, for this step only),
+/// kills that machine, like pulling its power, and waits until the
 /// mainframe marks it down, places the apps on another machine, and the app answers from there
 /// through every surviving machine, while the counter starts again from 1. Returns the index of
 /// the killed machine.
@@ -390,7 +393,13 @@ fn fail_over(formed: &mut Formed, last_count: u64, progress: &mut Progress) -> R
         .placement(APP_NAME)
         .with_context(|| format!("{APP_NAME} is not placed: {status:?}"))?
         .to_owned();
-    movement::move_counter_onto(formed, &killed, progress)?;
+    movement::move_counter_onto(
+        formed,
+        &killed,
+        "15",
+        movement::WhenTooSlow::TryOnceMore,
+        progress,
+    )?;
     let killed_index = formed
         .app_endpoints
         .iter()
@@ -586,7 +595,7 @@ fn keep_until_signalled(formed: &Formed, killed: usize) -> Result<()> {
         "acceptance: keep: {} --config {} {}",
         formed.bi.program.display(),
         formed.bi.config.display(),
-        Bi::status_args(&survivor_endpoints, false).join(" ")
+        Bi::with_endpoints(&["mainframe", "status"], &survivor_endpoints).join(" ")
     );
     println!(
         "acceptance: keep: QEMU process ids {}",

@@ -38,7 +38,7 @@ pub(super) fn front_steps(
             .find(|machine| *machine != counter_on)
             .context("no machine other than the counter's")?;
         progress.step(format!("12b. bi app move {FRONT_NAME} {target}"));
-        movement::run_move(&formed.bi, FRONT_NAME, target)?;
+        movement::run_move(&formed.bi, &formed.endpoints, FRONT_NAME, target)?;
         formed.bi.poll_status(
             &formed.endpoints,
             &format!("{FRONT_NAME} placed on {target}"),

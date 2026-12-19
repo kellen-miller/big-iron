@@ -287,9 +287,15 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
         String::from_utf8_lossy(&output.stderr)
     );
     // What the command says of each app of the machine, and that the machine is down: the command
-    // went on asking the other machines once the retired one stopped answering.
+    // went on asking the other machines once the retired one stopped answering. It names the
+    // machine and its node first.
     let printed = String::from_utf8(output.stdout)?;
-    let lines: Vec<&str> = printed.lines().collect();
+    let mut lines: Vec<&str> = printed.lines().collect();
+    let announced = lines.remove(0);
+    assert!(
+        announced.starts_with(&format!("decommissioning {retired}, node ")),
+        "{printed}"
+    );
     let (report, last) = lines.split_at(lines.len().saturating_sub(1));
     assert_eq!(last, [format!("{retired} is down")], "{printed}");
     assert!(
@@ -330,7 +336,19 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
 
     // A second decommission succeeds, because the machine is down already. A name no machine has
     // is refused with a sentence that says why.
-    on_others.decommission(&retired).await?;
+    // The command then has no node to follow, and says that the machine is down already.
+    assert_eq!(on_others.decommission(&retired).await?, None);
+    let mut again: Vec<String> = others
+        .iter()
+        .flat_map(|machine| ["--endpoint".to_owned(), machine.address().to_string()])
+        .collect();
+    again.extend(["machine", "decommission", &retired].map(str::to_owned));
+    let output = bi(&path, again).await?;
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("{retired} is down already\n")
+    );
     let unknown = on_others
         .decommission("nobody")
         .await
@@ -383,7 +401,7 @@ async fn a_decommissioned_non_voting_member_learns_it_and_stops() -> TestResult 
     )
     .await?;
 
-    on_three.decommission("fourth").await?;
+    assert_eq!(on_three.decommission("fourth").await?, Some(spare));
     let stopped = tokio::time::timeout(MARKED_DOWN_WITHIN, fourth.stopped()).await?;
     assert!(
         matches!(stopped, Err(MachineError::MarkedDown)),

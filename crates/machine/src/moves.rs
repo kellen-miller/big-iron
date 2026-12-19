@@ -48,12 +48,32 @@ use tokio::time::Instant;
 
 use crate::consensus::{Consensus, call_options};
 use crate::join::unix_now;
+use crate::leader::MOVE_LIMIT;
 use crate::local::Local;
-use crate::transport::{DEFAULT_MESSAGE_LIMIT, Peer, Peers};
+use crate::transport::{DEFAULT_MESSAGE_LIMIT, MAX_DEADLINE, Peer, Peers};
 use crate::unit_service::RECEIVE_LIMIT;
 
-/// How long the target may take to prepare: it compiles the app's component.
-const PREPARE_LIMIT: Duration = Duration::from_secs(30);
+/// How long the target may take to prepare: it compiles the app's component and starts an
+/// instance, with nothing cached, which on a machine starved of CPU (an emulated one whose host
+/// is busy) took over 30 seconds. Preparing freezes nothing, so no request waits on it and a
+/// longer limit costs only time. It, [`FROZEN_LIMIT`] and [`LEADER_ROOM`] fit inside the leader's
+/// limit for a whole move, and it fits inside the largest time limit a machine's server accepts;
+/// both are checked below.
+const PREPARE_LIMIT: Duration = Duration::from_secs(60);
+/// What the leader's limit for a whole move must leave, beyond [`PREPARE_LIMIT`] and
+/// [`FROZEN_LIMIT`], for the move to begin and for its end to be proposed, with a leader that may
+/// change in between.
+const LEADER_ROOM: Duration = Duration::from_secs(30);
+
+const _: () = assert!(
+    PREPARE_LIMIT.as_secs() + FROZEN_LIMIT.as_secs() + LEADER_ROOM.as_secs()
+        <= MOVE_LIMIT.as_secs(),
+    "a move that prepares and freezes as long as its limits allow must end before the leader gives it up"
+);
+const _: () = assert!(
+    PREPARE_LIMIT.as_secs() <= MAX_DEADLINE.as_secs(),
+    "a machine's server must accept the time limit of a prepare"
+);
 /// How long a capture waits for the requests in flight to finish before it gives up and the unit
 /// serves again.
 const CAPTURE_PATIENCE: Duration = Duration::from_secs(8);

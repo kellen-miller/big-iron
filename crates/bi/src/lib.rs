@@ -19,7 +19,9 @@ use big_iron_mainframe::api::{
     CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
     DeployRequest, JoinRequest, JoinResponse, Joined, MainframeStatus,
 };
-use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome, WireError};
+use big_iron_mainframe::{
+    Claim, Component, MachineStatus, NodeId, OperatorGrant, Outcome, WireError,
+};
 use big_iron_proto::connect::bigiron::v1::{JoinServiceClient, OperatorServiceClient};
 use big_iron_proto::generated::bigiron::v1 as proto;
 use connectrpc::client::{CallOptions, SharedHttp2Connection};
@@ -415,15 +417,17 @@ impl Operator {
     /// Starts the drain of the machine `name`, which retires it for good: its units move to other
     /// machines with their state, it finishes the requests passing through it, and then it is
     /// marked down and stops itself. Returns once the mainframe has recorded that the drain
-    /// begins; the status shows how it goes. To come back the machine is started again and
-    /// commissioned like any new machine.
+    /// begins, and says which node it acted on: the one to follow in the status, since a name can
+    /// outlive a machine (one that starts again joins under a new node). The node is `None` when
+    /// every machine of that name was down already and nothing was proposed. To come back the
+    /// machine is started again and commissioned like any new machine.
     ///
     /// # Errors
     ///
     /// Fails when no machine answers, or the mainframe refuses: no machine has that name, or
     /// retiring it would leave the voters without a majority. A machine that is draining or down
     /// already is a success, so a decommission can be repeated.
-    pub async fn decommission(&self, name: &str) -> Result<(), OperatorError> {
+    pub async fn decommission(&self, name: &str) -> Result<Option<NodeId>, OperatorError> {
         let request = proto::DecommissionRequest::from(DecommissionRequest {
             name: name.to_owned(),
         });
@@ -436,10 +440,10 @@ impl Operator {
                 }
             })
             .await?;
-        applied(
-            endpoint,
-            DecommissionResponse::try_from(answer).map(|response| response.outcome),
-        )
+        let response =
+            DecommissionResponse::try_from(answer).map_err(|error| unreadable(endpoint, error))?;
+        applied(endpoint, Ok(response.outcome))?;
+        Ok(response.node)
     }
 
     /// Asks the mainframe to move the unit of `app` to the machine named `machine`, and returns
