@@ -80,6 +80,18 @@ impl Counting {
             .operator
             .deploy(app, port, std::fs::read(component)?)
             .await?;
+        Counting::deployed(formation, ips, app, port, ready).await
+    }
+
+    /// The machines of `formation`, on `ips`, with `app` already deployed on `port`, once it is
+    /// placed and answers `GET ready`.
+    pub(crate) async fn deployed(
+        formation: Formation,
+        ips: [Ipv4Addr; 3],
+        app: &'static str,
+        port: u16,
+        ready: &str,
+    ) -> TestResult<Counting> {
         let counting = Counting {
             path: formation.path,
             operator: formation.operator,

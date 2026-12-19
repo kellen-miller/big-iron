@@ -174,22 +174,39 @@ pub(crate) async fn form(test: &str) -> TestResult<Formation> {
 /// connects, lets two more machines in, and waits until all three are up and voting. The
 /// machines `first`, `second` and `third` listen on the loopback addresses `ips`, in order.
 pub(crate) async fn form_on(test: &str, ips: [Ipv4Addr; 3]) -> TestResult<Formation> {
+    let mut formation = found_alone(test, ips[0]).await?;
+    join_others(&mut formation, [ips[1], ips[2]]).await?;
+    Ok(formation)
+}
+
+/// The first steps of [`form_on`]: an operator in a fresh directory for `test`, and the founder
+/// `first` on `ip`, alone, with the operator connected to it.
+pub(crate) async fn found_alone(test: &str, ip: Ipv4Addr) -> TestResult<Formation> {
     let path = scratch(test)?.join("operator.toml");
     let grant = Operator::init(&path, OPERATOR)?;
-    let founder = found("first", ips[0], &grant).await?;
+    let founder = found("first", ip, &grant).await?;
     let operator = Operator::connect(&path, &founder.join_address(), Vec::new()).await?;
-    let second = join(&operator, "second", ips[1]).await?;
-    let third = join(&operator, "third", ips[2]).await?;
+    Ok(Formation {
+        path,
+        operator,
+        machines: vec![founder],
+    })
+}
+
+/// The last steps of [`form_on`]: lets `second` and `third` into the founder's mainframe, on the
+/// loopback addresses `ips` in order, and waits until all three are up and voting.
+pub(crate) async fn join_others(formation: &mut Formation, ips: [Ipv4Addr; 2]) -> TestResult {
+    for (name, ip) in ["second", "third"].into_iter().zip(ips) {
+        let machine = join(&formation.operator, name, ip).await?;
+        formation.machines.push(machine);
+    }
+
     wait_status(
-        &operator,
+        &formation.operator,
         FORMED_WITHIN,
         "three machines up and voting",
         |status| all_up_and_voting(status, 3),
     )
     .await?;
-    Ok(Formation {
-        path,
-        operator,
-        machines: vec![founder, second, third],
-    })
+    Ok(())
 }

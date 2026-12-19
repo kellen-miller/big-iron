@@ -215,24 +215,38 @@ What happens, in order:
    `MarkMachineDown` is applied, because the failure detector proposes the same command and
    must still be able to mark down a voter that died.
 4. When the state shows the machine `DRAINING` with no unit placed on it and no move to or from
-   it, the machine itself closes its app ports and waits until no request is in flight through
-   it, at most 65 s. A request is counted from when the machine's ingress takes it, whether it
-   came in on an app's port, from another machine to `/unit/`, or from a call of another app, so
-   a request the machine passes on to the unit's new home counts until the answer has been sent.
-   It then proposes `FinishDrain` for itself, again every second while the state still shows it
-   draining and empty.
-5. Only a machine marked down stops: it stops at once, with every connection. That is why the
-   machine is not marked down before the requests through it are done.
+   it, the machine itself closes admission. Admission and the count of requests let in are one
+   value, changed in one step, so no request is let in after it closes: one that arrives on an
+   app's port, from another machine to `/unit/`, or from a call of another app, is answered 503
+   with `retry-after: 1` (and `connection: close` on an app's port). The machine closes its app
+   ports and tells every app connection to finish: the request it serves is answered, the
+   answer is written, and the connection closes; an idle one closes at once. It then waits, at
+   most 65 s, until no request it let in is in flight and every app connection has closed after
+   its last write. A request it passes on to the unit's new home counts until its answer has
+   been handed on.
+5. It then proposes `FinishDrain` for itself, again every second while the state still shows it
+   draining. Nothing is let in while admission is closed, and the state places nothing on a
+   draining machine and moves nothing to it, so an empty draining machine stays empty and quiet
+   and no proposal needs another wait. Admission is never opened again: a draining machine only
+   goes down.
+6. Only a machine marked down stops: it stops at once, with every connection. That is why the
+   machine is not marked down before the answers it owes are written.
 
-If a unit is placed on the machine, or a move begins to or from it, while it waits or proposes,
-the state rejects `FinishDrain`; the machine opens its app ports again and starts over when it
-is empty again. While another voter is down and not yet replaced, the state rejects
-`FinishDrain` too; the machine stays empty with its ports closed and proposes again every second
-until the replacement is done.
+While another voter is down and not yet replaced, the state rejects `FinishDrain`; the machine
+stays empty with admission closed and proposes again every second until the replacement is
+done. Its log says so at info once, with the state's reason, and again when the finish is
+accepted.
 
 Two limits, then: 120 s for the leader to give up on a drain, counted from when it first saw it,
-and 65 s for the machine to wait for requests in flight, counted from when it is empty. A request
-that outlasts the second is cut off with the machine, as one cut off by a machine that died.
+and 65 s for the machine to wait for what it let in, counted from when admission closed. A
+request that outlasts the second, or an answer read more slowly, is cut off with the machine, as
+one cut off by a machine that died.
+
+One more limit remains. The answer to a request another machine passed on to `/unit/` is handed
+to the HTTP/2 connection between the two machines, and its last frames can still be in that
+connection's write buffer when the drained machine stops, so the client sees a cut-off answer
+from the machine it called. Clients that call a machine being decommissioned should treat a
+cut-off answer like any failed request and retry it if it is safe to repeat.
 
 ## The gate
 

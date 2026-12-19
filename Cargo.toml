@@ -35,7 +35,8 @@ http-body = "1"
 http-body-util = "0.1"
 # HTTP/2 between machines and to operators; HTTP/1.1 on the plain app ports.
 hyper = { version = "1.13", features = ["http1", "http2", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+# `http1` and `server-graceful`: a draining machine finishes its app connections gracefully.
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server-graceful"] }
 nix = { version = "0.32", default-features = false, features = ["kmod"] }
 # Exact pin: openraft changes its API between minor releases before 1.0.
 openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
