@@ -12,6 +12,10 @@ mod app_reply;
 mod command_line;
 mod deployed_apps;
 mod formation;
+mod machine_identity;
+mod relay;
+mod stand_in;
+mod unit_route;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -20,27 +24,31 @@ use std::time::Duration;
 
 use app_reply::Reply;
 use bi::{Operator, OperatorError};
+use big_iron::config::MachineConfig;
 use big_iron::machine::{Machine, MachineError};
-use big_iron::transport::{
-    Access, BoundListener, DEFAULT_MESSAGE_LIMIT, GrpcMethod, Listener, RouteTable, Services,
-};
-use big_iron_identity::{Authority, JoinAddress, PendingIdentity, Role};
-use big_iron_mainframe::api::{JoinRequest, JoinResponse, Joined, MainframeStatus};
-use big_iron_mainframe::{Claim, MachineStatus, NodeId, State};
-use big_iron_proto::connect::bigiron::v1::{
-    JOIN_SERVICE_JOIN_SPEC, JoinService, OPERATOR_SERVICE_GET_STATUS_SPEC, OperatorService,
-};
-use big_iron_proto::generated::bigiron::v1 as proto;
+use big_iron_identity::{Authority, JoinAddress};
+use big_iron_mainframe::{MachineStatus, State};
 use command_line::bi;
-use connectrpc::{
-    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
-};
+use connectrpc::ErrorCode;
 use deployed_apps::{REQUEST_LIMIT, deploy_hello, get_response, placement, status_of, voters};
 use formation::{
-    Formation, OPERATOR, TestResult, form, form_on, free_port, join, scratch, wait_status,
+    Formation, OPERATOR, TestResult, build_component, form, form_on, free_port, join, join_as,
+    scratch, wait_status,
 };
 use hyper::StatusCode;
+use machine_identity::machine_tls;
+use relay::Relay;
+use stand_in::stand_in;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_rustls::rustls::ClientConfig;
+
+/// The node of the machine certificate the tests call `/unit/` with.
+const CERTIFIED_NODE: u64 = 9_000_004;
+/// How many requests a stateful unit serves at once.
+const TURNS: usize = 16;
+/// The longest a request that keeps a unit busy may take to be answered.
+const BUSY_LIMIT: Duration = Duration::from_secs(40);
 
 /// What a machine out of contact with the mainframe answers every app request with.
 const DISCONNECTED: &str = "machine is disconnected from the mainframe\n";
@@ -56,8 +64,6 @@ const MARKED_DOWN_WITHIN: Duration = Duration::from_secs(30);
 const SETTLED_WITHIN: Duration = Duration::from_secs(60);
 /// How long the app port is watched across an election.
 const ELECTION_WATCH: Duration = Duration::from_secs(20);
-/// What a stand-in answers a method it does not list, which the gate never lets through.
-const NOT_LISTED: &str = "the stand-in serves only GetStatus";
 const POLL: Duration = Duration::from_millis(200);
 
 /// The addresses of the machines: three on Linux, and the one loopback address elsewhere.
@@ -280,9 +286,22 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8(output.stdout)?,
-        format!("decommissioned {retired}\n")
+    // What the command says of each app of the machine, and that the machine is down: the command
+    // went on asking the other machines once the retired one stopped answering. It names the
+    // machine and its node first.
+    let printed = String::from_utf8(output.stdout)?;
+    let mut lines: Vec<&str> = printed.lines().collect();
+    let announced = lines.remove(0);
+    assert!(
+        announced.starts_with(&format!("decommissioning {retired}, node ")),
+        "{printed}"
+    );
+    let (report, last) = lines.split_at(lines.len().saturating_sub(1));
+    assert_eq!(last, [format!("{retired} is down")], "{printed}");
+    assert!(
+        matches!(report, [line] if line.starts_with("hello moved to ")
+            || line.starts_with("hello restarted fresh on ")),
+        "{printed}"
     );
 
     let stopped = tokio::time::timeout(MARKED_DOWN_WITHIN, machine.stopped()).await?;
@@ -315,9 +334,21 @@ async fn a_decommissioned_machine_stops_and_its_app_answers_from_another() -> Te
     )
     .await?;
 
-    // A second decommission succeeds, because the first may have been cut off by the machine
-    // stopping itself. A name no machine has is refused with a sentence that says why.
-    on_others.decommission(&retired).await?;
+    // A second decommission succeeds, because the machine is down already. A name no machine has
+    // is refused with a sentence that says why.
+    // The command then has no node to follow, and says that the machine is down already.
+    assert_eq!(on_others.decommission(&retired).await?, None);
+    let mut again: Vec<String> = others
+        .iter()
+        .flat_map(|machine| ["--endpoint".to_owned(), machine.address().to_string()])
+        .collect();
+    again.extend(["machine", "decommission", &retired].map(str::to_owned));
+    let output = bi(&path, again).await?;
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("{retired} is down already\n")
+    );
     let unknown = on_others
         .decommission("nobody")
         .await
@@ -370,7 +401,7 @@ async fn a_decommissioned_non_voting_member_learns_it_and_stops() -> TestResult 
     )
     .await?;
 
-    on_three.decommission("fourth").await?;
+    assert_eq!(on_three.decommission("fourth").await?, Some(spare));
     let stopped = tokio::time::timeout(MARKED_DOWN_WITHIN, fourth.stopped()).await?;
     assert!(
         matches!(stopped, Err(MachineError::MarkedDown)),
@@ -394,136 +425,183 @@ async fn a_decommissioned_non_voting_member_learns_it_and_stops() -> TestResult 
     Ok(())
 }
 
-/// The stand-in's `JoinService`: it gives every operator key its certificate.
-struct StandInJoin {
-    authority: Arc<Authority>,
+/// The counter's unit on the machine at `at`, called on its `/unit/` route, which needs no app
+/// port and reaches no other machine first.
+struct UnitCalls {
+    tls: Arc<ClientConfig>,
+    at: SocketAddr,
 }
 
-impl JoinService for StandInJoin {
-    async fn join<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        request: ServiceRequest<'_, proto::JoinRequest>,
-    ) -> ServiceResult<impl Encodable<proto::JoinResponse> + Send + use<'a>> {
-        let JoinRequest { key, claim } = JoinRequest::try_from(request.to_owned_message())
-            .map_err(|error| ConnectError::invalid_argument(error.to_string()))?;
-        let Claim::Operator { name } = claim else {
-            return Err(ConnectError::invalid_argument("only operators"));
-        };
-        let certificate = self
-            .authority
-            .issue(&key, &Role::Operator { name })
-            .map_err(|error| ConnectError::internal(error.to_string()))?;
-        let joined = Joined {
-            certificate,
-            authority: self.authority.certificate().clone(),
-        };
-        Response::ok(proto::JoinResponse::from(JoinResponse::Joined(joined)))
-    }
-}
+/// Requests in flight.
+type InFlight = JoinHandle<TestResult<Reply>>;
 
-/// The stand-in's `OperatorService`: `GetStatus` answers with `answer`. It is the only method
-/// listed, so the gate never lets the others through.
-struct StandInStatus {
-    answer: proto::GetStatusResponse,
-}
-
-impl OperatorService for StandInStatus {
-    async fn get_status<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::GetStatusRequest>,
-    ) -> ServiceResult<impl Encodable<proto::GetStatusResponse> + Send + use<'a>> {
-        Response::ok(self.answer.clone())
+impl UnitCalls {
+    /// Calls on the machine at `at`, with a certificate the mainframe of `operator` admits.
+    async fn on(operator: &Operator, at: SocketAddr) -> TestResult<UnitCalls> {
+        let authority = operator.status().await?.authority;
+        let tls = machine_tls(operator, &authority, at, CERTIFIED_NODE).await?;
+        Ok(UnitCalls { tls, at })
     }
 
-    async fn commission<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::CommissionRequest>,
-    ) -> ServiceResult<impl Encodable<proto::CommissionResponse> + Send + use<'a>> {
-        Err::<Response<proto::CommissionResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
-    }
-
-    async fn deploy<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::DeployRequest>,
-    ) -> ServiceResult<impl Encodable<proto::DeployResponse> + Send + use<'a>> {
-        Err::<Response<proto::DeployResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
-    }
-
-    async fn decommission<'a>(
-        &'a self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<'_, proto::DecommissionRequest>,
-    ) -> ServiceResult<impl Encodable<proto::DecommissionResponse> + Send + use<'a>> {
-        Err::<Response<proto::DecommissionResponse>, _>(ConnectError::unimplemented(NOT_LISTED))
-    }
-}
-
-/// A stand-in for a machine of the mainframe of `authority`, on loopback: it gives an operator
-/// key its certificate on `JoinService/Join` and answers `OperatorService/GetStatus` with an
-/// empty status that names `leader` and says `connected`. It runs no consensus, so a test can
-/// choose what it says.
-async fn stand_in(
-    authority: &Arc<Authority>,
-    node: NodeId,
-    leader: &str,
-    connected: bool,
-) -> TestResult<Listener> {
-    let key = PendingIdentity::generate()?;
-    let certificate = authority.issue(&key.public_key(), &Role::Machine { node })?;
-    let identity = key.complete(
-        certificate,
-        authority.certificate().clone(),
-        &authority.certificate().fingerprint(),
-    )?;
-
-    let join = Arc::new(StandInJoin {
-        authority: Arc::clone(authority),
-    });
-    let answer = MainframeStatus {
-        status: State::default().status(),
-        leader: Some(leader.to_owned()),
-        authority: authority.certificate().fingerprint(),
-        connected,
-    };
-    let status = Arc::new(StandInStatus {
-        answer: proto::GetStatusResponse::try_from(answer)?,
-    });
-    let services = Services::new()
-        .add(
-            join,
-            &[GrpcMethod::new(
-                JOIN_SERVICE_JOIN_SPEC.procedure,
-                Access::Anyone,
-                DEFAULT_MESSAGE_LIMIT,
-            )],
-        )
-        .add(
-            status,
-            &[GrpcMethod::new(
-                OPERATOR_SERVICE_GET_STATUS_SPEC.procedure,
-                Access::OperatorOnly,
-                DEFAULT_MESSAGE_LIMIT,
-            )],
+    /// Sends `GET path` to the unit.
+    fn send(&self, path: &str) -> InFlight {
+        let (tls, at, path) = (
+            Arc::clone(&self.tls),
+            self.at,
+            format!("/unit/counter{path}"),
         );
+        tokio::spawn(async move {
+            let response = unit_route::get(tls, at, &path, &[]).await?;
+            Reply::read(response, BUSY_LIMIT).await
+        })
+    }
 
-    let bound = BoundListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
-    let table = RouteTable {
-        routes: Vec::new(),
-        services,
+    /// Takes every turn of the unit with requests that keep it for `millis`, then sends one more,
+    /// which waits for a turn. Returns the first ones and the one that waits.
+    async fn busy(&self, millis: u32) -> TestResult<(Vec<InFlight>, InFlight)> {
+        // The unit runs: the requests that follow get their turns at once.
+        self.send("/history").await??;
+        let path = format!("/slow?ms={millis}");
+        let holding = (0..TURNS).map(|_| self.send(&path)).collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waiting = self.send("/");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok((holding, waiting))
+    }
+}
+
+/// The counter app's component.
+fn counter_component() -> TestResult<Vec<u8>> {
+    let built = build_component("apps/counter", "counter", "wasm32-wasip3")?;
+    Ok(std::fs::read(built)?)
+}
+
+/// Waits for every request of `holding` to be answered with a count.
+async fn all_counted(holding: Vec<InFlight>) -> TestResult {
+    for request in holding {
+        let reply = request.await??;
+        assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_gets_its_turn_after_contact_is_lost_does_not_reach_the_unit() -> TestResult
+{
+    let Formation {
+        path,
+        operator,
+        machines,
+    } = form("fencing-late-turn").await?;
+    // Placed before the fourth machine is there, so that it is moved there.
+    operator
+        .deploy("counter", free_port()?, counter_component()?)
+        .await?;
+    wait_status(&operator, SETTLED_WITHIN, "the app placed", |status| {
+        placement(status, "counter").is_some()
+    })
+    .await?;
+
+    // A fourth machine, which no one dials but through the relay, and which is never the leader.
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
+    let relay = Relay::to(listen).await?;
+    let config = MachineConfig {
+        name: "fourth".to_owned(),
+        listen,
+        advertise: Some(relay.address),
+        found: false,
+        join: None,
+        operator: None,
+        interfaces: Vec::new(),
     };
-    Ok(bound.serve(&identity, table)?)
+    let fourth = join_as(&operator, config).await?;
+    let on_fourth = Operator::load(&path)?.with_endpoints(vec![listen]);
+    wait_status(&on_fourth, SETTLED_WITHIN, "the fourth up", |status| {
+        status_of(status, "fourth") == Some(MachineStatus::Up)
+    })
+    .await?;
+    operator.move_app("counter", "fourth").await?;
+    wait_status(&on_fourth, SETTLED_WITHIN, "the app moved", |status| {
+        placement(status, "counter").as_deref() == Some("fourth")
+    })
+    .await?;
+
+    // The turns free up 11 s or more after the cut: past the 10 s serving lease, and before the
+    // 15 s of silence after which the machine is marked down.
+    let calls = UnitCalls::on(&operator, listen).await?;
+    let (holding, waiting) = calls.busy(12_500).await?;
+    relay.cut();
+    let reply = waiting.await??;
+    relay.mend();
+    assert!(reply.disconnected(), "{reply:?}");
+    all_counted(holding).await?;
+
+    wait_status(&on_fourth, SETTLED_WITHIN, "contact again", |status| {
+        status.connected
+    })
+    .await?;
+    let next = calls.send("/").await??;
+    assert_eq!(next.body, format!("counter={}\n", TURNS + 1), "{next:?}");
+
+    fourth.stop().await;
+    for machine in machines {
+        machine.stop().await;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waiting_for_a_turn_across_a_redeploy_is_answered_by_the_new_unit() -> TestResult
+{
+    let Formation {
+        operator, machines, ..
+    } = form("fencing-late-redeploy").await?;
+    let port = free_port()?;
+    operator
+        .deploy("counter", port, counter_component()?)
+        .await?;
+    let status = wait_status(&operator, SETTLED_WITHIN, "the app placed", |status| {
+        placement(status, "counter").is_some()
+    })
+    .await?;
+    let runs_it = placement(&status, "counter").ok_or("counter is placed")?;
+    let at = machines
+        .get(position(&runs_it)?)
+        .ok_or("the machine runs")?
+        .address();
+
+    let calls = UnitCalls::on(&operator, at).await?;
+    let (holding, waiting) = calls.busy(8_000).await?;
+    operator
+        .deploy("counter", port, counter_component()?)
+        .await?;
+    // The new unit starts empty.
+    let reply = waiting.await??;
+    assert_eq!(reply.body, "counter=1\n", "{reply:?}");
+    all_counted(holding).await?;
+
+    for machine in machines {
+        machine.stop().await;
+    }
+
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn status_comes_from_a_connected_machine_whichever_order_the_endpoints_are_in() -> TestResult
 {
     let authority = Arc::new(Authority::create()?);
-    let connected = stand_in(&authority, 1, "connected", true).await?;
-    let disconnected = stand_in(&authority, 2, "disconnected", false).await?;
+    let connected = stand_in(&authority, 1, "connected", true, State::default().status()).await?;
+    let disconnected = stand_in(
+        &authority,
+        2,
+        "disconnected",
+        false,
+        State::default().status(),
+    )
+    .await?;
     let (good, stale) = (connected.address(), disconnected.address());
 
     let path = scratch("fencing-status")?.join("operator.toml");

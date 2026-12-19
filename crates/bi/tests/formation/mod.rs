@@ -43,24 +43,19 @@ pub(crate) fn scratch(test: &str) -> TestResult<PathBuf> {
 pub(crate) fn hello_component() -> TestResult<PathBuf> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     Ok(BUILT
-        .get_or_init(|| build_component("apps/hello", "hello"))
+        .get_or_init(|| build_component("apps/hello", "hello", "wasm32-wasip2"))
         .clone()?)
 }
 
 /// Builds the WebAssembly component of the package in `package`, a directory relative to the
-/// repository, and returns the path of its `<name>.wasm`. The child gets none of the flags or
-/// target directory Cargo set for these tests, so it builds in the package's own directory.
-pub(crate) fn build_component(package: &str, name: &str) -> Result<PathBuf, String> {
+/// repository, for the Rust target `target` (the WASI version it speaks), and returns the path of
+/// its `<name>.wasm`. The child gets none of the flags or target directory Cargo set for these
+/// tests, so it builds in the package's own directory.
+pub(crate) fn build_component(package: &str, name: &str, target: &str) -> Result<PathBuf, String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            "wasm32-wasip2",
-            "--manifest-path",
-        ])
+        .args(["build", "--release", "--locked", "--target", target])
+        .arg("--manifest-path")
         .arg(format!("{package}/Cargo.toml"))
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
@@ -76,9 +71,7 @@ pub(crate) fn build_component(package: &str, name: &str) -> Result<PathBuf, Stri
         ));
     }
 
-    Ok(root.join(format!(
-        "{package}/target/wasm32-wasip2/release/{name}.wasm"
-    )))
+    Ok(root.join(format!("{package}/target/{target}/release/{name}.wasm")))
 }
 
 /// A port no app uses yet: the system picks a free one, and it is closed again at once.
@@ -113,9 +106,14 @@ pub(crate) async fn found(name: &str, ip: Ipv4Addr, grant: &OperatorGrant) -> Te
 /// Prepares a machine on `ip` with the operator's join address, commissions the code it shows,
 /// and starts it.
 pub(crate) async fn join(operator: &Operator, name: &str, ip: Ipv4Addr) -> TestResult<Machine> {
+    join_as(operator, machine_config(name, ip)).await
+}
+
+/// [`join`] for a machine set up as `config` says.
+pub(crate) async fn join_as(operator: &Operator, config: MachineConfig) -> TestResult<Machine> {
     let config = MachineConfig {
         join: Some(operator.join_address().await?),
-        ..machine_config(name, ip)
+        ..config
     };
     let prepared = Machine::prepare(config).await?;
     let code = prepared
@@ -176,22 +174,39 @@ pub(crate) async fn form(test: &str) -> TestResult<Formation> {
 /// connects, lets two more machines in, and waits until all three are up and voting. The
 /// machines `first`, `second` and `third` listen on the loopback addresses `ips`, in order.
 pub(crate) async fn form_on(test: &str, ips: [Ipv4Addr; 3]) -> TestResult<Formation> {
+    let mut formation = found_alone(test, ips[0]).await?;
+    join_others(&mut formation, [ips[1], ips[2]]).await?;
+    Ok(formation)
+}
+
+/// The first steps of [`form_on`]: an operator in a fresh directory for `test`, and the founder
+/// `first` on `ip`, alone, with the operator connected to it.
+pub(crate) async fn found_alone(test: &str, ip: Ipv4Addr) -> TestResult<Formation> {
     let path = scratch(test)?.join("operator.toml");
     let grant = Operator::init(&path, OPERATOR)?;
-    let founder = found("first", ips[0], &grant).await?;
+    let founder = found("first", ip, &grant).await?;
     let operator = Operator::connect(&path, &founder.join_address(), Vec::new()).await?;
-    let second = join(&operator, "second", ips[1]).await?;
-    let third = join(&operator, "third", ips[2]).await?;
+    Ok(Formation {
+        path,
+        operator,
+        machines: vec![founder],
+    })
+}
+
+/// The last steps of [`form_on`]: lets `second` and `third` into the founder's mainframe, on the
+/// loopback addresses `ips` in order, and waits until all three are up and voting.
+pub(crate) async fn join_others(formation: &mut Formation, ips: [Ipv4Addr; 2]) -> TestResult {
+    for (name, ip) in ["second", "third"].into_iter().zip(ips) {
+        let machine = join(&formation.operator, name, ip).await?;
+        formation.machines.push(machine);
+    }
+
     wait_status(
-        &operator,
+        &formation.operator,
         FORMED_WITHIN,
         "three machines up and voting",
         |status| all_up_and_voting(status, 3),
     )
     .await?;
-    Ok(Formation {
-        path,
-        operator,
-        machines: vec![founder, second, third],
-    })
+    Ok(())
 }

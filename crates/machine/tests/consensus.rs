@@ -10,7 +10,8 @@ use big_iron::consensus::{Consensus, ConsensusError};
 use big_iron::transport::{BoundListener, Listener, Peer, Peers, RouteTable, TransportError};
 use big_iron_identity::{Authority, Identity, JoinCode, PendingIdentity, Role};
 use big_iron_mainframe::{
-    Command, MachineInfo, NodeId, OperatorGrant, Outcome, RaftMessage, State, TypeConfig,
+    Command, MachineCommand, MachineInfo, MachineStatus, NodeId, OperatorGrant, Outcome,
+    RaftMessage, State, TypeConfig,
 };
 use big_iron_proto::generated::bigiron::v1 as proto;
 use buffa::Message as _;
@@ -100,11 +101,11 @@ async fn wait_state(member: &Member, what: &str, check: impl Fn(&State) -> bool)
 /// A sample command: commissioning a fresh key's join code.
 fn commission() -> TestResult<(JoinCode, Command)> {
     let code = PendingIdentity::generate()?.public_key().digest().code();
-    let command = Command::Commission {
+    let command = Command::Machine(MachineCommand::Commission {
         code,
         issued_at: ISSUED_AT,
         expires_at: ISSUED_AT + 900,
-    };
+    });
     Ok((code, command))
 }
 
@@ -347,6 +348,82 @@ async fn a_raft_message_must_come_from_the_node_it_names() -> TestResult {
     VoteResponse::<TypeConfig>::from_message(ballot)?;
 
     target.stop().await;
+    Ok(())
+}
+
+/// A `Propose` of `command`.
+fn proposal(command: MachineCommand) -> proto::ProposeRequest {
+    proto::ProposeRequest {
+        command: proto::Command::from(Command::Machine(command)).into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_may_propose_the_end_of_its_own_drain_and_of_no_other_machine() -> TestResult {
+    let authority = Authority::create()?;
+    let members = found_with_learners(&authority, &[2]).await?;
+    let [leader, drained] = &members[..] else {
+        return Err("expected two members".into());
+    };
+    // Node 2, admitted and a member, starts draining. It holds nothing, so it may finish.
+    let key = PendingIdentity::generate()?.public_key().digest();
+    let admit = [
+        MachineCommand::Commission {
+            code: key.code(),
+            issued_at: ISSUED_AT,
+            expires_at: ISSUED_AT + 900,
+        },
+        MachineCommand::Admit {
+            key,
+            node: 2,
+            info: drained.info.clone(),
+            now: ISSUED_AT,
+        },
+        MachineCommand::Drain { node: 2 },
+    ];
+    for command in admit {
+        let proposed = leader.consensus.propose(Command::Machine(command)).await?;
+        assert_eq!(proposed, Outcome::Applied);
+    }
+
+    let to = Peer {
+        node: 1,
+        address: leader.listener.address(),
+    };
+    let other = Peers::new(&issue_identity(&authority, &Role::Machine { node: 3 })?)?;
+    for refused in [
+        MachineCommand::FinishDrain { node: 2 },
+        MachineCommand::MarkDown { node: 2 },
+    ] {
+        let answer = other.consensus(&to).propose(proposal(refused)).await;
+        assert!(
+            matches!(&answer, Err(error) if error.code == ErrorCode::PermissionDenied),
+            "{:?}",
+            answer.map(|_| ())
+        );
+    }
+
+    let draining = leader
+        .consensus
+        .state()
+        .borrow()
+        .machine(2)
+        .map(|record| record.status);
+    assert_eq!(draining, Some(MachineStatus::Draining));
+
+    let itself = Peers::new(&issue_identity(&authority, &Role::Machine { node: 2 })?)?;
+    let finish = proposal(MachineCommand::FinishDrain { node: 2 });
+    itself.consensus(&to).propose(finish).await?;
+    wait_state(leader, "node 2 down", |state| {
+        state.machine(2).map(|record| record.status) == Some(MachineStatus::Down)
+    })
+    .await?;
+
+    for member in members {
+        member.stop().await;
+    }
+
     Ok(())
 }
 

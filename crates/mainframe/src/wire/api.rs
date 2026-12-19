@@ -11,11 +11,14 @@ use super::{
     present,
 };
 use crate::api::{
-    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
-    JoinResponse, Joined, MainframeStatus, Waiting,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
+    DeployRequest, JoinRequest, JoinResponse, Joined, MainframeStatus, Waiting,
 };
 use crate::app::{Component, digest_from_hex, digest_to_hex};
-use crate::state::{AppStatusLine, MachineStatusLine, Outcome, Status, StorageStatus};
+use crate::state::{
+    AppStatusLine, DrainRecord, LastMoveStatus, MachineStatusLine, Outcome, Status, StorageStatus,
+    UnitRestart,
+};
 
 impl From<MachineStatusLine> for proto::MachineStatusLine {
     fn from(line: MachineStatusLine) -> Self {
@@ -26,6 +29,7 @@ impl From<MachineStatusLine> for proto::MachineStatusLine {
             arch: line.arch,
             status: proto::MachineStatus::from(line.status).into(),
             voter: line.voter,
+            drain: line.drain.map(proto::DrainRecord::from).into(),
             ..Default::default()
         }
     }
@@ -43,6 +47,11 @@ impl TryFrom<proto::MachineStatusLine> for MachineStatusLine {
             arch: message.arch,
             status: machine_status("MachineStatusLine.status", message.status)?,
             voter: message.voter,
+            drain: message
+                .drain
+                .into_option()
+                .map(DrainRecord::try_from)
+                .transpose()?,
         })
     }
 }
@@ -61,6 +70,10 @@ impl TryFrom<AppStatusLine> for proto::AppStatusLine {
             port: line.port.into(),
             placed_on: line.placed_on,
             digest: digest.to_vec(),
+            last_restart: line.last_restart.map(proto::UnitRestart::from).into(),
+            incarnation: line.incarnation,
+            moving: line.moving.map(proto::MoveStatus::from).into(),
+            last_move: line.last_move.map(proto::LastMoveStatus::from).into(),
             ..Default::default()
         })
     }
@@ -83,6 +96,18 @@ impl TryFrom<proto::AppStatusLine> for AppStatusLine {
             port: port("AppStatusLine.port", message.port)?,
             placed_on: message.placed_on,
             digest: digest_to_hex(&digest),
+            last_restart: message
+                .last_restart
+                .into_option()
+                .map(UnitRestart::try_from)
+                .transpose()?,
+            incarnation: message.incarnation,
+            moving: message.moving.into_option().map(Into::into),
+            last_move: message
+                .last_move
+                .into_option()
+                .map(LastMoveStatus::try_from)
+                .transpose()?,
         })
     }
 }
@@ -120,6 +145,14 @@ impl TryFrom<Status> for proto::Status {
                 .map(proto::AppStatusLine::try_from)
                 .collect::<Result<_, _>>()?,
             storage: proto::StorageStatus::from(status.storage).into(),
+            last_move_id: status.last_move_id,
+            replaced_voters: status
+                .replaced_voters
+                .map(|nodes| proto::NodeSet {
+                    nodes,
+                    ..Default::default()
+                })
+                .into(),
             ..Default::default()
         })
     }
@@ -142,6 +175,11 @@ impl TryFrom<proto::Status> for Status {
                 .map(AppStatusLine::try_from)
                 .collect::<Result<_, _>>()?,
             storage: present("Status.storage", message.storage.into_option())?.into(),
+            last_move_id: message.last_move_id,
+            replaced_voters: message
+                .replaced_voters
+                .into_option()
+                .map(|voters| voters.nodes),
         })
     }
 }
@@ -369,23 +407,27 @@ impl From<proto::DecommissionRequest> for DecommissionRequest {
     }
 }
 
-impl From<Outcome> for proto::DecommissionResponse {
-    fn from(result: Outcome) -> Self {
+impl From<DecommissionResponse> for proto::DecommissionResponse {
+    fn from(response: DecommissionResponse) -> Self {
         proto::DecommissionResponse {
-            outcome: proto::Outcome::from(result).into(),
+            outcome: proto::Outcome::from(response.outcome).into(),
+            node: response.node,
             ..Default::default()
         }
     }
 }
 
-impl TryFrom<proto::DecommissionResponse> for Outcome {
+impl TryFrom<proto::DecommissionResponse> for DecommissionResponse {
     type Error = WireError;
 
     fn try_from(message: proto::DecommissionResponse) -> Result<Self, Self::Error> {
-        present(
-            "DecommissionResponse.outcome",
-            message.outcome.into_option(),
-        )?
-        .try_into()
+        Ok(DecommissionResponse {
+            outcome: present(
+                "DecommissionResponse.outcome",
+                message.outcome.into_option(),
+            )?
+            .try_into()?,
+            node: message.node,
+        })
     }
 }

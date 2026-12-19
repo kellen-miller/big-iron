@@ -3,7 +3,7 @@ use big_iron_identity::{Authority, PendingIdentity};
 use super::decide;
 use crate::app::{AppName, Component};
 use crate::state::tests::{info, set};
-use crate::state::{Command, NodeId, OperatorGrant, Outcome, State};
+use crate::state::{AppCommand, Command, MachineCommand, NodeId, OperatorGrant, Outcome, State};
 
 const FOUNDER: NodeId = 10;
 /// Seconds since the Unix epoch at which commissions are issued.
@@ -43,20 +43,20 @@ fn mainframe(others: &[NodeId], voters: &[NodeId], learners: &[NodeId]) -> State
             .digest();
         apply(
             &mut state,
-            &Command::Commission {
+            &Command::Machine(MachineCommand::Commission {
                 code: key.code(),
                 issued_at: NOW,
                 expires_at: NOW + 900,
-            },
+            }),
         );
         apply(
             &mut state,
-            &Command::AdmitMachine {
+            &Command::Machine(MachineCommand::Admit {
                 key,
                 node: *node,
                 info: info(&format!("machine-{node}")),
                 now: NOW,
-            },
+            }),
         );
     }
 
@@ -70,11 +70,11 @@ fn deploy(state: &mut State, apps: &[&str]) {
     for (port, app) in (8080..).zip(apps) {
         apply(
             state,
-            &Command::DeployApp {
+            &Command::App(AppCommand::Deploy {
                 name: name(app),
                 port,
                 component: Component::new(b"wasm".to_vec()),
-            },
+            }),
         );
     }
 }
@@ -84,7 +84,7 @@ fn decided(state: &State) -> Vec<(String, NodeId)> {
     decide(state)
         .into_iter()
         .map(|command| match command {
-            Command::PlaceUnit { app, node } => (app.as_str().to_owned(), node),
+            Command::App(AppCommand::Place { app, node }) => (app.as_str().to_owned(), node),
             other => panic!("decide returned {other}"),
         })
         .collect()
@@ -122,10 +122,10 @@ fn existing_placements_count_towards_the_load() {
     deploy(&mut state, &["alpha", "bravo"]);
     apply(
         &mut state,
-        &Command::PlaceUnit {
+        &Command::App(AppCommand::Place {
             app: name("bravo"),
             node: 3,
-        },
+        }),
     );
 
     assert_eq!(decided(&state), pairs(&[("alpha", 7)]));
@@ -135,14 +135,17 @@ fn existing_placements_count_towards_the_load() {
 fn joining_and_down_machines_are_never_chosen_and_a_non_voter_is() {
     // 3 is still joining, 5 is down, 7 is up and does not vote; the founder carries one unit.
     let mut state = mainframe(&[3, 5, 7], &[], &[5, 7]);
-    apply(&mut state, &Command::MarkMachineDown { node: 5 });
+    apply(
+        &mut state,
+        &Command::Machine(MachineCommand::MarkDown { node: 5 }),
+    );
     deploy(&mut state, &["alpha", "bravo", "charlie", "delta"]);
     apply(
         &mut state,
-        &Command::PlaceUnit {
+        &Command::App(AppCommand::Place {
             app: name("alpha"),
             node: FOUNDER,
-        },
+        }),
     );
 
     assert_eq!(
@@ -159,17 +162,59 @@ fn a_machine_marked_down_is_never_chosen_and_its_units_are_placed_again() {
         apply(&mut state, &command);
     }
 
-    assert_eq!(state.placement(&name("alpha")), Some(3));
-    apply(&mut state, &Command::MarkMachineDown { node: 3 });
+    let first = state.placement(&name("alpha")).copied().expect("placed");
+    assert_eq!(first.node, 3);
+    apply(
+        &mut state,
+        &Command::Machine(MachineCommand::MarkDown { node: 3 }),
+    );
 
     assert_eq!(decided(&state), pairs(&[("alpha", FOUNDER)]));
+
+    for command in decide(&state) {
+        apply(&mut state, &command);
+    }
+
+    let second = state.placement(&name("alpha")).copied().expect("placed");
+    assert_eq!(second.node, FOUNDER);
+    assert!(second.incarnation > first.incarnation);
+}
+
+#[test]
+fn a_draining_machine_is_never_chosen_and_its_units_do_not_count() {
+    let mut state = mainframe(&[3, 7], &[3, 7], &[]);
+    deploy(&mut state, &["alpha", "bravo", "charlie"]);
+    apply(
+        &mut state,
+        &Command::App(AppCommand::Place {
+            app: name("alpha"),
+            node: 3,
+        }),
+    );
+    apply(
+        &mut state,
+        &Command::Machine(MachineCommand::Drain { node: 3 }),
+    );
+
+    // 3 is the lowest node id and would otherwise take a unit; its own unit stays where it is.
+    assert_eq!(
+        decided(&state),
+        pairs(&[("bravo", 7), ("charlie", FOUNDER)])
+    );
+    assert_eq!(
+        state.placement(&name("alpha")).map(|placed| placed.node),
+        Some(3)
+    );
 }
 
 #[test]
 fn with_no_machine_up_nothing_is_decided() {
     let mut state = mainframe(&[3], &[], &[]);
     deploy(&mut state, &["alpha"]);
-    apply(&mut state, &Command::MarkMachineDown { node: FOUNDER });
+    apply(
+        &mut state,
+        &Command::Machine(MachineCommand::MarkDown { node: FOUNDER }),
+    );
 
     assert!(decide(&state).is_empty());
 }

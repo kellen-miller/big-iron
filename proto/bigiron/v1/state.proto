@@ -43,6 +43,8 @@ enum MachineStatus {
   MACHINE_STATUS_UP = 2;
   // Marked down for good.
   MACHINE_STATUS_DOWN = 3;
+  // Giving up its units before it goes down: nothing is placed on it or moved to it.
+  MACHINE_STATUS_DRAINING = 4;
 }
 
 // What a key asks to be admitted as, and what it was admitted as.
@@ -77,6 +79,12 @@ message Command {
     MarkMachineDownCommand mark_machine_down = 4;
     DeployAppCommand deploy_app = 5;
     PlaceUnitCommand place_unit = 6;
+    NoteUnitRestartCommand note_unit_restart = 7;
+    BeginMoveCommand begin_move = 8;
+    CompleteMoveCommand complete_move = 9;
+    AbortMoveCommand abort_move = 10;
+    DrainMachineCommand drain_machine = 11;
+    FinishDrainCommand finish_drain = 12;
   }
 }
 
@@ -108,6 +116,17 @@ message MarkMachineDownCommand {
   uint64 node = 1;
 }
 
+// Starts draining a machine that is up: records what it holds and ends any move towards it.
+message DrainMachineCommand {
+  uint64 node = 1;
+}
+
+// Marks a draining machine down. Applied only while nothing is placed on it and no move is in
+// progress to or from it.
+message FinishDrainCommand {
+  uint64 node = 1;
+}
+
 // Deploys a new app, or replaces the component of a deployed one.
 message DeployAppCommand {
   string name = 1;
@@ -121,6 +140,102 @@ message DeployAppCommand {
 message PlaceUnitCommand {
   string app = 1;
   uint64 node = 2;
+}
+
+// Records that a machine restarted the unit of the app, which ran under the incarnation. Applied
+// only while the app's placement still has that incarnation.
+message NoteUnitRestartCommand {
+  string app = 1;
+  uint64 incarnation = 2;
+  RestartReason reason = 3;
+  // Seconds since the Unix epoch, read by the machine that restarted the unit.
+  uint64 at = 4;
+}
+
+// Why a machine restarted a unit.
+enum RestartReason {
+  RESTART_REASON_UNSPECIFIED = 0;
+  // The unit crashed.
+  RESTART_REASON_TRAPPED = 1;
+  // The unit was refused memory beyond its limit.
+  RESTART_REASON_OUT_OF_MEMORY = 2;
+  // A request ran well past its deadline.
+  RESTART_REASON_STUCK = 3;
+}
+
+// The last time a machine restarted an app's unit.
+message UnitRestart {
+  // The incarnation of the placement the unit ran under.
+  uint64 incarnation = 1;
+  RestartReason reason = 2;
+  // Seconds since the Unix epoch.
+  uint64 at = 3;
+}
+
+// Starts moving the unit of the app to the node, as move number id, which must be the next one.
+message BeginMoveCommand {
+  string app = 1;
+  uint64 id = 2;
+  uint64 to = 3;
+  // Seconds since the Unix epoch, read by the machine that proposes the move.
+  uint64 now = 4;
+}
+
+// Ends move number id of the app: the unit now runs on the move's target.
+message CompleteMoveCommand {
+  string app = 1;
+  uint64 id = 2;
+  // From the start of the capture to the target's acknowledgement of the snapshot, in
+  // milliseconds.
+  uint32 frozen_millis = 3;
+  // Seconds since the Unix epoch, read by the machine that proposes the command.
+  uint64 now = 4;
+}
+
+// Ends move number id of the app and leaves the unit where it was.
+message AbortMoveCommand {
+  string app = 1;
+  uint64 id = 2;
+  MoveFailure reason = 3;
+  // Seconds since the Unix epoch, read by the machine that proposes the command.
+  uint64 now = 4;
+}
+
+// Why a move did not happen.
+enum MoveFailure {
+  MOVE_FAILURE_UNSPECIFIED = 0;
+  // The unit was serving requests that could not wait.
+  MOVE_FAILURE_BUSY = 1;
+  // The unit held handles that cannot be carried over.
+  MOVE_FAILURE_HOLDS_HANDLES = 2;
+  // The target had no room for the unit.
+  MOVE_FAILURE_FULL = 3;
+  // The unit cannot be moved at all.
+  MOVE_FAILURE_NOT_MOVABLE = 4;
+  // The target machine failed.
+  MOVE_FAILURE_TARGET_FAILED = 5;
+  // The move took too long.
+  MOVE_FAILURE_TIMED_OUT = 6;
+  // The unit's placement changed under the move.
+  MOVE_FAILURE_SUPERSEDED = 7;
+}
+
+// How a move ended.
+message MoveEnd {
+  oneof kind {
+    MoveCompleted completed = 1;
+    MoveAborted aborted = 2;
+  }
+}
+
+message MoveCompleted {
+  // From the start of the capture to the target's acknowledgement of the snapshot, in
+  // milliseconds.
+  uint32 frozen_millis = 1;
+}
+
+message MoveAborted {
+  MoveFailure failure = 1;
 }
 
 // What applying a command did.
@@ -142,6 +257,51 @@ message Rejected {
 message MachineRecord {
   MachineInfo info = 1;
   MachineStatus status = 2;
+  // Present while the machine drains, and after it went down from draining.
+  DrainRecord drain = 3;
+}
+
+// What a machine held when its drain began, and what became of each of those apps.
+message DrainRecord {
+  // The first move id of the drain and the bare app names: what became of each app is kept
+  // instead.
+  reserved 1, 2;
+  reserved first_move_id;
+  // The apps placed on the machine when the drain began, in strictly ascending order of name.
+  repeated DrainedApp apps = 3;
+}
+
+// One app a drain recorded.
+message DrainedApp {
+  string app = 1;
+  AppFate fate = 2;
+}
+
+// What became of an app a drain recorded, written when it happened.
+message AppFate {
+  oneof kind {
+    // The unit is still on the draining machine.
+    AppStaying staying = 1;
+    // The unit moved with its state.
+    AppMoved moved = 2;
+    // The machine went down with the unit on it.
+    AppLeft left = 3;
+  }
+}
+
+message AppStaying {
+  // Why the last move of the unit away from the machine was given up, if one was.
+  MoveFailure given_up = 1 [features.field_presence = EXPLICIT];
+}
+
+message AppMoved {
+  // The node the unit moved to.
+  uint64 to = 1;
+}
+
+message AppLeft {
+  // Why the last move of the unit away from the machine was given up, if one was.
+  MoveFailure given_up = 1 [features.field_presence = EXPLICIT];
 }
 
 // A deployed app.
@@ -176,10 +336,45 @@ message AppEntry {
   AppRecord record = 2;
 }
 
-// The machine one app's unit is placed on: one entry of the state's placements.
+// The machine one app's unit is placed on, and the incarnation it runs under: one entry of the
+// state's placements.
 message PlacementEntry {
   string app = 1;
   uint64 node = 2;
+  // Every placement, and every deploy of a placed app, takes a new one.
+  uint64 incarnation = 3;
+  // The id of the move that put the unit here, absent for a fresh placement.
+  uint64 carried = 4 [features.field_presence = EXPLICIT];
+}
+
+// The last restart of one app's unit: one entry of the state's restarts.
+message RestartEntry {
+  string app = 1;
+  UnitRestart restart = 2;
+}
+
+// The move in progress of one app: one entry of the state's moves.
+message MoveEntry {
+  string app = 1;
+  uint64 id = 2;
+  // The node the unit is moving to.
+  uint64 to = 3;
+  // Seconds since the Unix epoch.
+  uint64 started_at = 4;
+}
+
+// The last move of one app, for people to read and for a machine to recognize a move it began:
+// one entry of the state's last moves.
+message LastMoveEntry {
+  string app = 1;
+  uint64 id = 2;
+  uint64 from = 3;
+  uint64 to = 4;
+  // Seconds since the Unix epoch.
+  uint64 at = 5;
+  MoveEnd end = 6;
+  // When the move began, in seconds since the Unix epoch.
+  uint64 started_at = 7;
 }
 
 // The replicated state, and the content of a snapshot. Every repeated field is in strictly
@@ -196,4 +391,11 @@ message State {
   repeated uint64 learners = 7;
   repeated AppEntry apps = 8;
   repeated PlacementEntry placements = 9;
+  // The last incarnation given to a placement; the next is one more.
+  uint64 last_incarnation = 10;
+  repeated RestartEntry restarts = 11;
+  repeated MoveEntry moves = 12;
+  repeated LastMoveEntry last_moves = 13;
+  // The id of the last move begun; the next is one more.
+  uint64 last_move_id = 14;
 }

@@ -3,21 +3,27 @@
 
 mod command_line;
 mod formation;
+mod stand_in;
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bi::Operator;
-use big_iron_identity::{JoinAddress, KeyDigest, PendingIdentity};
-use big_iron_mainframe::OperatorGrant;
+use big_iron_identity::{Authority, JoinAddress, KeyDigest, PendingIdentity};
+use big_iron_mainframe::{
+    AppName, AppStatusLine, Component, LastMoveStatus, MachineStatus, MoveEnd, MoveFailure,
+    MoveStatus, OperatorGrant, Status, StorageStatus,
+};
 use command_line::bi;
 use formation::{
     OPERATOR, TestResult, all_up_and_voting, form, found, free_port, hello_component, scratch,
     wait_status,
 };
 use serde_json::Value;
+use stand_in::stand_in;
 
 /// An address on loopback where nothing listens.
 fn nothing_listens() -> TestResult<SocketAddr> {
@@ -208,9 +214,19 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
             "connected",
             "leader",
             "machines",
+            "replaced_voters",
             "storage",
             "voters"
         ]
+    );
+    // Null once the change of voters that made three is over, and the set replaced until then.
+    let replaced = &status["replaced_voters"];
+    assert!(
+        replaced.is_null()
+            || replaced
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().all(Value::is_u64)),
+        "{replaced}"
     );
     assert!(status["authority"].is_string());
     assert!(status["connected"].is_boolean());
@@ -228,8 +244,11 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
     for machine in machines {
         assert_eq!(
             keys(machine)?,
-            ["address", "arch", "name", "node", "status", "voter"]
+            [
+                "address", "arch", "drain", "name", "node", "status", "voter"
+            ]
         );
+        assert!(machine["drain"].is_null());
         assert!(machine["node"].is_u64());
         assert!(machine["address"].is_string());
         assert_eq!(machine["status"], "Up");
@@ -239,7 +258,22 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
     let apps = status["apps"].as_array().ok_or("apps is a list")?;
     assert_eq!(apps.len(), 1);
     let app = &apps[0];
-    assert_eq!(keys(app)?, ["digest", "name", "placed_on", "port"]);
+    assert_eq!(
+        keys(app)?,
+        [
+            "digest",
+            "incarnation",
+            "last_move",
+            "last_restart",
+            "moving",
+            "name",
+            "placed_on",
+            "port"
+        ]
+    );
+    assert!(app["last_restart"].is_null());
+    assert!(app["moving"].is_null() && app["last_move"].is_null());
+    assert!(app["incarnation"].is_u64());
     assert_eq!(app["name"], "hello");
     assert_eq!(app["port"], port);
     assert!(app["placed_on"].is_string());
@@ -249,6 +283,150 @@ async fn the_status_json_keeps_its_keys() -> TestResult {
         machine.stop().await;
     }
 
+    Ok(())
+}
+
+/// An app's line with the given moves, placed under incarnation 7.
+fn line(
+    name: &str,
+    moving: Option<MoveStatus>,
+    last_move: Option<LastMoveStatus>,
+) -> TestResult<AppStatusLine> {
+    Ok(AppStatusLine {
+        name: name.parse::<AppName>()?,
+        port: 8080,
+        placed_on: Some("machine-1".to_owned()),
+        digest: Component::new(b"wasm".to_vec()).digest_hex(),
+        last_restart: None,
+        incarnation: Some(7),
+        moving,
+        last_move,
+    })
+}
+
+fn last_move(id: u64, end: MoveEnd) -> LastMoveStatus {
+    LastMoveStatus {
+        id,
+        from: "machine-1".to_owned(),
+        to: "machine-3".to_owned(),
+        started_at: 1_799_999_990,
+        at: 1_800_000_000,
+        end,
+    }
+}
+
+/// Nothing yet carries a move out, so a stand-in machine answers with a status that holds one of
+/// each: a move in progress, a move that completed and a move given up.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_shows_a_move_in_progress_and_the_last_move() -> TestResult {
+    let apps = vec![
+        line(
+            "given-up",
+            None,
+            Some(last_move(3, MoveEnd::Aborted(MoveFailure::Busy))),
+        )?,
+        line("idle", None, None)?,
+        line(
+            "moved",
+            None,
+            Some(last_move(
+                2,
+                MoveEnd::Completed {
+                    frozen_millis: 1400,
+                },
+            )),
+        )?,
+        line(
+            "moving",
+            Some(MoveStatus {
+                id: 4,
+                to: "machine-3".to_owned(),
+            }),
+            None,
+        )?,
+    ];
+    let status = Status {
+        machines: Vec::new(),
+        voters: Vec::new(),
+        replaced_voters: None,
+        apps,
+        storage: StorageStatus { used: 0, budget: 1 },
+        last_move_id: 4,
+    };
+
+    let authority = Arc::new(Authority::create()?);
+    let machine = stand_in(&authority, 1, "machine-1", true, status).await?;
+    let path = scratch("move-status")?.join("operator.toml");
+    Operator::init(&path, OPERATOR)?;
+    let address = JoinAddress {
+        authority: authority.certificate().fingerprint(),
+        endpoints: vec![machine.address()],
+    };
+    Operator::connect(&path, &address, Vec::new()).await?;
+
+    // As a person sees it.
+    let table = succeeds(&path, &["mainframe", "status"]).await?;
+    for shown in [
+        "moving to machine-3",
+        "moved to machine-3 (frozen 1.4 s)",
+        "move to machine-3 given up: busy",
+    ] {
+        assert_eq!(table.matches(shown).count(), 1, "{shown}: {table}");
+    }
+
+    // As a script does: the same facts, with the ids and the incarnation.
+    let json = succeeds(&path, &["mainframe", "status", "--json"]).await?;
+    let json: Value = serde_json::from_str(&json)?;
+    let apps = &json["apps"];
+    assert_eq!(apps[0]["name"], "given-up");
+    assert_eq!(apps[0]["incarnation"], 7);
+    assert!(apps[0]["moving"].is_null());
+    assert_eq!(apps[0]["last_move"]["id"], 3);
+    assert_eq!(apps[0]["last_move"]["end"]["Aborted"], "Busy");
+    assert!(apps[1]["moving"].is_null() && apps[1]["last_move"].is_null());
+    let moved = &apps[2]["last_move"];
+    assert_eq!(moved["id"], 2);
+    assert_eq!(moved["from"], "machine-1");
+    assert_eq!(moved["to"], "machine-3");
+    assert_eq!(moved["started_at"], 1_799_999_990_u64);
+    assert_eq!(moved["end"]["Completed"]["frozen_millis"], 1400);
+    assert_eq!(apps[3]["moving"]["id"], 4);
+    assert_eq!(apps[3]["moving"]["to"], "machine-3");
+    assert!(apps[3]["last_move"].is_null());
+
+    machine.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decommission_that_would_leave_the_voters_without_a_majority_is_refused() -> TestResult {
+    let config = scratch("decommission-refused")?.join("operator.toml");
+    let grant = Operator::init(&config, OPERATOR)?;
+    let founder = found("first", Ipv4Addr::LOCALHOST, &grant).await?;
+    let operator = Operator::connect(&config, &founder.join_address(), Vec::new()).await?;
+
+    // The founder is the only voter: retiring it would leave nobody who can vote.
+    let output = bi(&config, &["machine", "decommission", "first"]).await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains(
+            "the voters would be left without a majority: add a machine, or wait until the \
+             voter retired before has been replaced"
+        ),
+        "{stderr}"
+    );
+    let status = operator.status().await?;
+    let statuses: Vec<MachineStatus> = status
+        .status
+        .machines
+        .iter()
+        .map(|line| line.status)
+        .collect();
+    assert_eq!(statuses, [MachineStatus::Up]);
+
+    founder.stop().await;
     Ok(())
 }
 

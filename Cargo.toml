@@ -8,7 +8,7 @@ members = [
     "crates/bi",
     "xtask",
 ]
-exclude = ["apps/hello"]
+exclude = ["apps/hello", "apps/counter", "apps/front"]
 resolver = "3"
 
 [workspace.package]
@@ -35,7 +35,8 @@ http-body = "1"
 http-body-util = "0.1"
 # HTTP/2 between machines and to operators; HTTP/1.1 on the plain app ports.
 hyper = { version = "1.13", features = ["http1", "http2", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+# `http1` and `server-graceful`: a draining machine finishes its app connections gracefully.
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server-graceful"] }
 nix = { version = "0.32", default-features = false, features = ["kmod"] }
 # Exact pin: openraft changes its API between minor releases before 1.0.
 openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt"] }
@@ -61,10 +62,19 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Exact pins: Wasmtime publishes a new major release every month. Compiling in the machine needs
 # the default `cranelift` feature of `wasmtime`. `wasmtime-wasi-http` leaves out its default
 # `default-send-request` feature, which would build `rustls` with `ring` and `tls12`; the units
-# crate refuses outbound requests itself.
-wasmtime = "=51.0.1"
+# crate refuses outbound requests itself. `p3` is the WASI 0.3 host, and `component-model-async`
+# makes public the `handler::Prepared` the units crate drives a long-lived instance with.
+# `task-group-hook` tells the units crate when the guest task of a request has exited, which can be
+# long after it answered.
+wasmtime = { version = "=51.0.1", features = ["task-group-hook"] }
 wasmtime-wasi = "=51.0.1"
-wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2"] }
+wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2", "p3", "component-model-async"] }
+# Freezes a running component into a new component with its memory and globals baked in, which is
+# how a stateful unit moves between machines.
+wasmtime-wizer = { version = "=51.0.1", features = ["wasmtime", "component-model"] }
+# The version Wizer parses with; the units crate counts a component's data segments with it, and
+# its tests read snapshots with it.
+wasmparser = { version = "0.263", default-features = false }
 x509-parser = "0.18"
 
 # Mirrors research/experiments/ci-policy/lints.toml so plain `cargo clippy`
@@ -116,6 +126,11 @@ rc_mutex = "warn"
 # Small, explicit Rust-specific improvements.
 wildcard_imports = "warn"
 unused_async = "warn"
+
+# The tests run Wasmtime's compiler and the cryptography from dependencies, which take several
+# times longer unoptimized. This optimizes every dependency, not the workspace's own crates.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 strip = true

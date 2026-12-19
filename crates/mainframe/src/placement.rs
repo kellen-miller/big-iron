@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::state::{Command, MachineStatus, NodeId, State};
+use crate::state::{AppCommand, Command, MachineStatus, NodeId, State};
 
 /// Chooses, for `Place(a, m)` of `specs/Placement.tla`, a machine for every app that has no
 /// placement, in name order: the `Up` machine with the fewest placements, counting the ones
@@ -11,19 +11,7 @@ use crate::state::{Command, MachineStatus, NodeId, State};
 /// machine is `Up`. The same state always gives the same commands.
 #[must_use]
 pub fn decide(state: &State) -> Vec<Command> {
-    let mut load: BTreeMap<NodeId, usize> = state
-        .machines()
-        .filter(|(_, record)| record.status == MachineStatus::Up)
-        .map(|(node, _)| (node, 0))
-        .collect();
-    for (app, _) in state.apps() {
-        if let Some(node) = state.placement(app)
-            && let Some(count) = load.get_mut(&node)
-        {
-            *count += 1;
-        }
-    }
-
+    let mut load = loads(state);
     let mut commands = Vec::new();
     for (app, _) in state.apps() {
         if state.placement(app).is_some() {
@@ -37,13 +25,40 @@ pub fn decide(state: &State) -> Vec<Command> {
             break;
         };
         *count += 1;
-        commands.push(Command::PlaceUnit {
+        commands.push(Command::App(AppCommand::Place {
             app: app.clone(),
             node,
-        });
+        }));
     }
 
     commands
+}
+
+/// The machine [`decide`] would choose for one more unit now: the `Up` machine with the fewest
+/// placements, ties going to the lowest node id. `None` when no machine is `Up`.
+pub(crate) fn choose(state: &State) -> Option<NodeId> {
+    loads(state)
+        .into_iter()
+        .min_by_key(|(node, count)| (*count, *node))
+        .map(|(node, _)| node)
+}
+
+/// How many units are placed on each `Up` machine.
+fn loads(state: &State) -> BTreeMap<NodeId, usize> {
+    let mut load: BTreeMap<NodeId, usize> = state
+        .machines()
+        .filter(|(_, record)| record.status == MachineStatus::Up)
+        .map(|(node, _)| (node, 0))
+        .collect();
+    for (app, _) in state.apps() {
+        if let Some(placement) = state.placement(app)
+            && let Some(count) = load.get_mut(&placement.node)
+        {
+            *count += 1;
+        }
+    }
+
+    load
 }
 
 #[cfg(test)]

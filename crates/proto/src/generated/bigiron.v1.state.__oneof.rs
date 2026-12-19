@@ -46,6 +46,18 @@ pub mod command {
         ),
         DeployApp(::buffa::alloc::boxed::Box<super::super::super::DeployAppCommand>),
         PlaceUnit(::buffa::alloc::boxed::Box<super::super::super::PlaceUnitCommand>),
+        NoteUnitRestart(
+            ::buffa::alloc::boxed::Box<super::super::super::NoteUnitRestartCommand>,
+        ),
+        BeginMove(::buffa::alloc::boxed::Box<super::super::super::BeginMoveCommand>),
+        CompleteMove(
+            ::buffa::alloc::boxed::Box<super::super::super::CompleteMoveCommand>,
+        ),
+        AbortMove(::buffa::alloc::boxed::Box<super::super::super::AbortMoveCommand>),
+        DrainMachine(
+            ::buffa::alloc::boxed::Box<super::super::super::DrainMachineCommand>,
+        ),
+        FinishDrain(::buffa::alloc::boxed::Box<super::super::super::FinishDrainCommand>),
     }
     impl ::buffa::Oneof for Kind {}
     impl From<super::super::super::FoundCommand> for Kind {
@@ -110,6 +122,99 @@ pub mod command {
             Self::Some(Kind::from(v))
         }
     }
+    impl From<super::super::super::NoteUnitRestartCommand> for Kind {
+        fn from(v: super::super::super::NoteUnitRestartCommand) -> Self {
+            Self::NoteUnitRestart(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::NoteUnitRestartCommand>
+    for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::NoteUnitRestartCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::BeginMoveCommand> for Kind {
+        fn from(v: super::super::super::BeginMoveCommand) -> Self {
+            Self::BeginMove(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::BeginMoveCommand> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::BeginMoveCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::CompleteMoveCommand> for Kind {
+        fn from(v: super::super::super::CompleteMoveCommand) -> Self {
+            Self::CompleteMove(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::CompleteMoveCommand>
+    for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::CompleteMoveCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::AbortMoveCommand> for Kind {
+        fn from(v: super::super::super::AbortMoveCommand) -> Self {
+            Self::AbortMove(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::AbortMoveCommand> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::AbortMoveCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::DrainMachineCommand> for Kind {
+        fn from(v: super::super::super::DrainMachineCommand) -> Self {
+            Self::DrainMachine(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::DrainMachineCommand>
+    for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::DrainMachineCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::FinishDrainCommand> for Kind {
+        fn from(v: super::super::super::FinishDrainCommand) -> Self {
+            Self::FinishDrain(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::FinishDrainCommand> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::FinishDrainCommand) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+}
+pub mod move_end {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Kind {
+        Completed(::buffa::alloc::boxed::Box<super::super::super::MoveCompleted>),
+        Aborted(::buffa::alloc::boxed::Box<super::super::super::MoveAborted>),
+    }
+    impl ::buffa::Oneof for Kind {}
+    impl From<super::super::super::MoveCompleted> for Kind {
+        fn from(v: super::super::super::MoveCompleted) -> Self {
+            Self::Completed(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::MoveCompleted> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::MoveCompleted) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::MoveAborted> for Kind {
+        fn from(v: super::super::super::MoveAborted) -> Self {
+            Self::Aborted(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::MoveAborted> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::MoveAborted) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
 }
 pub mod outcome {
     #[allow(unused_imports)]
@@ -137,6 +242,47 @@ pub mod outcome {
     }
     impl From<super::super::super::Rejected> for ::core::option::Option<Kind> {
         fn from(v: super::super::super::Rejected) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+}
+pub mod app_fate {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Kind {
+        Staying(::buffa::alloc::boxed::Box<super::super::super::AppStaying>),
+        Moved(::buffa::alloc::boxed::Box<super::super::super::AppMoved>),
+        Left(::buffa::alloc::boxed::Box<super::super::super::AppLeft>),
+    }
+    impl ::buffa::Oneof for Kind {}
+    impl From<super::super::super::AppStaying> for Kind {
+        fn from(v: super::super::super::AppStaying) -> Self {
+            Self::Staying(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::AppStaying> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::AppStaying) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::AppMoved> for Kind {
+        fn from(v: super::super::super::AppMoved) -> Self {
+            Self::Moved(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::AppMoved> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::AppMoved) -> Self {
+            Self::Some(Kind::from(v))
+        }
+    }
+    impl From<super::super::super::AppLeft> for Kind {
+        fn from(v: super::super::super::AppLeft) -> Self {
+            Self::Left(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::AppLeft> for ::core::option::Option<Kind> {
+        fn from(v: super::super::super::AppLeft) -> Self {
             Self::Some(Kind::from(v))
         }
     }

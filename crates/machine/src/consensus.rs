@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use big_iron_mainframe::{
-    COMPONENT_LIMIT, Command, LogStore, MachineInfo, NodeId, Observation, Outcome, RaftMessage,
-    SERVE_LEASE, State, StateMachine, TypeConfig, WireError,
+    COMPONENT_LIMIT, Command, LogStore, MachineCommand, MachineInfo, NodeId, Observation, Outcome,
+    RaftMessage, SERVE_LEASE, State, StateMachine, TypeConfig, WireError,
 };
 use big_iron_proto::connect::bigiron::v1::{
     CONSENSUS_SERVICE_APPEND_ENTRIES_SPEC, CONSENSUS_SERVICE_INSTALL_SNAPSHOT_SPEC,
@@ -445,6 +445,12 @@ impl Consensus {
         self.raft.is_leader()
     }
 
+    /// The term this machine is in. A machine that becomes leader does so in a new term.
+    #[must_use]
+    pub(crate) fn term(&self) -> u64 {
+        self.raft.metrics().borrow_watched().current_term
+    }
+
     /// Whether this machine was in contact with the mainframe within [`SERVE_LEASE`], and so may
     /// serve apps. A leader that is the only voter always is. Before its first contact a machine
     /// is not.
@@ -620,10 +626,11 @@ impl ConsensusService for RaftService {
         request: ServiceRequest<'_, proto::ProposeRequest>,
     ) -> ServiceResult<impl Encodable<proto::ProposeResponse> + Send + use<'a>> {
         // An absent command reads as an empty one, which does not convert: it has no kind.
-        let (_, command) = receive("Propose", &ctx, || {
+        let (caller, command) = receive("Propose", &ctx, || {
             let command = request.to_owned_message().command.into_option();
             Command::try_from(command.unwrap_or_default())
         })?;
+        may_propose(caller, &command)?;
         let result = match write(&self.raft, command).await {
             Ok(outcome) => propose_response::Result::from(proto::Outcome::from(outcome)),
             Err(ConsensusError::NotLeader { leader }) => {
@@ -675,6 +682,24 @@ fn sent_by(caller: NodeId, named: NodeId) -> Result<(), ConnectError> {
         Err(ConnectError::permission_denied(format!(
             "the message names node {named} as its sender, not the caller"
         )))
+    }
+}
+
+/// Refuses a command that ends a machine, proposed by a machine that may not: a machine proposes
+/// `FinishDrain` for its own drain alone, and `MarkDown` is the leader's, which proposes it on
+/// itself and never through `Propose`.
+fn may_propose(caller: NodeId, command: &Command) -> Result<(), ConnectError> {
+    match command {
+        Command::Machine(MachineCommand::FinishDrain { node }) if *node != caller => {
+            Err(ConnectError::permission_denied(format!(
+                "a machine may finish only its own drain, not that of node {node}"
+            )))
+        }
+
+        Command::Machine(MachineCommand::MarkDown { .. }) => Err(ConnectError::permission_denied(
+            "only the leader marks a machine down",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -860,7 +885,7 @@ impl RaftNetworkV2<TypeConfig> for Client {
 
 /// The options of a call to another machine: `limit` for the whole call, which the other
 /// machine also stops at, and the largest answer the method's route accepts as a request.
-fn call_options(limit: Duration, answer_limit: usize) -> CallOptions {
+pub(crate) fn call_options(limit: Duration, answer_limit: usize) -> CallOptions {
     CallOptions::default()
         .with_timeout(limit)
         .with_max_message_size(answer_limit)

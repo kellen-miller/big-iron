@@ -14,7 +14,9 @@ use big_iron_identity::{
     Role, join_tls,
 };
 use big_iron_mainframe::api::{JoinRequest, JoinResponse, Joined, Waiting};
-use big_iron_mainframe::{Claim, Command, MachineInfo, NodeId, Outcome, State, WireError};
+use big_iron_mainframe::{
+    Claim, Command, MachineCommand, MachineInfo, NodeId, Outcome, State, WireError,
+};
 use big_iron_proto::connect::bigiron::v1::{
     JOIN_SERVICE_JOIN_SPEC, JoinService, JoinServiceClient,
 };
@@ -296,12 +298,12 @@ async fn admit(
     let Claim::Machine { node, info } = claim else {
         return Err(ConnectError::permission_denied(REFUSED));
     };
-    let admit = Command::AdmitMachine {
+    let admit = Command::Machine(MachineCommand::Admit {
         key: digest,
         node: *node,
         info: info.clone(),
         now,
-    };
+    });
     match consensus.propose_through_leader(admit).await {
         Ok(Outcome::Applied) => Ok(JoinResponse::Joined(issue(authority, key, claim)?)),
         Ok(Outcome::Rejected { reason }) => {

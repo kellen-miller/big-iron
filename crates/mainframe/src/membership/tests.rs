@@ -5,7 +5,7 @@ use big_iron_identity::{Authority, PendingIdentity};
 
 use super::{MembershipChange, Observation, READY_LAG, RESPONSIVE_WITHIN, next_change};
 use crate::failure::FAILURE_GRACE;
-use crate::state::{Command, MachineInfo, NodeId, OperatorGrant, Outcome, State};
+use crate::state::{Command, MachineCommand, MachineInfo, NodeId, OperatorGrant, Outcome, State};
 
 pub(crate) const LEADER: NodeId = 1;
 /// Seconds since the Unix epoch at which machines are commissioned and admitted.
@@ -50,18 +50,18 @@ pub(crate) fn mainframe(voters: &[NodeId], learners: &[NodeId], joining: &[NodeI
         .filter(|node| **node != LEADER);
     for node in others {
         let key = key();
-        let commission = Command::Commission {
+        let commission = Command::Machine(MachineCommand::Commission {
             code: key.code(),
             issued_at: NOW,
             expires_at: NOW + 900,
-        };
+        });
         assert_eq!(state.apply(&commission), Outcome::Applied);
-        let admit = Command::AdmitMachine {
+        let admit = Command::Machine(MachineCommand::Admit {
             key,
             node: *node,
             info: info(*node),
             now: NOW,
-        };
+        });
         assert_eq!(state.apply(&admit), Outcome::Applied);
     }
 
@@ -101,7 +101,7 @@ fn voters(nodes: &[NodeId]) -> Option<MembershipChange> {
 
 pub(crate) fn mark_down(state: &mut State, node: NodeId) {
     assert_eq!(
-        state.apply(&Command::MarkMachineDown { node }),
+        state.apply(&Command::Machine(MachineCommand::MarkDown { node })),
         Outcome::Applied
     );
 }
@@ -198,7 +198,7 @@ fn a_silent_voter_stops_growth() {
 fn a_down_voter_stops_growth() {
     let mut state = mainframe(&[LEADER, 2, 3], &[4, 5], &[]);
     assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: 3 }),
+        state.apply(&Command::Machine(MachineCommand::MarkDown { node: 3 })),
         Outcome::Applied
     );
     let observed = seen(&[(2, ready()), (3, ready()), (4, ready()), (5, ready())]);
@@ -210,7 +210,7 @@ fn a_down_voter_stops_growth() {
 fn a_down_non_voter_never_becomes_a_voter() {
     let mut state = mainframe(&[LEADER], &[2, 3], &[]);
     assert_eq!(
-        state.apply(&Command::MarkMachineDown { node: 2 }),
+        state.apply(&Command::Machine(MachineCommand::MarkDown { node: 2 })),
         Outcome::Applied
     );
 
@@ -322,6 +322,26 @@ fn a_down_silent_voter_is_swapped_for_a_ready_non_voter() {
         next_change(&state, LEADER, &seen(&[(2, ready()), (4, ready())])),
         voters(&[LEADER, 2, 4])
     );
+}
+
+#[test]
+fn a_draining_non_voter_never_becomes_a_voter() {
+    let mut state = mainframe(&[LEADER, 2, 3], &[4, 5], &[]);
+    assert_eq!(
+        state.apply(&Command::Machine(MachineCommand::Drain { node: 4 })),
+        Outcome::Applied
+    );
+    mark_down(&mut state, 3);
+    let all_ready = [(2, ready()), (3, gone()), (4, ready()), (5, ready())];
+
+    // The lowest ready non-voter is draining, so the next one takes the place.
+    assert_eq!(
+        next_change(&state, LEADER, &seen(&all_ready)),
+        voters(&[LEADER, 2, 5])
+    );
+    // With only the draining one ready, nobody does.
+    let only_draining = seen(&[(2, ready()), (3, gone()), (4, ready()), (5, silent())]);
+    assert_eq!(next_change(&state, LEADER, &only_draining), None);
 }
 
 #[test]

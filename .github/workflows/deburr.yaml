@@ -26,6 +26,6 @@ jobs:
       # is over it worse, or add copied code. With no comparison there is no evidence, so that
       # fails too.
       - name: Audit against the base commit
-        uses: kellen-miller/deburr@d2ba77e2403f1a690689ca284a75a7116f2b986c # v1.3.0
+        uses: kellen-miller/deburr@1364b227e11622acbbf74c5f359cbbec2b5971de # v2.0.0
         with:
           fail-on-worse: true

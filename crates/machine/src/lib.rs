@@ -6,9 +6,15 @@
 pub mod boot;
 pub mod config;
 pub mod consensus;
+mod drain;
 mod ingress;
 mod join;
 mod leader;
+pub mod local;
 pub mod machine;
+mod moves;
 mod operator;
 pub mod transport;
+#[cfg(test)]
+mod two_machines;
+mod unit_service;

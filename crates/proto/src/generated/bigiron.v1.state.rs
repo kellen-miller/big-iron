@@ -13,6 +13,8 @@ pub enum MachineStatus {
     MACHINE_STATUS_UP = 2i32,
     /// Marked down for good.
     MACHINE_STATUS_DOWN = 3i32,
+    /// Giving up its units before it goes down: nothing is placed on it or moved to it.
+    MACHINE_STATUS_DRAINING = 4i32,
 }
 impl MachineStatus {
     ///Idiomatic alias for [`Self::MACHINE_STATUS_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -27,6 +29,9 @@ impl MachineStatus {
     ///Idiomatic alias for [`Self::MACHINE_STATUS_DOWN`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Down: Self = Self::MACHINE_STATUS_DOWN;
+    ///Idiomatic alias for [`Self::MACHINE_STATUS_DRAINING`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Draining: Self = Self::MACHINE_STATUS_DRAINING;
 }
 impl ::core::default::Default for MachineStatus {
     fn default() -> Self {
@@ -40,6 +45,7 @@ impl ::buffa::Enumeration for MachineStatus {
             1i32 => ::core::option::Option::Some(Self::MACHINE_STATUS_JOINING),
             2i32 => ::core::option::Option::Some(Self::MACHINE_STATUS_UP),
             3i32 => ::core::option::Option::Some(Self::MACHINE_STATUS_DOWN),
+            4i32 => ::core::option::Option::Some(Self::MACHINE_STATUS_DRAINING),
             _ => ::core::option::Option::None,
         }
     }
@@ -52,6 +58,7 @@ impl ::buffa::Enumeration for MachineStatus {
             Self::MACHINE_STATUS_JOINING => "MACHINE_STATUS_JOINING",
             Self::MACHINE_STATUS_UP => "MACHINE_STATUS_UP",
             Self::MACHINE_STATUS_DOWN => "MACHINE_STATUS_DOWN",
+            Self::MACHINE_STATUS_DRAINING => "MACHINE_STATUS_DRAINING",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -66,6 +73,9 @@ impl ::buffa::Enumeration for MachineStatus {
             "MACHINE_STATUS_DOWN" => {
                 ::core::option::Option::Some(Self::MACHINE_STATUS_DOWN)
             }
+            "MACHINE_STATUS_DRAINING" => {
+                ::core::option::Option::Some(Self::MACHINE_STATUS_DRAINING)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -75,6 +85,205 @@ impl ::buffa::Enumeration for MachineStatus {
             Self::MACHINE_STATUS_JOINING,
             Self::MACHINE_STATUS_UP,
             Self::MACHINE_STATUS_DOWN,
+            Self::MACHINE_STATUS_DRAINING,
+        ]
+    }
+}
+/// Why a machine restarted a unit.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum RestartReason {
+    RESTART_REASON_UNSPECIFIED = 0i32,
+    /// The unit crashed.
+    RESTART_REASON_TRAPPED = 1i32,
+    /// The unit was refused memory beyond its limit.
+    RESTART_REASON_OUT_OF_MEMORY = 2i32,
+    /// A request ran well past its deadline.
+    RESTART_REASON_STUCK = 3i32,
+}
+impl RestartReason {
+    ///Idiomatic alias for [`Self::RESTART_REASON_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::RESTART_REASON_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::RESTART_REASON_TRAPPED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Trapped: Self = Self::RESTART_REASON_TRAPPED;
+    ///Idiomatic alias for [`Self::RESTART_REASON_OUT_OF_MEMORY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const OutOfMemory: Self = Self::RESTART_REASON_OUT_OF_MEMORY;
+    ///Idiomatic alias for [`Self::RESTART_REASON_STUCK`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Stuck: Self = Self::RESTART_REASON_STUCK;
+}
+impl ::core::default::Default for RestartReason {
+    fn default() -> Self {
+        Self::RESTART_REASON_UNSPECIFIED
+    }
+}
+impl ::buffa::Enumeration for RestartReason {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::RESTART_REASON_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::RESTART_REASON_TRAPPED),
+            2i32 => ::core::option::Option::Some(Self::RESTART_REASON_OUT_OF_MEMORY),
+            3i32 => ::core::option::Option::Some(Self::RESTART_REASON_STUCK),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::RESTART_REASON_UNSPECIFIED => "RESTART_REASON_UNSPECIFIED",
+            Self::RESTART_REASON_TRAPPED => "RESTART_REASON_TRAPPED",
+            Self::RESTART_REASON_OUT_OF_MEMORY => "RESTART_REASON_OUT_OF_MEMORY",
+            Self::RESTART_REASON_STUCK => "RESTART_REASON_STUCK",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "RESTART_REASON_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_UNSPECIFIED)
+            }
+            "RESTART_REASON_TRAPPED" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_TRAPPED)
+            }
+            "RESTART_REASON_OUT_OF_MEMORY" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_OUT_OF_MEMORY)
+            }
+            "RESTART_REASON_STUCK" => {
+                ::core::option::Option::Some(Self::RESTART_REASON_STUCK)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::RESTART_REASON_UNSPECIFIED,
+            Self::RESTART_REASON_TRAPPED,
+            Self::RESTART_REASON_OUT_OF_MEMORY,
+            Self::RESTART_REASON_STUCK,
+        ]
+    }
+}
+/// Why a move did not happen.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum MoveFailure {
+    MOVE_FAILURE_UNSPECIFIED = 0i32,
+    /// The unit was serving requests that could not wait.
+    MOVE_FAILURE_BUSY = 1i32,
+    /// The unit held handles that cannot be carried over.
+    MOVE_FAILURE_HOLDS_HANDLES = 2i32,
+    /// The target had no room for the unit.
+    MOVE_FAILURE_FULL = 3i32,
+    /// The unit cannot be moved at all.
+    MOVE_FAILURE_NOT_MOVABLE = 4i32,
+    /// The target machine failed.
+    MOVE_FAILURE_TARGET_FAILED = 5i32,
+    /// The move took too long.
+    MOVE_FAILURE_TIMED_OUT = 6i32,
+    /// The unit's placement changed under the move.
+    MOVE_FAILURE_SUPERSEDED = 7i32,
+}
+impl MoveFailure {
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::MOVE_FAILURE_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_BUSY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Busy: Self = Self::MOVE_FAILURE_BUSY;
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_HOLDS_HANDLES`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const HoldsHandles: Self = Self::MOVE_FAILURE_HOLDS_HANDLES;
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_FULL`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Full: Self = Self::MOVE_FAILURE_FULL;
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_NOT_MOVABLE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const NotMovable: Self = Self::MOVE_FAILURE_NOT_MOVABLE;
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_TARGET_FAILED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TargetFailed: Self = Self::MOVE_FAILURE_TARGET_FAILED;
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_TIMED_OUT`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TimedOut: Self = Self::MOVE_FAILURE_TIMED_OUT;
+    ///Idiomatic alias for [`Self::MOVE_FAILURE_SUPERSEDED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Superseded: Self = Self::MOVE_FAILURE_SUPERSEDED;
+}
+impl ::core::default::Default for MoveFailure {
+    fn default() -> Self {
+        Self::MOVE_FAILURE_UNSPECIFIED
+    }
+}
+impl ::buffa::Enumeration for MoveFailure {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_BUSY),
+            2i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_HOLDS_HANDLES),
+            3i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_FULL),
+            4i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_NOT_MOVABLE),
+            5i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_TARGET_FAILED),
+            6i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_TIMED_OUT),
+            7i32 => ::core::option::Option::Some(Self::MOVE_FAILURE_SUPERSEDED),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::MOVE_FAILURE_UNSPECIFIED => "MOVE_FAILURE_UNSPECIFIED",
+            Self::MOVE_FAILURE_BUSY => "MOVE_FAILURE_BUSY",
+            Self::MOVE_FAILURE_HOLDS_HANDLES => "MOVE_FAILURE_HOLDS_HANDLES",
+            Self::MOVE_FAILURE_FULL => "MOVE_FAILURE_FULL",
+            Self::MOVE_FAILURE_NOT_MOVABLE => "MOVE_FAILURE_NOT_MOVABLE",
+            Self::MOVE_FAILURE_TARGET_FAILED => "MOVE_FAILURE_TARGET_FAILED",
+            Self::MOVE_FAILURE_TIMED_OUT => "MOVE_FAILURE_TIMED_OUT",
+            Self::MOVE_FAILURE_SUPERSEDED => "MOVE_FAILURE_SUPERSEDED",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "MOVE_FAILURE_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::MOVE_FAILURE_UNSPECIFIED)
+            }
+            "MOVE_FAILURE_BUSY" => ::core::option::Option::Some(Self::MOVE_FAILURE_BUSY),
+            "MOVE_FAILURE_HOLDS_HANDLES" => {
+                ::core::option::Option::Some(Self::MOVE_FAILURE_HOLDS_HANDLES)
+            }
+            "MOVE_FAILURE_FULL" => ::core::option::Option::Some(Self::MOVE_FAILURE_FULL),
+            "MOVE_FAILURE_NOT_MOVABLE" => {
+                ::core::option::Option::Some(Self::MOVE_FAILURE_NOT_MOVABLE)
+            }
+            "MOVE_FAILURE_TARGET_FAILED" => {
+                ::core::option::Option::Some(Self::MOVE_FAILURE_TARGET_FAILED)
+            }
+            "MOVE_FAILURE_TIMED_OUT" => {
+                ::core::option::Option::Some(Self::MOVE_FAILURE_TIMED_OUT)
+            }
+            "MOVE_FAILURE_SUPERSEDED" => {
+                ::core::option::Option::Some(Self::MOVE_FAILURE_SUPERSEDED)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::MOVE_FAILURE_UNSPECIFIED,
+            Self::MOVE_FAILURE_BUSY,
+            Self::MOVE_FAILURE_HOLDS_HANDLES,
+            Self::MOVE_FAILURE_FULL,
+            Self::MOVE_FAILURE_NOT_MOVABLE,
+            Self::MOVE_FAILURE_TARGET_FAILED,
+            Self::MOVE_FAILURE_TIMED_OUT,
+            Self::MOVE_FAILURE_SUPERSEDED,
         ]
     }
 }
@@ -1145,6 +1354,54 @@ impl ::buffa::Message for Command {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::command::Kind::NoteUnitRestart(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::command::Kind::BeginMove(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::command::Kind::CompleteMove(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::command::Kind::AbortMove(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::command::Kind::DrainMachine(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::command::Kind::FinishDrain(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1202,6 +1459,54 @@ impl ::buffa::Message for Command {
                 __buffa::oneof::command::Kind::PlaceUnit(x) => {
                     ::buffa::types::put_len_delimited_header(
                         6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::command::Kind::NoteUnitRestart(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        7u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::command::Kind::BeginMove(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        8u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::command::Kind::CompleteMove(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        9u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::command::Kind::AbortMove(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        10u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::command::Kind::DrainMachine(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        11u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::command::Kind::FinishDrain(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        12u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -1337,6 +1642,126 @@ impl ::buffa::Message for Command {
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.kind = ::core::option::Option::Some(
                         __buffa::oneof::command::Kind::PlaceUnit(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::command::Kind::NoteUnitRestart(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::command::Kind::NoteUnitRestart(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::command::Kind::BeginMove(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::command::Kind::BeginMove(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::command::Kind::CompleteMove(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::command::Kind::CompleteMove(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::command::Kind::AbortMove(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::command::Kind::AbortMove(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::command::Kind::DrainMachine(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::command::Kind::DrainMachine(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            12u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::command::Kind::FinishDrain(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::command::Kind::FinishDrain(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -1985,6 +2410,201 @@ impl ::buffa::ExtensionSet for MarkMachineDownCommand {
         &mut self.__buffa_unknown_fields
     }
 }
+/// Starts draining a machine that is up: records what it holds and ends any move towards it.
+#[derive(Clone, PartialEq, Default)]
+pub struct DrainMachineCommand {
+    /// Field 1: `node`
+    pub node: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for DrainMachineCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("DrainMachineCommand").field("node", &self.node).finish()
+    }
+}
+impl DrainMachineCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.DrainMachineCommand";
+}
+::buffa::impl_default_instance!(DrainMachineCommand);
+impl ::buffa::MessageName for DrainMachineCommand {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "DrainMachineCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.DrainMachineCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.DrainMachineCommand";
+}
+impl ::buffa::Message for DrainMachineCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.node != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.node != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.node, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.node = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.node = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for DrainMachineCommand {
+    const PROTO_FQN: &'static str = "bigiron.v1.DrainMachineCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// Marks a draining machine down. Applied only while nothing is placed on it and no move is in
+/// progress to or from it.
+#[derive(Clone, PartialEq, Default)]
+pub struct FinishDrainCommand {
+    /// Field 1: `node`
+    pub node: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for FinishDrainCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("FinishDrainCommand").field("node", &self.node).finish()
+    }
+}
+impl FinishDrainCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.FinishDrainCommand";
+}
+::buffa::impl_default_instance!(FinishDrainCommand);
+impl ::buffa::MessageName for FinishDrainCommand {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "FinishDrainCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.FinishDrainCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.FinishDrainCommand";
+}
+impl ::buffa::Message for FinishDrainCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.node != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.node != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.node, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.node = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.node = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for FinishDrainCommand {
+    const PROTO_FQN: &'static str = "bigiron.v1.FinishDrainCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
 /// Deploys a new app, or replaces the component of a deployed one.
 #[derive(Clone, PartialEq, Default)]
 pub struct DeployAppCommand {
@@ -2231,6 +2851,1155 @@ impl ::buffa::Message for PlaceUnitCommand {
 }
 impl ::buffa::ExtensionSet for PlaceUnitCommand {
     const PROTO_FQN: &'static str = "bigiron.v1.PlaceUnitCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// Records that a machine restarted the unit of the app, which ran under the incarnation. Applied
+/// only while the app's placement still has that incarnation.
+#[derive(Clone, PartialEq, Default)]
+pub struct NoteUnitRestartCommand {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `incarnation`
+    pub incarnation: u64,
+    /// Field 3: `reason`
+    pub reason: ::buffa::EnumValue<RestartReason>,
+    /// Seconds since the Unix epoch, read by the machine that restarted the unit.
+    ///
+    /// Field 4: `at`
+    pub at: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for NoteUnitRestartCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("NoteUnitRestartCommand")
+            .field("app", &self.app)
+            .field("incarnation", &self.incarnation)
+            .field("reason", &self.reason)
+            .field("at", &self.at)
+            .finish()
+    }
+}
+impl NoteUnitRestartCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.NoteUnitRestartCommand";
+}
+::buffa::impl_default_instance!(NoteUnitRestartCommand);
+impl ::buffa::MessageName for NoteUnitRestartCommand {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "NoteUnitRestartCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.NoteUnitRestartCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.NoteUnitRestartCommand";
+}
+impl ::buffa::Message for NoteUnitRestartCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.incarnation, buf);
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(3u32, val, buf);
+            }
+        }
+        if self.at != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.reason = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.at = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.incarnation = 0u64;
+        self.reason = ::buffa::EnumValue::from(0);
+        self.at = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for NoteUnitRestartCommand {
+    const PROTO_FQN: &'static str = "bigiron.v1.NoteUnitRestartCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// The last time a machine restarted an app's unit.
+#[derive(Clone, PartialEq, Default)]
+pub struct UnitRestart {
+    /// The incarnation of the placement the unit ran under.
+    ///
+    /// Field 1: `incarnation`
+    pub incarnation: u64,
+    /// Field 2: `reason`
+    pub reason: ::buffa::EnumValue<RestartReason>,
+    /// Seconds since the Unix epoch.
+    ///
+    /// Field 3: `at`
+    pub at: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for UnitRestart {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("UnitRestart")
+            .field("incarnation", &self.incarnation)
+            .field("reason", &self.reason)
+            .field("at", &self.at)
+            .finish()
+    }
+}
+impl UnitRestart {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.UnitRestart";
+}
+::buffa::impl_default_instance!(UnitRestart);
+impl ::buffa::MessageName for UnitRestart {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "UnitRestart";
+    const FULL_NAME: &'static str = "bigiron.v1.UnitRestart";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.UnitRestart";
+}
+impl ::buffa::Message for UnitRestart {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.incarnation, buf);
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        if self.at != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.reason = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.at = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.incarnation = 0u64;
+        self.reason = ::buffa::EnumValue::from(0);
+        self.at = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for UnitRestart {
+    const PROTO_FQN: &'static str = "bigiron.v1.UnitRestart";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// Starts moving the unit of the app to the node, as move number id, which must be the next one.
+#[derive(Clone, PartialEq, Default)]
+pub struct BeginMoveCommand {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `id`
+    pub id: u64,
+    /// Field 3: `to`
+    pub to: u64,
+    /// Seconds since the Unix epoch, read by the machine that proposes the move.
+    ///
+    /// Field 4: `now`
+    pub now: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for BeginMoveCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("BeginMoveCommand")
+            .field("app", &self.app)
+            .field("id", &self.id)
+            .field("to", &self.to)
+            .field("now", &self.now)
+            .finish()
+    }
+}
+impl BeginMoveCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.BeginMoveCommand";
+}
+::buffa::impl_default_instance!(BeginMoveCommand);
+impl ::buffa::MessageName for BeginMoveCommand {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "BeginMoveCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.BeginMoveCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.BeginMoveCommand";
+}
+impl ::buffa::Message for BeginMoveCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.id) as u64;
+        }
+        if self.to != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.to) as u64;
+        }
+        if self.now != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.now) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.id != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.id, buf);
+        }
+        if self.to != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.to, buf);
+        }
+        if self.now != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.now, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.id = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.to = ::buffa::types::decode_uint64(buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.now = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.id = 0u64;
+        self.to = 0u64;
+        self.now = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for BeginMoveCommand {
+    const PROTO_FQN: &'static str = "bigiron.v1.BeginMoveCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// Ends move number id of the app: the unit now runs on the move's target.
+#[derive(Clone, PartialEq, Default)]
+pub struct CompleteMoveCommand {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `id`
+    pub id: u64,
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
+    ///
+    /// Field 3: `frozen_millis`
+    pub frozen_millis: u32,
+    /// Seconds since the Unix epoch, read by the machine that proposes the command.
+    ///
+    /// Field 4: `now`
+    pub now: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for CompleteMoveCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("CompleteMoveCommand")
+            .field("app", &self.app)
+            .field("id", &self.id)
+            .field("frozen_millis", &self.frozen_millis)
+            .field("now", &self.now)
+            .finish()
+    }
+}
+impl CompleteMoveCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CompleteMoveCommand";
+}
+::buffa::impl_default_instance!(CompleteMoveCommand);
+impl ::buffa::MessageName for CompleteMoveCommand {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "CompleteMoveCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.CompleteMoveCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.CompleteMoveCommand";
+}
+impl ::buffa::Message for CompleteMoveCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.id) as u64;
+        }
+        if self.frozen_millis != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.frozen_millis) as u64;
+        }
+        if self.now != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.now) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.id != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.id, buf);
+        }
+        if self.frozen_millis != 0u32 {
+            ::buffa::types::put_uint32_field(3u32, self.frozen_millis, buf);
+        }
+        if self.now != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.now, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.id = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.frozen_millis = ::buffa::types::decode_uint32(buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.now = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.id = 0u64;
+        self.frozen_millis = 0u32;
+        self.now = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for CompleteMoveCommand {
+    const PROTO_FQN: &'static str = "bigiron.v1.CompleteMoveCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// Ends move number id of the app and leaves the unit where it was.
+#[derive(Clone, PartialEq, Default)]
+pub struct AbortMoveCommand {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `id`
+    pub id: u64,
+    /// Field 3: `reason`
+    pub reason: ::buffa::EnumValue<MoveFailure>,
+    /// Seconds since the Unix epoch, read by the machine that proposes the command.
+    ///
+    /// Field 4: `now`
+    pub now: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AbortMoveCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AbortMoveCommand")
+            .field("app", &self.app)
+            .field("id", &self.id)
+            .field("reason", &self.reason)
+            .field("now", &self.now)
+            .finish()
+    }
+}
+impl AbortMoveCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AbortMoveCommand";
+}
+::buffa::impl_default_instance!(AbortMoveCommand);
+impl ::buffa::MessageName for AbortMoveCommand {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "AbortMoveCommand";
+    const FULL_NAME: &'static str = "bigiron.v1.AbortMoveCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AbortMoveCommand";
+}
+impl ::buffa::Message for AbortMoveCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.id) as u64;
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.now != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.now) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.id != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.id, buf);
+        }
+        {
+            let val = self.reason.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(3u32, val, buf);
+            }
+        }
+        if self.now != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.now, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.id = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.reason = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.now = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.id = 0u64;
+        self.reason = ::buffa::EnumValue::from(0);
+        self.now = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AbortMoveCommand {
+    const PROTO_FQN: &'static str = "bigiron.v1.AbortMoveCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// How a move ended.
+#[derive(Clone, PartialEq, Default)]
+pub struct MoveEnd {
+    pub kind: ::core::option::Option<__buffa::oneof::move_end::Kind>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MoveEnd {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MoveEnd").field("kind", &self.kind).finish()
+    }
+}
+impl MoveEnd {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveEnd";
+}
+::buffa::impl_default_instance!(MoveEnd);
+impl ::buffa::MessageName for MoveEnd {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "MoveEnd";
+    const FULL_NAME: &'static str = "bigiron.v1.MoveEnd";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveEnd";
+}
+impl ::buffa::Message for MoveEnd {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.kind {
+            match v {
+                __buffa::oneof::move_end::Kind::Completed(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::move_end::Kind::Aborted(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.kind {
+            match v {
+                __buffa::oneof::move_end::Kind::Completed(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::move_end::Kind::Aborted(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::move_end::Kind::Completed(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::move_end::Kind::Completed(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::move_end::Kind::Aborted(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::move_end::Kind::Aborted(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.kind = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MoveEnd {
+    const PROTO_FQN: &'static str = "bigiron.v1.MoveEnd";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod move_end {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::move_end::Kind;
+    #[doc(inline)]
+    pub use super::__buffa::view::oneof::move_end::Kind as KindView;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct MoveCompleted {
+    /// From the start of the capture to the target's acknowledgement of the snapshot, in
+    /// milliseconds.
+    ///
+    /// Field 1: `frozen_millis`
+    pub frozen_millis: u32,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MoveCompleted {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MoveCompleted")
+            .field("frozen_millis", &self.frozen_millis)
+            .finish()
+    }
+}
+impl MoveCompleted {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveCompleted";
+}
+::buffa::impl_default_instance!(MoveCompleted);
+impl ::buffa::MessageName for MoveCompleted {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "MoveCompleted";
+    const FULL_NAME: &'static str = "bigiron.v1.MoveCompleted";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveCompleted";
+}
+impl ::buffa::Message for MoveCompleted {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.frozen_millis != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.frozen_millis) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.frozen_millis != 0u32 {
+            ::buffa::types::put_uint32_field(1u32, self.frozen_millis, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.frozen_millis = ::buffa::types::decode_uint32(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.frozen_millis = 0u32;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MoveCompleted {
+    const PROTO_FQN: &'static str = "bigiron.v1.MoveCompleted";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct MoveAborted {
+    /// Field 1: `failure`
+    pub failure: ::buffa::EnumValue<MoveFailure>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MoveAborted {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MoveAborted").field("failure", &self.failure).finish()
+    }
+}
+impl MoveAborted {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveAborted";
+}
+::buffa::impl_default_instance!(MoveAborted);
+impl ::buffa::MessageName for MoveAborted {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "MoveAborted";
+    const FULL_NAME: &'static str = "bigiron.v1.MoveAborted";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveAborted";
+}
+impl ::buffa::Message for MoveAborted {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        {
+            let val = self.failure.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        {
+            let val = self.failure.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(1u32, val, buf);
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.failure = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.failure = ::buffa::EnumValue::from(0);
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MoveAborted {
+    const PROTO_FQN: &'static str = "bigiron.v1.MoveAborted";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -2593,6 +4362,10 @@ pub struct MachineRecord {
     pub info: ::buffa::MessageField<MachineInfo, ::buffa::Inline<MachineInfo>>,
     /// Field 2: `status`
     pub status: ::buffa::EnumValue<MachineStatus>,
+    /// Present while the machine drains, and after it went down from draining.
+    ///
+    /// Field 3: `drain`
+    pub drain: ::buffa::MessageField<DrainRecord, ::buffa::Inline<DrainRecord>>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -2601,6 +4374,7 @@ impl ::core::fmt::Debug for MachineRecord {
         f.debug_struct("MachineRecord")
             .field("info", &self.info)
             .field("status", &self.status)
+            .field("drain", &self.drain)
             .finish()
     }
 }
@@ -2645,6 +4419,14 @@ impl ::buffa::Message for MachineRecord {
                 size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
             }
         }
+        if self.drain.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.drain.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -2668,6 +4450,14 @@ impl ::buffa::Message for MachineRecord {
             if val != 0 {
                 ::buffa::types::put_int32_field(2u32, val, buf);
             }
+        }
+        if self.drain.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.drain.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2702,6 +4492,17 @@ impl ::buffa::Message for MachineRecord {
                     ::buffa::types::decode_int32(buf)?,
                 );
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.drain.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2712,11 +4513,785 @@ impl ::buffa::Message for MachineRecord {
     fn clear(&mut self) {
         self.info = ::buffa::MessageField::none();
         self.status = ::buffa::EnumValue::from(0);
+        self.drain = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
 impl ::buffa::ExtensionSet for MachineRecord {
     const PROTO_FQN: &'static str = "bigiron.v1.MachineRecord";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// What a machine held when its drain began, and what became of each of those apps.
+#[derive(Clone, PartialEq, Default)]
+pub struct DrainRecord {
+    /// The apps placed on the machine when the drain began, in strictly ascending order of name.
+    ///
+    /// Field 3: `apps`
+    pub apps: ::buffa::alloc::vec::Vec<DrainedApp>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for DrainRecord {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("DrainRecord").field("apps", &self.apps).finish()
+    }
+}
+impl DrainRecord {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.DrainRecord";
+}
+::buffa::impl_default_instance!(DrainRecord);
+impl ::buffa::MessageName for DrainRecord {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "DrainRecord";
+    const FULL_NAME: &'static str = "bigiron.v1.DrainRecord";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.DrainRecord";
+}
+impl ::buffa::Message for DrainRecord {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        for v in &self.apps {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        for v in &self.apps {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.apps.push(elem);
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.apps.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for DrainRecord {
+    const PROTO_FQN: &'static str = "bigiron.v1.DrainRecord";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// One app a drain recorded.
+#[derive(Clone, PartialEq, Default)]
+pub struct DrainedApp {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `fate`
+    pub fate: ::buffa::MessageField<AppFate, ::buffa::Inline<AppFate>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for DrainedApp {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("DrainedApp")
+            .field("app", &self.app)
+            .field("fate", &self.fate)
+            .finish()
+    }
+}
+impl DrainedApp {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.DrainedApp";
+}
+::buffa::impl_default_instance!(DrainedApp);
+impl ::buffa::MessageName for DrainedApp {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "DrainedApp";
+    const FULL_NAME: &'static str = "bigiron.v1.DrainedApp";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.DrainedApp";
+}
+impl ::buffa::Message for DrainedApp {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.fate.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.fate.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.fate.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.fate.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.fate.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.fate = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for DrainedApp {
+    const PROTO_FQN: &'static str = "bigiron.v1.DrainedApp";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// What became of an app a drain recorded, written when it happened.
+#[derive(Clone, PartialEq, Default)]
+pub struct AppFate {
+    pub kind: ::core::option::Option<__buffa::oneof::app_fate::Kind>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AppFate {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AppFate").field("kind", &self.kind).finish()
+    }
+}
+impl AppFate {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppFate";
+}
+::buffa::impl_default_instance!(AppFate);
+impl ::buffa::MessageName for AppFate {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "AppFate";
+    const FULL_NAME: &'static str = "bigiron.v1.AppFate";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppFate";
+}
+impl ::buffa::Message for AppFate {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let ::core::option::Option::Some(ref v) = self.kind {
+            match v {
+                __buffa::oneof::app_fate::Kind::Staying(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::app_fate::Kind::Moved(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::app_fate::Kind::Left(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.kind {
+            match v {
+                __buffa::oneof::app_fate::Kind::Staying(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::app_fate::Kind::Moved(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        2u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::app_fate::Kind::Left(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::app_fate::Kind::Staying(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::app_fate::Kind::Staying(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::app_fate::Kind::Moved(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::app_fate::Kind::Moved(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::app_fate::Kind::Left(ref mut existing),
+                ) = self.kind
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.kind = ::core::option::Option::Some(
+                        __buffa::oneof::app_fate::Kind::Left(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.kind = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AppFate {
+    const PROTO_FQN: &'static str = "bigiron.v1.AppFate";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod app_fate {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::app_fate::Kind;
+    #[doc(inline)]
+    pub use super::__buffa::view::oneof::app_fate::Kind as KindView;
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct AppStaying {
+    /// Why the last move of the unit away from the machine was given up, if one was.
+    ///
+    /// Field 1: `given_up`
+    pub given_up: ::core::option::Option<::buffa::EnumValue<MoveFailure>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AppStaying {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AppStaying").field("given_up", &self.given_up).finish()
+    }
+}
+impl AppStaying {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppStaying";
+}
+impl AppStaying {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::given_up`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_given_up(
+        mut self,
+        value: impl Into<::buffa::EnumValue<MoveFailure>>,
+    ) -> Self {
+        self.given_up = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(AppStaying);
+impl ::buffa::MessageName for AppStaying {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "AppStaying";
+    const FULL_NAME: &'static str = "bigiron.v1.AppStaying";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppStaying";
+}
+impl ::buffa::Message for AppStaying {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let Some(ref v) = self.given_up {
+            size += 1u64 + ::buffa::types::int32_encoded_len(v.to_i32()) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let Some(ref v) = self.given_up {
+            ::buffa::types::put_int32_field(1u32, v.to_i32(), buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.given_up = ::core::option::Option::Some(
+                    ::buffa::EnumValue::from(::buffa::types::decode_int32(buf)?),
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.given_up = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AppStaying {
+    const PROTO_FQN: &'static str = "bigiron.v1.AppStaying";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct AppMoved {
+    /// The node the unit moved to.
+    ///
+    /// Field 1: `to`
+    pub to: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AppMoved {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AppMoved").field("to", &self.to).finish()
+    }
+}
+impl AppMoved {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppMoved";
+}
+::buffa::impl_default_instance!(AppMoved);
+impl ::buffa::MessageName for AppMoved {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "AppMoved";
+    const FULL_NAME: &'static str = "bigiron.v1.AppMoved";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppMoved";
+}
+impl ::buffa::Message for AppMoved {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.to != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.to) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.to != 0u64 {
+            ::buffa::types::put_uint64_field(1u32, self.to, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.to = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.to = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AppMoved {
+    const PROTO_FQN: &'static str = "bigiron.v1.AppMoved";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+#[derive(Clone, PartialEq, Default)]
+pub struct AppLeft {
+    /// Why the last move of the unit away from the machine was given up, if one was.
+    ///
+    /// Field 1: `given_up`
+    pub given_up: ::core::option::Option<::buffa::EnumValue<MoveFailure>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for AppLeft {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("AppLeft").field("given_up", &self.given_up).finish()
+    }
+}
+impl AppLeft {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppLeft";
+}
+impl AppLeft {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::given_up`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_given_up(
+        mut self,
+        value: impl Into<::buffa::EnumValue<MoveFailure>>,
+    ) -> Self {
+        self.given_up = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(AppLeft);
+impl ::buffa::MessageName for AppLeft {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "AppLeft";
+    const FULL_NAME: &'static str = "bigiron.v1.AppLeft";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.AppLeft";
+}
+impl ::buffa::Message for AppLeft {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if let Some(ref v) = self.given_up {
+            size += 1u64 + ::buffa::types::int32_encoded_len(v.to_i32()) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let Some(ref v) = self.given_up {
+            ::buffa::types::put_int32_field(1u32, v.to_i32(), buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.given_up = ::core::option::Option::Some(
+                    ::buffa::EnumValue::from(::buffa::types::decode_int32(buf)?),
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.given_up = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for AppLeft {
+    const PROTO_FQN: &'static str = "bigiron.v1.AppLeft";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3378,13 +5953,22 @@ impl ::buffa::ExtensionSet for AppEntry {
         &mut self.__buffa_unknown_fields
     }
 }
-/// The machine one app's unit is placed on: one entry of the state's placements.
+/// The machine one app's unit is placed on, and the incarnation it runs under: one entry of the
+/// state's placements.
 #[derive(Clone, PartialEq, Default)]
 pub struct PlacementEntry {
     /// Field 1: `app`
     pub app: ::buffa::alloc::string::String,
     /// Field 2: `node`
     pub node: u64,
+    /// Every placement, and every deploy of a placed app, takes a new one.
+    ///
+    /// Field 3: `incarnation`
+    pub incarnation: u64,
+    /// The id of the move that put the unit here, absent for a fresh placement.
+    ///
+    /// Field 4: `carried`
+    pub carried: ::core::option::Option<u64>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -3393,6 +5977,8 @@ impl ::core::fmt::Debug for PlacementEntry {
         f.debug_struct("PlacementEntry")
             .field("app", &self.app)
             .field("node", &self.node)
+            .field("incarnation", &self.incarnation)
+            .field("carried", &self.carried)
             .finish()
     }
 }
@@ -3402,6 +5988,15 @@ impl PlacementEntry {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.PlacementEntry";
+}
+impl PlacementEntry {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::carried`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_carried(mut self, value: u64) -> Self {
+        self.carried = Some(value);
+        self
+    }
 }
 ::buffa::impl_default_instance!(PlacementEntry);
 impl ::buffa::MessageName for PlacementEntry {
@@ -3429,6 +6024,12 @@ impl ::buffa::Message for PlacementEntry {
         if self.node != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.node) as u64;
         }
+        if self.incarnation != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.incarnation) as u64;
+        }
+        if let Some(v) = self.carried {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -3444,6 +6045,12 @@ impl ::buffa::Message for PlacementEntry {
         }
         if self.node != 0u64 {
             ::buffa::types::put_uint64_field(2u32, self.node, buf);
+        }
+        if self.incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.incarnation, buf);
+        }
+        if let Some(v) = self.carried {
+            ::buffa::types::put_uint64_field(4u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -3472,6 +6079,22 @@ impl ::buffa::Message for PlacementEntry {
                 )?;
                 self.node = ::buffa::types::decode_uint64(buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.carried = ::core::option::Option::Some(
+                    ::buffa::types::decode_uint64(buf)?,
+                );
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3482,11 +6105,517 @@ impl ::buffa::Message for PlacementEntry {
     fn clear(&mut self) {
         self.app.clear();
         self.node = 0u64;
+        self.incarnation = 0u64;
+        self.carried = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
 impl ::buffa::ExtensionSet for PlacementEntry {
     const PROTO_FQN: &'static str = "bigiron.v1.PlacementEntry";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// The last restart of one app's unit: one entry of the state's restarts.
+#[derive(Clone, PartialEq, Default)]
+pub struct RestartEntry {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `restart`
+    pub restart: ::buffa::MessageField<UnitRestart, ::buffa::Inline<UnitRestart>>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for RestartEntry {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RestartEntry")
+            .field("app", &self.app)
+            .field("restart", &self.restart)
+            .finish()
+    }
+}
+impl RestartEntry {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.RestartEntry";
+}
+::buffa::impl_default_instance!(RestartEntry);
+impl ::buffa::MessageName for RestartEntry {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "RestartEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.RestartEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.RestartEntry";
+}
+impl ::buffa::Message for RestartEntry {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.restart.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.restart.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.restart.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                2u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.restart.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.restart.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.restart = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for RestartEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.RestartEntry";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// The move in progress of one app: one entry of the state's moves.
+#[derive(Clone, PartialEq, Default)]
+pub struct MoveEntry {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `id`
+    pub id: u64,
+    /// The node the unit is moving to.
+    ///
+    /// Field 3: `to`
+    pub to: u64,
+    /// Seconds since the Unix epoch.
+    ///
+    /// Field 4: `started_at`
+    pub started_at: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MoveEntry {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MoveEntry")
+            .field("app", &self.app)
+            .field("id", &self.id)
+            .field("to", &self.to)
+            .field("started_at", &self.started_at)
+            .finish()
+    }
+}
+impl MoveEntry {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveEntry";
+}
+::buffa::impl_default_instance!(MoveEntry);
+impl ::buffa::MessageName for MoveEntry {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "MoveEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.MoveEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.MoveEntry";
+}
+impl ::buffa::Message for MoveEntry {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.id) as u64;
+        }
+        if self.to != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.to) as u64;
+        }
+        if self.started_at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.started_at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.id != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.id, buf);
+        }
+        if self.to != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.to, buf);
+        }
+        if self.started_at != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.started_at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.id = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.to = ::buffa::types::decode_uint64(buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.started_at = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.id = 0u64;
+        self.to = 0u64;
+        self.started_at = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MoveEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.MoveEntry";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// The last move of one app, for people to read and for a machine to recognize a move it began:
+/// one entry of the state's last moves.
+#[derive(Clone, PartialEq, Default)]
+pub struct LastMoveEntry {
+    /// Field 1: `app`
+    pub app: ::buffa::alloc::string::String,
+    /// Field 2: `id`
+    pub id: u64,
+    /// Field 3: `from`
+    pub from: u64,
+    /// Field 4: `to`
+    pub to: u64,
+    /// Seconds since the Unix epoch.
+    ///
+    /// Field 5: `at`
+    pub at: u64,
+    /// Field 6: `end`
+    pub end: ::buffa::MessageField<MoveEnd, ::buffa::Inline<MoveEnd>>,
+    /// When the move began, in seconds since the Unix epoch.
+    ///
+    /// Field 7: `started_at`
+    pub started_at: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for LastMoveEntry {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("LastMoveEntry")
+            .field("app", &self.app)
+            .field("id", &self.id)
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("at", &self.at)
+            .field("end", &self.end)
+            .field("started_at", &self.started_at)
+            .finish()
+    }
+}
+impl LastMoveEntry {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.LastMoveEntry";
+}
+::buffa::impl_default_instance!(LastMoveEntry);
+impl ::buffa::MessageName for LastMoveEntry {
+    const PACKAGE: &'static str = "bigiron.v1";
+    const NAME: &'static str = "LastMoveEntry";
+    const FULL_NAME: &'static str = "bigiron.v1.LastMoveEntry";
+    const TYPE_URL: &'static str = "type.googleapis.com/bigiron.v1.LastMoveEntry";
+}
+impl ::buffa::Message for LastMoveEntry {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.app.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.app) as u64;
+        }
+        if self.id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.id) as u64;
+        }
+        if self.from != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.from) as u64;
+        }
+        if self.to != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.to) as u64;
+        }
+        if self.at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.at) as u64;
+        }
+        if self.end.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.end.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.started_at != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.started_at) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.app.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.app, buf);
+        }
+        if self.id != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.id, buf);
+        }
+        if self.from != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.from, buf);
+        }
+        if self.to != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.to, buf);
+        }
+        if self.at != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.at, buf);
+        }
+        if self.end.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.end.write_to(__cache, buf);
+        }
+        if self.started_at != 0u64 {
+            ::buffa::types::put_uint64_field(7u32, self.started_at, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.app, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.id = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.from = ::buffa::types::decode_uint64(buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.to = ::buffa::types::decode_uint64(buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.at = ::buffa::types::decode_uint64(buf)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.end.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.started_at = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.app.clear();
+        self.id = 0u64;
+        self.from = 0u64;
+        self.to = 0u64;
+        self.at = 0u64;
+        self.end = ::buffa::MessageField::none();
+        self.started_at = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for LastMoveEntry {
+    const PROTO_FQN: &'static str = "bigiron.v1.LastMoveEntry";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3520,6 +6649,20 @@ pub struct State {
     pub apps: ::buffa::alloc::vec::Vec<AppEntry>,
     /// Field 9: `placements`
     pub placements: ::buffa::alloc::vec::Vec<PlacementEntry>,
+    /// The last incarnation given to a placement; the next is one more.
+    ///
+    /// Field 10: `last_incarnation`
+    pub last_incarnation: u64,
+    /// Field 11: `restarts`
+    pub restarts: ::buffa::alloc::vec::Vec<RestartEntry>,
+    /// Field 12: `moves`
+    pub moves: ::buffa::alloc::vec::Vec<MoveEntry>,
+    /// Field 13: `last_moves`
+    pub last_moves: ::buffa::alloc::vec::Vec<LastMoveEntry>,
+    /// The id of the last move begun; the next is one more.
+    ///
+    /// Field 14: `last_move_id`
+    pub last_move_id: u64,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -3535,6 +6678,11 @@ impl ::core::fmt::Debug for State {
             .field("learners", &self.learners)
             .field("apps", &self.apps)
             .field("placements", &self.placements)
+            .field("last_incarnation", &self.last_incarnation)
+            .field("restarts", &self.restarts)
+            .field("moves", &self.moves)
+            .field("last_moves", &self.last_moves)
+            .field("last_move_id", &self.last_move_id)
             .finish()
     }
 }
@@ -3637,6 +6785,38 @@ impl ::buffa::Message for State {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if self.last_incarnation != 0u64 {
+            size
+                += 1u64
+                    + ::buffa::types::uint64_encoded_len(self.last_incarnation) as u64;
+        }
+        for v in &self.restarts {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        for v in &self.moves {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        for v in &self.last_moves {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.last_move_id != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.last_move_id) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -3724,6 +6904,36 @@ impl ::buffa::Message for State {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if self.last_incarnation != 0u64 {
+            ::buffa::types::put_uint64_field(10u32, self.last_incarnation, buf);
+        }
+        for v in &self.restarts {
+            ::buffa::types::put_len_delimited_header(
+                11u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        for v in &self.moves {
+            ::buffa::types::put_len_delimited_header(
+                12u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        for v in &self.last_moves {
+            ::buffa::types::put_len_delimited_header(
+                13u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        if self.last_move_id != 0u64 {
+            ::buffa::types::put_uint64_field(14u32, self.last_move_id, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -3900,6 +7110,56 @@ impl ::buffa::Message for State {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.placements.push(elem);
             }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.last_incarnation = ::buffa::types::decode_uint64(buf)?;
+            }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.restarts.push(elem);
+            }
+            12u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.moves.push(elem);
+            }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.last_moves.push(elem);
+            }
+            14u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.last_move_id = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -3917,6 +7177,11 @@ impl ::buffa::Message for State {
         self.learners.clear();
         self.apps.clear();
         self.placements.clear();
+        self.last_incarnation = 0u64;
+        self.restarts.clear();
+        self.moves.clear();
+        self.last_moves.clear();
+        self.last_move_id = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }

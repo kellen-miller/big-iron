@@ -7,10 +7,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod app_move;
+mod decommission;
+
 use bi::Operator;
 use big_iron_identity::{JoinAddress, JoinCode, is_operator_name};
-use big_iron_mainframe::MachineStatus;
 use big_iron_mainframe::api::MainframeStatus;
+use big_iron_mainframe::{
+    AppFate, AppStatusLine, DrainRecord, MachineStatus, MoveEnd, MoveFailure, NodeId,
+    RestartReason, UnitRestart,
+};
 use clap::{Parser, Subcommand};
 
 /// Manage a big-iron mainframe from this computer.
@@ -48,6 +54,9 @@ enum Command {
     /// One machine.
     #[command(subcommand)]
     Machine(MachineCommand),
+    /// One app.
+    #[command(subcommand)]
+    App(AppCommand),
     /// Deploy a WebAssembly component as an app, or replace the component of an app.
     Deploy {
         /// The app's name: lowercase letters, digits and `-`, starting with a letter.
@@ -74,14 +83,32 @@ enum MainframeCommand {
 }
 
 #[derive(Subcommand)]
+enum AppCommand {
+    /// Move an app's unit, with its state, to another machine, and say how that move ended.
+    Move {
+        /// The app's name.
+        app: String,
+        /// The machine to move it to.
+        machine: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum MachineCommand {
     /// Let in the machine that shows this join code on its console, for 15 minutes.
     Commission {
         #[arg(value_name = "join code")]
         code: String,
     },
-    /// Retire a machine for good: it is marked down, its apps move, and it stops itself. To bring
-    /// it back, start it again and commission its new join code.
+    /// Retire a machine for good: its apps move to other machines with their state, it finishes the
+    /// requests passing through it, and then it is marked down and stops itself. Says, for each
+    /// app, whether it moved or started fresh elsewhere and why. Refused when the voters would be
+    /// left without a majority: add a machine first, or wait until a voter retired before has been
+    /// replaced. To bring the machine back, start it again and commission its new join code.
+    ///
+    /// Follows the machine the mainframe retires until it is down. Give more than one --endpoint:
+    /// the machine bi talks to may be the one that stops, and then bi asks the next. When no
+    /// machine answers any more, bi says so and what it last saw, not that the drain goes on.
     Decommission {
         /// The machine's name.
         name: String,
@@ -141,6 +168,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
         Command::Mainframe(command) => run_mainframe(command, &path, cli.endpoints).await?,
         Command::Machine(command) => run_machine(command, &path, cli.endpoints).await?,
+        Command::App(AppCommand::Move { app, machine }) => {
+            app_move::move_app(&load(&path, cli.endpoints)?, &app, &machine).await?;
+        }
+
         Command::Deploy { name, file, port } => {
             let component = std::fs::read(&file)
                 .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
@@ -206,8 +237,7 @@ async fn run_machine(
         }
 
         MachineCommand::Decommission { name } => {
-            load(path, endpoints)?.decommission(&name).await?;
-            println!("decommissioned {name}");
+            decommission::decommission(&load(path, endpoints)?, &name).await?;
         }
     }
 
@@ -258,6 +288,7 @@ fn status_table(status: &MainframeStatus) -> String {
     )];
     for (wanted, word) in [
         (MachineStatus::Joining, "joining"),
+        (MachineStatus::Draining, "draining"),
         (MachineStatus::Down, "down"),
     ] {
         let others = count(wanted);
@@ -267,9 +298,20 @@ fn status_table(status: &MainframeStatus) -> String {
     }
 
     parts.push(plural(status.status.voters.len(), "voter"));
+    // Until it is over, the replaced voters' majority is needed as well.
+    if status.status.replaced_voters.is_some() {
+        parts.push("a change of voters under way".to_owned());
+    }
+
     parts.push(leader);
     let summary = parts.join(", ");
 
+    let machine_name = |node: NodeId| {
+        machines
+            .iter()
+            .find(|line| line.node == node)
+            .map_or_else(|| format!("{node:016x}"), |line| line.name.clone())
+    };
     let mut rows = vec![[
         "MACHINE".to_owned(),
         "NODE".to_owned(),
@@ -277,11 +319,13 @@ fn status_table(status: &MainframeStatus) -> String {
         "ADDRESS".to_owned(),
         "STATUS".to_owned(),
         "VOTES".to_owned(),
+        "DRAIN".to_owned(),
     ]];
     rows.extend(machines.iter().map(|line| {
         let state = match line.status {
             MachineStatus::Joining => "joining",
             MachineStatus::Up => "up",
+            MachineStatus::Draining => "draining",
             MachineStatus::Down => "down",
         };
         [
@@ -291,15 +335,30 @@ fn status_table(status: &MainframeStatus) -> String {
             line.address.to_string(),
             state.to_owned(),
             if line.voter { "yes" } else { "no" }.to_owned(),
+            line.drain
+                .as_ref()
+                .map(|drain| drain_text(drain, machine_name))
+                .unwrap_or_default(),
         ]
     }));
 
-    let mut apps = vec![["APP".to_owned(), "PORT".to_owned(), "PLACED ON".to_owned()]];
+    let mut apps = vec![[
+        "APP".to_owned(),
+        "PORT".to_owned(),
+        "PLACED ON".to_owned(),
+        "MOVE".to_owned(),
+        "LAST RESTART".to_owned(),
+    ]];
     apps.extend(status.status.apps.iter().map(|line| {
         [
             line.name.to_string(),
             line.port.to_string(),
             line.placed_on.clone().unwrap_or_else(|| "-".to_owned()),
+            move_text(line),
+            line.last_restart
+                .as_ref()
+                .map(restart_text)
+                .unwrap_or_default(),
         ]
     }));
 
@@ -312,6 +371,87 @@ fn status_table(status: &MainframeStatus) -> String {
         "MAINFRAME",
         mebibytes(storage.used),
         mebibytes(storage.budget),
+    )
+}
+
+/// What an app's line says of its moves: the move in progress, such as `moving to third`, else the
+/// last move, such as `moved to third (frozen 1.4 s)` or `move to third given up: busy`, else
+/// nothing.
+fn move_text(line: &AppStatusLine) -> String {
+    if let Some(moving) = &line.moving {
+        return format!("moving to {}", moving.to);
+    }
+
+    let Some(last) = &line.last_move else {
+        return String::new();
+    };
+    match last.end {
+        MoveEnd::Completed { frozen_millis } => {
+            format!(
+                "moved to {} (frozen {})",
+                last.to,
+                app_move::frozen_time(frozen_millis)
+            )
+        }
+
+        MoveEnd::Aborted(failure) => {
+            format!("move to {} given up: {}", last.to, failure_text(failure))
+        }
+    }
+}
+
+/// What a machine held when its drain began and what became of each app, such as
+/// `api moved to second, web staying (busy)`, or `held nothing`. `name_of` names a machine.
+fn drain_text(drain: &DrainRecord, name_of: impl Fn(NodeId) -> String) -> String {
+    if drain.apps.is_empty() {
+        return "held nothing".to_owned();
+    }
+
+    let apps: Vec<String> = drain
+        .apps
+        .iter()
+        .map(|(app, fate)| {
+            let (became, given_up) = match *fate {
+                AppFate::Staying { given_up } => ("staying".to_owned(), given_up),
+                AppFate::Moved { to } => (format!("moved to {}", name_of(to)), None),
+                AppFate::Left { given_up } => ("left behind".to_owned(), given_up),
+            };
+            match given_up {
+                Some(failure) => format!("{app} {became} ({})", failure_text(failure)),
+                None => format!("{app} {became}"),
+            }
+        })
+        .collect();
+    apps.join(", ")
+}
+
+/// Why a move was given up, in plain words.
+fn failure_text(failure: MoveFailure) -> &'static str {
+    match failure {
+        MoveFailure::Busy => "busy",
+        MoveFailure::HoldsHandles => "holds handles",
+        MoveFailure::Full => "full",
+        MoveFailure::NotMovable => "not movable",
+        MoveFailure::TargetFailed => "target failed",
+        MoveFailure::TimedOut => "timed out",
+        MoveFailure::Superseded => "superseded",
+    }
+}
+
+/// When a unit restarted, as a time of day in UTC, and why in plain words, such as
+/// `restarted 14:02:11 UTC: the unit crashed`.
+fn restart_text(restart: &UnitRestart) -> String {
+    let why = match restart.reason {
+        RestartReason::Trapped => "the unit crashed",
+        RestartReason::OutOfMemory => "the unit ran out of memory",
+        RestartReason::Stuck => "a request ran well past its deadline",
+    };
+    let time = restart.at % (24 * 60 * 60);
+    format!(
+        "restarted {:02}:{:02}:{:02} UTC: {why}",
+        time / 3600,
+        time % 3600 / 60,
+        time % 60
     )
 }
 
@@ -351,5 +491,44 @@ fn mebibytes(bytes: u64) -> String {
     } else {
         let tenths = (bytes.saturating_mul(10) + MIB / 2) / MIB;
         format!("{}.{} MiB", tenths / 10, tenths % 10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use big_iron_mainframe::{AppFate, AppName, DrainRecord, MoveFailure, NodeId};
+
+    use super::drain_text;
+
+    fn drain(apps: &[(&str, AppFate)]) -> DrainRecord {
+        DrainRecord {
+            apps: apps
+                .iter()
+                .map(|(app, fate)| (app.parse::<AppName>().expect("app name"), *fate))
+                .collect(),
+        }
+    }
+
+    fn name_of(node: NodeId) -> String {
+        format!("machine-{node}")
+    }
+
+    #[test]
+    fn a_drain_is_said_as_the_apps_it_held_and_what_became_of_each() {
+        let record = drain(&[
+            ("web", AppFate::Moved { to: 2 }),
+            (
+                "api",
+                AppFate::Staying {
+                    given_up: Some(MoveFailure::Busy),
+                },
+            ),
+            ("db", AppFate::Left { given_up: None }),
+        ]);
+        assert_eq!(
+            drain_text(&record, name_of),
+            "api staying (busy), db left behind, web moved to machine-2"
+        );
+        assert_eq!(drain_text(&drain(&[]), name_of), "held nothing");
     }
 }

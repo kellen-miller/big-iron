@@ -1,0 +1,34 @@
+// Moving a unit: the machine that has an app's unit asks the machine it moves to for the move, and
+// sends it the unit's state.
+edition = "2023";
+
+package bigiron.v1;
+
+option features.field_presence = IMPLICIT;
+
+// Called only by machines, by the machine the app is placed on. Both calls name the move by its
+// id, and the target answers only while its own replicated state shows that move in progress
+// towards it. A refusal is a gRPC status: `FailedPrecondition` for a move its state does not show.
+service UnitService {
+  // Asks the target to prove it can run the app's component, before anything is paused.
+  rpc Prepare(PrepareRequest) returns (PrepareResponse);
+  // Hands the target the unit's state. The target holds it, frozen, until the replicated state
+  // places the app on it.
+  rpc Receive(ReceiveRequest) returns (ReceiveResponse);
+}
+
+message PrepareRequest {
+  string app = 1;
+  uint64 move_id = 2;
+}
+
+message PrepareResponse {}
+
+message ReceiveRequest {
+  string app = 1;
+  uint64 move_id = 2;
+  // The unit's snapshot, in the format of its own header.
+  bytes snapshot = 3;
+}
+
+message ReceiveResponse {}

@@ -2,7 +2,7 @@
 //! with `{:?}`, and a state's message holds the authority's private key, so these tests compare
 //! messages and encoded bytes with `==` and never format one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{SocketAddr, SocketAddrV6};
 
@@ -15,14 +15,17 @@ use proto::__buffa::oneof::command as command_kind;
 
 use super::{WireError, WireFault};
 use crate::api::{
-    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
-    JoinResponse, Joined, MainframeStatus, Waiting,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
+    DeployRequest, JoinRequest, JoinResponse, Joined, MainframeStatus, Waiting,
 };
 use crate::app::{AppName, Component};
 use crate::state::{
-    AppRecord, AppStatusLine, Claim, Command, MachineInfo, MachineRecord, MachineStatus, NodeId,
-    OperatorGrant, Outcome, State,
+    AppCommand, AppFate, AppRecord, AppStatusLine, Claim, Command, DrainRecord, MachineCommand,
+    MachineInfo, MachineRecord, MachineStatus, MoveFailure, NodeId, OperatorGrant, Outcome,
+    RestartReason, State, Status,
 };
+
+mod commands;
 
 const FOUNDER: NodeId = 1;
 /// Seconds since the Unix epoch at which the generated commands happen.
@@ -168,40 +171,56 @@ enum Step {
 }
 
 fn draw_step(draws: &mut Draws, keys: &[KeyDigest]) -> Step {
-    let command = match draws.below(6) {
-        0 => Command::Commission {
+    let command = match draws.below(7) {
+        0 => Command::Machine(MachineCommand::Commission {
             code: draws.pick(keys).code(),
             issued_at: NOW + draws.below(100),
             expires_at: NOW + draws.below(1000),
-        },
+        }),
 
-        1 => Command::AdmitMachine {
+        1 => Command::Machine(MachineCommand::Admit {
             key: draws.pick(keys),
             node: draws.pick(&NODES),
             info: draws.info(),
             now: NOW + draws.below(1000),
-        },
+        }),
 
-        2 => Command::MarkMachineDown {
-            node: draws.pick(&NODES),
-        },
+        2 => {
+            let node = draws.pick(&NODES);
+            Command::Machine(draws.pick(&[
+                MachineCommand::MarkDown { node },
+                MachineCommand::Drain { node },
+                MachineCommand::FinishDrain { node },
+            ]))
+        }
 
         3 => {
             let length = if draws.chance(10) { 0 } else { draws.below(24) };
             let bytes = (0..length)
                 .map(|_| draws.pick(&[0u8, 7, 0x61, 255]))
                 .collect();
-            Command::DeployApp {
+            Command::App(AppCommand::Deploy {
                 name: app(draws.pick(&APPS)),
                 port: draws.pick(&PORTS),
                 component: Component::new(bytes),
-            }
+            })
         }
 
-        4 => Command::PlaceUnit {
+        4 => Command::App(AppCommand::Place {
             app: app(draws.pick(&APPS)),
             node: draws.pick(&NODES),
-        },
+        }),
+
+        5 => Command::App(AppCommand::NoteRestart {
+            app: app(draws.pick(&APPS)),
+            incarnation: 1 + draws.below(3),
+            reason: draws.pick(&[
+                RestartReason::Trapped,
+                RestartReason::OutOfMemory,
+                RestartReason::Stuck,
+            ]),
+            at: NOW + draws.below(1000),
+        }),
 
         _ => {
             // Sometimes a change of voters is half done, and sometimes the replaced set is empty.
@@ -255,10 +274,12 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
     let mut applied = 0;
     let mut rejected = 0;
     let mut saw_placement = false;
+    let mut saw_restart = false;
     let mut saw_half_done_change = false;
     let mut saw_down = false;
+    let mut saw_drain = false;
     let mut saw_admitted_machine = false;
-    for seed in 1..=6_u64 {
+    for seed in 1..=12_u64 {
         let mut draws = Draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let keys: Vec<KeyDigest> = (0..4).map(|_| draws.key()).collect();
         let authority = Authority::create().expect("authority");
@@ -273,10 +294,12 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
             }
 
             saw_placement |= !state.placements.is_empty();
+            saw_restart |= !state.restarts.is_empty();
             saw_half_done_change |= state.replaced_voters.is_some();
             saw_down |= state
                 .machines()
                 .any(|(_, r)| r.status == MachineStatus::Down);
+            saw_drain |= state.machines().any(|(_, r)| r.drain.is_some());
             saw_admitted_machine |= state.machines.len() > 1;
         }
     }
@@ -285,7 +308,14 @@ fn generated_states_and_commands_round_trip_and_apply_alike() {
         applied > 50 && rejected > 50,
         "{applied} applied, {rejected} rejected"
     );
-    assert!(saw_placement && saw_half_done_change && saw_down && saw_admitted_machine);
+    assert!(
+        saw_placement
+            && saw_restart
+            && saw_half_done_change
+            && saw_down
+            && saw_drain
+            && saw_admitted_machine
+    );
 }
 
 #[test]
@@ -308,10 +338,12 @@ fn replaced_voters_keeps_set_and_empty_apart_from_absent() {
 fn commands_apply_rejects_round_trip_unchanged() {
     let authority = Authority::create().expect("authority");
     let state = founded(&authority);
-    let deploy = |port: u16, bytes: &[u8]| Command::DeployApp {
-        name: app("web"),
-        port,
-        component: Component::new(bytes.to_vec()),
+    let deploy = |port: u16, bytes: &[u8]| {
+        Command::App(AppCommand::Deploy {
+            name: app("web"),
+            port,
+            component: Component::new(bytes.to_vec()),
+        })
     };
     let mut refounding = found(&authority);
     if let Command::Found { operator, .. } = &mut refounding {
@@ -323,16 +355,16 @@ fn commands_apply_rejects_round_trip_unchanged() {
         deploy(80, b"\0asm"),
         deploy(7443, b"\0asm"),
         deploy(8080, b""),
-        Command::MarkMachineDown { node: 99 },
-        Command::PlaceUnit {
+        Command::Machine(MachineCommand::MarkDown { node: 99 }),
+        Command::App(AppCommand::Place {
             app: app("nowhere"),
             node: FOUNDER,
-        },
-        Command::PlaceUnit {
+        }),
+        Command::App(AppCommand::Place {
             app: app("web"),
             node: 99,
-        },
-        Command::AdmitMachine {
+        }),
+        Command::Machine(MachineCommand::Admit {
             key: Draws(7).key(),
             node: 2,
             info: MachineInfo {
@@ -341,12 +373,12 @@ fn commands_apply_rejects_round_trip_unchanged() {
                 arch: "a".repeat(17),
             },
             now: NOW,
-        },
-        Command::Commission {
+        }),
+        Command::Machine(MachineCommand::Commission {
             code: Draws(8).key().code(),
             issued_at: NOW,
             expires_at: NOW,
-        },
+        }),
         refounding,
     ];
     for command in &commands {
@@ -357,7 +389,8 @@ fn commands_apply_rejects_round_trip_unchanged() {
         assert_eq!(state.clone().apply(&read), outcome, "{command}");
     }
 
-    let Command::AdmitMachine { info, .. } = round_trip::<_, proto::Command>(commands[6].clone())
+    let Command::Machine(MachineCommand::Admit { info, .. }) =
+        round_trip::<_, proto::Command>(commands[6].clone())
     else {
         panic!("an admission reads back as an admission");
     };
@@ -397,14 +430,27 @@ fn every_address_a_machine_info_holds_round_trips() {
 #[test]
 fn state_parts_round_trip() {
     let machine = info("alpha", "[2001:db8::1]:7443");
-    for status in [
-        MachineStatus::Joining,
-        MachineStatus::Up,
-        MachineStatus::Down,
+    let busy = Some(MoveFailure::Busy);
+    let drain = DrainRecord {
+        apps: BTreeMap::from([
+            (app("api"), AppFate::Staying { given_up: None }),
+            (app("cache"), AppFate::Staying { given_up: busy }),
+            (app("db"), AppFate::Left { given_up: None }),
+            (app("queue"), AppFate::Left { given_up: busy }),
+            (app("web"), AppFate::Moved { to: u64::MAX }),
+        ]),
+    };
+    for (status, drain) in [
+        (MachineStatus::Joining, None),
+        (MachineStatus::Up, None),
+        (MachineStatus::Down, None),
+        (MachineStatus::Draining, Some(drain.clone())),
+        (MachineStatus::Down, Some(drain)),
     ] {
         let record = MachineRecord {
             info: machine.clone(),
             status,
+            drain,
         };
         assert_eq!(
             round_trip::<_, proto::MachineRecord>(record.clone()),
@@ -450,10 +496,14 @@ fn state_parts_round_trip() {
             round_trip::<_, proto::DeployResponse>(outcome.clone()),
             outcome
         );
-        assert_eq!(
-            round_trip::<_, proto::DecommissionResponse>(outcome.clone()),
-            outcome
-        );
+        for node in [None, Some(u64::MAX)] {
+            let outcome = outcome.clone();
+            let answer = DecommissionResponse { outcome, node };
+            assert_eq!(
+                round_trip::<_, proto::DecommissionResponse>(answer.clone()),
+                answer
+            );
+        }
     }
 }
 
@@ -463,28 +513,33 @@ fn status_requests_and_answers_round_trip() {
     let mut state = founded(&authority);
     let component = Component::new(b"\0asm\x0d\0\x01\0".to_vec());
     let deploys = [
-        Command::DeployApp {
+        Command::App(AppCommand::Deploy {
             name: app("web"),
             port: 8080,
             component: component.clone(),
-        },
-        Command::DeployApp {
+        }),
+        Command::App(AppCommand::Deploy {
             name: app("api"),
             port: 8081,
             component,
-        },
-        Command::PlaceUnit {
+        }),
+        Command::App(AppCommand::Place {
             app: app("web"),
             node: FOUNDER,
-        },
+        }),
     ];
     for command in &deploys {
         assert_eq!(state.apply(command), Outcome::Applied, "{command}");
     }
 
-    for leader in [Some("founder".to_owned()), None] {
+    // A change of voters is under way while there is no leader.
+    for (leader, replaced_voters) in [(Some("founder".to_owned()), None), (None, Some(vec![1, 2]))]
+    {
         let status = MainframeStatus {
-            status: state.status(),
+            status: Status {
+                replaced_voters,
+                ..state.status()
+            },
             leader,
             authority: authority.certificate().fingerprint(),
             connected: true,
@@ -674,12 +729,12 @@ fn unrepresentable_values_are_refused_by_field() {
 
 #[test]
 fn identity_fields_and_digests_are_refused_by_field() {
-    let admit = proto::Command::from(Command::AdmitMachine {
+    let admit = proto::Command::from(Command::Machine(MachineCommand::Admit {
         key: Draws(5).key(),
         node: 2,
         info: info("alpha", "192.0.2.1:7443"),
         now: NOW,
-    });
+    }));
     let mut short_key = admit;
     if let Some(command_kind::Kind::AdmitMachine(admit)) = &mut short_key.kind {
         admit.key = proto::KeyDigest {
@@ -696,6 +751,10 @@ fn identity_fields_and_digests_are_refused_by_field() {
         port: 8080,
         placed_on: None,
         digest: "ZZ".repeat(32),
+        last_restart: None,
+        incarnation: None,
+        moving: None,
+        last_move: None,
     };
     assert_eq!(
         refused(proto::AppStatusLine::try_from(line), "AppStatusLine.digest"),

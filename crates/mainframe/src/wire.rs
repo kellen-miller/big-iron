@@ -9,7 +9,9 @@
 //! 16 bytes, an app name, identity types that `big_iron_identity` converts, and map and set
 //! entries in strictly ascending order, which is how they are written, so equal states encode to
 //! equal bytes. No rule of [`State::apply`] is applied: a command it would reject converts both
-//! ways unchanged. The status and the requests and answers of [`crate::api`] are in `api`.
+//! ways unchanged. A state is also refused when its parts contradict each other, which no state
+//! made by applying commands does. The status and the requests and answers of [`crate::api`] are
+//! in `api`.
 //!
 //! The generated messages print their bytes in full with `{:?}`, and the `Found` command and the
 //! state hold the authority's private key, so nothing here formats a message, and [`WireError`]
@@ -25,11 +27,17 @@ use proto::__buffa::oneof::{claim, command, outcome};
 
 use crate::app::{AppName, Component};
 use crate::state::{
-    AppRecord, Claim, Command, MachineInfo, MachineRecord, MachineStatus, NodeId, OperatorGrant,
-    Outcome, State,
+    AppRecord, Claim, Command, DrainRecord, MachineInfo, MachineRecord, MachineStatus, NodeId,
+    OperatorGrant, Outcome, Placement, State, UnitRestart,
 };
 
 mod api;
+mod apps;
+mod machines;
+mod moves;
+mod restart;
+
+use moves::{last_move_entries, move_entries, read_last_moves, read_moves};
 
 /// A message that does not convert to the type it stands for, or the rare value that has no
 /// message: which field, and why.
@@ -59,6 +67,8 @@ pub enum WireFault {
     NotAppName,
     #[error("is not in strictly ascending order")]
     NotAscending,
+    #[error("contradicts the rest of the state")]
+    Inconsistent,
     /// A membership's configuration names a node its node list does not hold.
     #[error("names node {node}, which is not among the membership's nodes")]
     NodeNotFound { node: NodeId },
@@ -126,19 +136,19 @@ pub(crate) fn ascending<K: Ord, V>(
     Ok(entries.into_iter().collect())
 }
 
-/// A set of node ids written in strictly ascending order.
-pub(crate) fn node_set(
+/// A set, such as of node ids, written in strictly ascending order.
+pub(crate) fn ascending_set<T: Ord>(
     field: &'static str,
-    nodes: Vec<NodeId>,
-) -> Result<BTreeSet<NodeId>, WireError> {
-    if !nodes.is_sorted_by(|before, after| before < after) {
+    items: Vec<T>,
+) -> Result<BTreeSet<T>, WireError> {
+    if !items.is_sorted_by(|before, after| before < after) {
         return Err(WireError {
             field,
             fault: WireFault::NotAscending,
         });
     }
 
-    Ok(nodes.into_iter().collect())
+    Ok(items.into_iter().collect())
 }
 
 /// The IP bytes, the port, and for IPv6 the flow information and scope id: all a `SocketAddr`
@@ -203,6 +213,7 @@ impl From<MachineStatus> for proto::MachineStatus {
             MachineStatus::Joining => proto::MachineStatus::MACHINE_STATUS_JOINING,
             MachineStatus::Up => proto::MachineStatus::MACHINE_STATUS_UP,
             MachineStatus::Down => proto::MachineStatus::MACHINE_STATUS_DOWN,
+            MachineStatus::Draining => proto::MachineStatus::MACHINE_STATUS_DRAINING,
         }
     }
 }
@@ -220,6 +231,10 @@ fn machine_status(
         EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_UP) => return Ok(MachineStatus::Up),
         EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_DOWN) => {
             return Ok(MachineStatus::Down);
+        }
+
+        EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_DRAINING) => {
+            return Ok(MachineStatus::Draining);
         }
 
         EnumValue::Known(proto::MachineStatus::MACHINE_STATUS_UNSPECIFIED) => {
@@ -262,6 +277,7 @@ impl From<MachineRecord> for proto::MachineRecord {
         proto::MachineRecord {
             info: proto::MachineInfo::from(record.info).into(),
             status: proto::MachineStatus::from(record.status).into(),
+            drain: record.drain.map(proto::DrainRecord::from).into(),
             ..Default::default()
         }
     }
@@ -274,6 +290,11 @@ impl TryFrom<proto::MachineRecord> for MachineRecord {
         Ok(MachineRecord {
             info: present("MachineRecord.info", message.info.into_option())?.try_into()?,
             status: machine_status("MachineRecord.status", message.status)?,
+            drain: message
+                .drain
+                .into_option()
+                .map(DrainRecord::try_from)
+                .transpose()?,
         })
     }
 }
@@ -376,53 +397,9 @@ impl From<Command> for proto::Command {
                 ..Default::default()
             }),
 
-            Command::Commission {
-                code,
-                issued_at,
-                expires_at,
-            } => command::Kind::from(proto::CommissionCommand {
-                code: proto::JoinCode::from(code).into(),
-                issued_at,
-                expires_at,
-                ..Default::default()
-            }),
-
-            Command::AdmitMachine {
-                key,
-                node,
-                info,
-                now,
-            } => command::Kind::from(proto::AdmitMachineCommand {
-                key: proto::KeyDigest::from(key).into(),
-                node,
-                info: proto::MachineInfo::from(info).into(),
-                now,
-                ..Default::default()
-            }),
-
-            Command::MarkMachineDown { node } => {
-                command::Kind::from(proto::MarkMachineDownCommand {
-                    node,
-                    ..Default::default()
-                })
-            }
-
-            Command::DeployApp {
-                name,
-                port,
-                component,
-            } => command::Kind::from(proto::DeployAppCommand {
-                name: name.into(),
-                port: port.into(),
-                component: component.bytes().to_vec(),
-                ..Default::default()
-            }),
-
-            Command::PlaceUnit { app, node } => command::Kind::from(proto::PlaceUnitCommand {
-                app: app.into(),
-                node,
-                ..Default::default()
-            }),
+            Command::Machine(command) => command.into(),
+            Command::App(command) => command.into(),
+            Command::Move(command) => command.into(),
         };
         proto::Command {
             kind: Some(kind),
@@ -444,30 +421,17 @@ impl TryFrom<proto::Command> for Command {
                     .try_into()?,
             },
 
-            command::Kind::Commission(commission) => Command::Commission {
-                code: identity("CommissionCommand.code", commission.code.into_option())?,
-                issued_at: commission.issued_at,
-                expires_at: commission.expires_at,
-            },
-
-            command::Kind::AdmitMachine(admit) => Command::AdmitMachine {
-                key: identity("AdmitMachineCommand.key", admit.key.into_option())?,
-                node: admit.node,
-                info: present("AdmitMachineCommand.info", admit.info.into_option())?.try_into()?,
-                now: admit.now,
-            },
-
-            command::Kind::MarkMachineDown(down) => Command::MarkMachineDown { node: down.node },
-            command::Kind::DeployApp(deploy) => Command::DeployApp {
-                name: app_name("DeployAppCommand.name", deploy.name)?,
-                port: port("DeployAppCommand.port", deploy.port)?,
-                component: Component::new(deploy.component),
-            },
-
-            command::Kind::PlaceUnit(place) => Command::PlaceUnit {
-                app: app_name("PlaceUnitCommand.app", place.app)?,
-                node: place.node,
-            },
+            kind @ (command::Kind::Commission(_)
+            | command::Kind::AdmitMachine(_)
+            | command::Kind::MarkMachineDown(_)
+            | command::Kind::DrainMachine(_)
+            | command::Kind::FinishDrain(_)) => Command::Machine(kind.try_into()?),
+            kind @ (command::Kind::DeployApp(_)
+            | command::Kind::PlaceUnit(_)
+            | command::Kind::NoteUnitRestart(_)) => Command::App(kind.try_into()?),
+            kind @ (command::Kind::BeginMove(_)
+            | command::Kind::CompleteMove(_)
+            | command::Kind::AbortMove(_)) => Command::Move(kind.try_into()?),
         };
         Ok(command)
     }
@@ -556,19 +520,34 @@ impl From<State> for proto::State {
             placements: state
                 .placements
                 .into_iter()
-                .map(|(app, node)| proto::PlacementEntry {
+                .map(|(app, placement)| proto::PlacementEntry {
                     app: app.into(),
-                    node,
+                    node: placement.node,
+                    incarnation: placement.incarnation,
+                    carried: placement.carried,
                     ..Default::default()
                 })
                 .collect(),
+            last_incarnation: state.last_incarnation,
+            restarts: state
+                .restarts
+                .into_iter()
+                .map(|(app, restart)| proto::RestartEntry {
+                    app: app.into(),
+                    restart: proto::UnitRestart::from(restart).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            moves: move_entries(state.moves),
+            last_moves: last_move_entries(state.last_moves),
+            last_move_id: state.last_move_id,
             ..Default::default()
         }
     }
 }
 
 /// Rebuilds exactly the state that was written: an absent `replaced_voters` is `None`, a present
-/// one is `Some`, even when it is empty.
+/// one is `Some`, even when it is empty. A state whose parts contradict each other is refused.
 impl TryFrom<proto::State> for State {
     type Error = WireError;
 
@@ -621,25 +600,55 @@ impl TryFrom<proto::State> for State {
         let placements = message
             .placements
             .into_iter()
-            .map(|entry| Ok((app_name("PlacementEntry.app", entry.app)?, entry.node)))
+            .map(|entry| {
+                Ok((
+                    app_name("PlacementEntry.app", entry.app)?,
+                    Placement {
+                        node: entry.node,
+                        incarnation: entry.incarnation,
+                        carried: entry.carried,
+                    },
+                ))
+            })
+            .collect::<Result<_, WireError>>()?;
+        let restarts = message
+            .restarts
+            .into_iter()
+            .map(|entry| {
+                let restart = present("RestartEntry.restart", entry.restart.into_option())?;
+                Ok((
+                    app_name("RestartEntry.app", entry.app)?,
+                    UnitRestart::try_from(restart)?,
+                ))
+            })
             .collect::<Result<_, WireError>>()?;
         let replaced_voters = message
             .replaced_voters
             .into_option()
-            .map(|voters| node_set("State.replaced_voters", voters.nodes))
+            .map(|voters| ascending_set("State.replaced_voters", voters.nodes))
             .transpose()?;
 
-        Ok(State {
+        let state = State {
             authority,
             commissions: ascending("State.commissions", commissions)?,
             admissions: ascending("State.admissions", admissions)?,
             machines: ascending("State.machines", machines)?,
-            voters: node_set("State.voters", message.voters)?,
+            voters: ascending_set("State.voters", message.voters)?,
             replaced_voters,
-            learners: node_set("State.learners", message.learners)?,
+            learners: ascending_set("State.learners", message.learners)?,
             apps: ascending("State.apps", apps)?,
             placements: ascending("State.placements", placements)?,
-        })
+            last_incarnation: message.last_incarnation,
+            restarts: ascending("State.restarts", restarts)?,
+            moves: ascending("State.moves", read_moves(message.moves)?)?,
+            last_moves: ascending("State.last_moves", read_last_moves(message.last_moves)?)?,
+            last_move_id: message.last_move_id,
+        };
+        state.check_consistency().map_err(|field| WireError {
+            field,
+            fault: WireFault::Inconsistent,
+        })?;
+        Ok(state)
     }
 }
 

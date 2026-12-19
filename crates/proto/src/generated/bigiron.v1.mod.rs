@@ -5,6 +5,7 @@ include!("bigiron.v1.state.rs");
 include!("bigiron.v1.consensus.rs");
 include!("bigiron.v1.join.rs");
 include!("bigiron.v1.operator.rs");
+include!("bigiron.v1.unit.rs");
 #[allow(
     non_camel_case_types,
     dead_code,
@@ -27,6 +28,7 @@ pub mod __buffa {
         include!("bigiron.v1.consensus.__view.rs");
         include!("bigiron.v1.join.__view.rs");
         include!("bigiron.v1.operator.__view.rs");
+        include!("bigiron.v1.unit.__view.rs");
         pub mod oneof {
             #[allow(unused_imports)]
             use super::*;
@@ -120,6 +122,14 @@ pub use self::__buffa::view::MarkMachineDownCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::MarkMachineDownCommandOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::DrainMachineCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainMachineCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::FinishDrainCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::FinishDrainCommandOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::DeployAppCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::DeployAppCommandOwnedView;
@@ -127,6 +137,38 @@ pub use self::__buffa::view::DeployAppCommandOwnedView;
 pub use self::__buffa::view::PlaceUnitCommandView;
 #[doc(inline)]
 pub use self::__buffa::view::PlaceUnitCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::NoteUnitRestartCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::NoteUnitRestartCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::UnitRestartView;
+#[doc(inline)]
+pub use self::__buffa::view::UnitRestartOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::BeginMoveCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::BeginMoveCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::CompleteMoveCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::CompleteMoveCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AbortMoveCommandView;
+#[doc(inline)]
+pub use self::__buffa::view::AbortMoveCommandOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEndView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEndOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveCompletedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveCompletedOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveAbortedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveAbortedOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::OutcomeView;
 #[doc(inline)]
@@ -143,6 +185,30 @@ pub use self::__buffa::view::RejectedOwnedView;
 pub use self::__buffa::view::MachineRecordView;
 #[doc(inline)]
 pub use self::__buffa::view::MachineRecordOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainRecordView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainRecordOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainedAppView;
+#[doc(inline)]
+pub use self::__buffa::view::DrainedAppOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppFateView;
+#[doc(inline)]
+pub use self::__buffa::view::AppFateOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppStayingView;
+#[doc(inline)]
+pub use self::__buffa::view::AppStayingOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppMovedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppMovedOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::AppLeftView;
+#[doc(inline)]
+pub use self::__buffa::view::AppLeftOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::AppRecordView;
 #[doc(inline)]
@@ -167,6 +233,18 @@ pub use self::__buffa::view::AppEntryOwnedView;
 pub use self::__buffa::view::PlacementEntryView;
 #[doc(inline)]
 pub use self::__buffa::view::PlacementEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::RestartEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::RestartEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveEntryOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveEntryView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveEntryOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::StateView;
 #[doc(inline)]
@@ -288,6 +366,14 @@ pub use self::__buffa::view::AppStatusLineView;
 #[doc(inline)]
 pub use self::__buffa::view::AppStatusLineOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::MoveStatusView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveStatusOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveStatusView;
+#[doc(inline)]
+pub use self::__buffa::view::LastMoveStatusOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::StorageStatusView;
 #[doc(inline)]
 pub use self::__buffa::view::StorageStatusOwnedView;
@@ -327,3 +413,27 @@ pub use self::__buffa::view::DecommissionRequestOwnedView;
 pub use self::__buffa::view::DecommissionResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::DecommissionResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::PrepareResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::ReceiveResponseOwnedView;

@@ -53,6 +53,53 @@ pub mod command {
                 super::super::super::super::__buffa::view::PlaceUnitCommandView<'a>,
             >,
         ),
+        NoteUnitRestart(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::NoteUnitRestartCommandView<'a>,
+            >,
+        ),
+        BeginMove(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::BeginMoveCommandView<'a>,
+            >,
+        ),
+        CompleteMove(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::CompleteMoveCommandView<'a>,
+            >,
+        ),
+        AbortMove(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AbortMoveCommandView<'a>,
+            >,
+        ),
+        DrainMachine(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::DrainMachineCommandView<'a>,
+            >,
+        ),
+        FinishDrain(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::FinishDrainCommandView<'a>,
+            >,
+        ),
+    }
+}
+pub mod move_end {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub enum Kind<'a> {
+        Completed(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::MoveCompletedView<'a>,
+            >,
+        ),
+        Aborted(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::MoveAbortedView<'a>,
+            >,
+        ),
     }
 }
 pub mod outcome {
@@ -68,6 +115,28 @@ pub mod outcome {
         Rejected(
             ::buffa::alloc::boxed::Box<
                 super::super::super::super::__buffa::view::RejectedView<'a>,
+            >,
+        ),
+    }
+}
+pub mod app_fate {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub enum Kind<'a> {
+        Staying(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AppStayingView<'a>,
+            >,
+        ),
+        Moved(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AppMovedView<'a>,
+            >,
+        ),
+        Left(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::AppLeftView<'a>,
             >,
         ),
     }

@@ -16,10 +16,12 @@ use big_iron_identity::{
     PendingIdentity, is_operator_name, join_tls,
 };
 use big_iron_mainframe::api::{
-    CommissionRequest, CommissionResponse, DecommissionRequest, DeployRequest, JoinRequest,
-    JoinResponse, Joined, MainframeStatus,
+    CommissionRequest, CommissionResponse, DecommissionRequest, DecommissionResponse,
+    DeployRequest, JoinRequest, JoinResponse, Joined, MainframeStatus,
 };
-use big_iron_mainframe::{Claim, Component, MachineStatus, OperatorGrant, Outcome, WireError};
+use big_iron_mainframe::{
+    Claim, Component, MachineStatus, NodeId, OperatorGrant, Outcome, WireError,
+};
 use big_iron_proto::connect::bigiron::v1::{JoinServiceClient, OperatorServiceClient};
 use big_iron_proto::generated::bigiron::v1 as proto;
 use connectrpc::client::{CallOptions, SharedHttp2Connection};
@@ -89,6 +91,9 @@ pub enum OperatorError {
     },
     #[error("cannot encode {what}: {reason}")]
     Encode { what: &'static str, reason: String },
+    /// A move was asked for, and nothing says whether it began.
+    #[error("{0}; the move may have begun")]
+    Unconfirmed(Box<OperatorError>),
     #[error("{0}")]
     Identity(#[from] IdentityError),
 }
@@ -409,15 +414,20 @@ impl Operator {
         applied(endpoint, Outcome::try_from(answer))
     }
 
-    /// Retires the machine `name` for good: the mainframe marks it down, its units move to other
-    /// machines, and it stops itself. To come back it is started again and commissioned like any
-    /// new machine.
+    /// Starts the drain of the machine `name`, which retires it for good: its units move to other
+    /// machines with their state, it finishes the requests passing through it, and then it is
+    /// marked down and stops itself. Returns once the mainframe has recorded that the drain
+    /// begins, and says which node it acted on: the one to follow in the status, since a name can
+    /// outlive a machine (one that starts again joins under a new node). The node is `None` when
+    /// every machine of that name was down already and nothing was proposed. To come back the
+    /// machine is started again and commissioned like any new machine.
     ///
     /// # Errors
     ///
-    /// Fails when no machine answers, or the mainframe refuses: no machine has that name. A
-    /// machine that is already down is a success, so a decommission can be repeated.
-    pub async fn decommission(&self, name: &str) -> Result<(), OperatorError> {
+    /// Fails when no machine answers, or the mainframe refuses: no machine has that name, or
+    /// retiring it would leave the voters without a majority. A machine that is draining or down
+    /// already is a success, so a decommission can be repeated.
+    pub async fn decommission(&self, name: &str) -> Result<Option<NodeId>, OperatorError> {
         let request = proto::DecommissionRequest::from(DecommissionRequest {
             name: name.to_owned(),
         });
@@ -430,7 +440,80 @@ impl Operator {
                 }
             })
             .await?;
-        applied(endpoint, Outcome::try_from(answer))
+        let response =
+            DecommissionResponse::try_from(answer).map_err(|error| unreadable(endpoint, error))?;
+        applied(endpoint, Ok(response.outcome))?;
+        Ok(response.node)
+    }
+
+    /// Asks the mainframe to move the unit of `app` to the machine named `machine`, and returns
+    /// the move's id once the mainframe has recorded that the move begins. The machine that has
+    /// the unit carries it out after that; the status shows the move in progress and, later, how
+    /// it ended.
+    ///
+    /// Asking twice could move the unit twice, so this is sent once, to one machine: the one
+    /// [`Operator::status_from`] chooses. Unlike the other commands it goes on to no other.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no machine answers, or the mainframe refuses: an invalid app name, no machine
+    /// of that name that is up, an app that is not deployed or placed, one already on that
+    /// machine, or another move in progress. `Unconfirmed` when the request was sent and its
+    /// answer does not say whether the move began.
+    pub async fn move_app(&self, app: &str, machine: &str) -> Result<u64, OperatorError> {
+        let request = proto::MoveRequest {
+            app: app.to_owned(),
+            machine: machine.to_owned(),
+            ..Default::default()
+        };
+        let (chosen, _) = self.status_from().await?;
+        let one = self
+            .clients
+            .iter()
+            .find(|(endpoint, _)| *endpoint == chosen)
+            .ok_or(OperatorError::NoEndpoint)?;
+        let unconfirmed = |error| OperatorError::Unconfirmed(Box::new(error));
+        let sent = client::first_answer(std::slice::from_ref(one), |client, options| {
+            let request = request.clone();
+            async move {
+                let answer = client.move_with_options(request, options).await?;
+                Ok(answer.into_owned())
+            }
+        })
+        .await
+        .map_err(unconfirmed)?;
+        let (endpoint, answer) = match sent {
+            (endpoint, Ok(answer)) => (endpoint, answer),
+            // The codes a machine refuses a move with before it proposes anything.
+            (_, Err(refused))
+                if matches!(
+                    refused.code,
+                    ErrorCode::InvalidArgument
+                        | ErrorCode::NotFound
+                        | ErrorCode::FailedPrecondition
+                        | ErrorCode::PermissionDenied
+                ) =>
+            {
+                return Err(refusal(refused));
+            }
+
+            (_, Err(broken)) => return Err(unconfirmed(refusal(broken))),
+        };
+        let proto::MoveResponse {
+            outcome, move_id, ..
+        } = answer;
+        let outcome = Outcome::try_from(outcome.into_option().unwrap_or_default())
+            .map_err(|error| unconfirmed(unreadable(endpoint, error)))?;
+        if let Outcome::Rejected { reason } = outcome {
+            return Err(OperatorError::Rejected(reason));
+        }
+
+        move_id.ok_or_else(|| {
+            unconfirmed(OperatorError::Answer {
+                endpoint,
+                reason: "an applied move has no id".to_owned(),
+            })
+        })
     }
 
     /// Makes one call with `call` at the first machine that answers, and returns that machine's

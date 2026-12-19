@@ -19,12 +19,12 @@ use std::time::Duration;
 
 use big_iron_identity::{Identity, IdentityError, Role, SERVER_NAME, peer_role};
 use big_iron_mainframe::NodeId;
-use big_iron_proto::connect::bigiron::v1::ConsensusServiceClient;
+use big_iron_proto::connect::bigiron::v1::{ConsensusServiceClient, UnitServiceClient};
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{ConnectRpcService, DeadlinePolicy, Limits, Protocol, Router, ServiceRegister};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes, Incoming};
 use hyper::client::conn::http2::SendRequest;
 use hyper::header::{
     CONNECTION, CONTENT_TYPE, HeaderName, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
@@ -62,9 +62,25 @@ const GRPC_FRAME_PREFIX: usize = 5;
 /// sends its headers and then stalls; and the most a caller may ask for. Both cover receiving the
 /// request as well as handling it.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
-const MAX_DEADLINE: Duration = Duration::from_secs(120);
+pub(crate) const MAX_DEADLINE: Duration = Duration::from_secs(120);
 /// How many calls to one machine may wait at once while its gRPC connection is being opened.
 const CALLS_WAITING: usize = 64;
+/// The bytes of header names and values a guest may set on one message: `UNIT_FIELD_BYTES` in
+/// `crates/units/src/limits.rs`.
+const GUEST_FIELD_BYTES: u32 = 32 * 1024;
+/// The most header names a guest may set on one message, which `wasmtime-wasi-http` allows.
+const GUEST_FIELD_NAMES: u32 = 4096;
+/// What HTTP/2 counts for each header besides its name and value.
+const FIELD_OVERHEAD: u32 = 32;
+/// Room above a guest's headers for the ones the machines add to a message they pass on: routing,
+/// hops, caller and machine, and the pseudo-headers of HTTP/2, which come to under 1 KiB.
+const ADDED_HEADERS: u32 = 4 * 1024;
+/// What HTTP/2 counts for the headers of one message between machines, at most, in both
+/// directions and on every path an app's request or answer takes there: an outside request passed
+/// on, a call, and the answer to either. Both ends of every connection between machines are set
+/// to it, so a header that a guest can set, or that a client can send to an app's port, is carried
+/// whichever machine the unit is on.
+const MAX_HEADER_LIST: u32 = GUEST_FIELD_BYTES + GUEST_FIELD_NAMES * FIELD_OVERHEAD + ADDED_HEADERS;
 
 /// The message limit of every gRPC method that does not need more: 64 KiB.
 pub const DEFAULT_MESSAGE_LIMIT: usize = 64 * 1024;
@@ -431,6 +447,7 @@ async fn serve_connection(
         .timer(TokioTimer::new())
         .keep_alive_interval(KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+        .max_header_list_size(MAX_HEADER_LIST)
         .serve_connection(TokioIo::new(tls), service)
         .await
     {
@@ -535,6 +552,17 @@ pub(crate) fn full_body(bytes: Vec<u8>) -> UnsyncBoxBody<Bytes, BodyError> {
         .boxed_unsync()
 }
 
+/// Whether the headers of a request that arrived on an app's port, counted as HTTP/2 counts them,
+/// leave the room [`ADDED_HEADERS`] for what the machines add: if they do, the request can be
+/// passed on to another machine, whatever its unit's machine is.
+pub(crate) fn fit_between_machines(headers: &HeaderMap) -> bool {
+    let counted: usize = headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + FIELD_OVERHEAD as usize)
+        .sum();
+    counted <= (MAX_HEADER_LIST - ADDED_HEADERS) as usize
+}
+
 /// Removes the headers that describe one connection rather than the message: those that the
 /// message's own `connection` header names, then `connection`, `keep-alive`, `transfer-encoding`,
 /// `upgrade`, `te`, `trailer` and every `proxy-*` header. A message passed from one connection to
@@ -570,6 +598,9 @@ pub struct Peer {
 /// The client of another machine's `ConsensusService`, over a gRPC connection [`Peers`] opens.
 pub type ConsensusClient = ConsensusServiceClient<SharedHttp2Connection>;
 
+/// The client of another machine's `UnitService`, over the same kind of connection.
+pub type UnitClient = UnitServiceClient<SharedHttp2Connection>;
+
 /// An open connection to a machine whose certificate was checked to name its node id, for
 /// forwarding.
 struct Connection {
@@ -577,11 +608,17 @@ struct Connection {
     sender: SendRequest<OutgoingBody>,
 }
 
-/// A gRPC client of one machine at one address. Its connection opens on the first call and opens
-/// again after it breaks, each time through [`dial`].
+/// Where a peer's forwarding connection is kept: empty until the first request dials it. Held
+/// while a dial is under way.
+type Place = Arc<tokio::sync::Mutex<Option<Connection>>>;
+
+/// The gRPC clients of one machine at one address, which share one connection. It opens on the
+/// first call and opens again after it breaks, each time through [`dial`].
+#[derive(Clone)]
 struct GrpcClient {
     address: SocketAddr,
     consensus: ConsensusClient,
+    unit: UnitClient,
 }
 
 /// Calls other machines. Keeps per node id one HTTP/2 connection for forwarding and one gRPC
@@ -590,7 +627,7 @@ pub struct Peers {
     connector: TlsConnector,
     server_name: ServerName<'static>,
     authority: Uri,
-    connections: Mutex<HashMap<NodeId, Connection>>,
+    connections: Mutex<HashMap<NodeId, Place>>,
     clients: Mutex<HashMap<NodeId, GrpcClient>>,
 }
 
@@ -622,11 +659,22 @@ impl Peers {
     /// fails with a `ConnectError` whose source is that [`TransportError`], `Unreachable` or
     /// `WrongMachine`.
     pub fn consensus(&self, to: &Peer) -> ConsensusClient {
+        self.grpc(to).consensus
+    }
+
+    /// The gRPC client of `to`'s `UnitService`, over the connection [`Peers::consensus`] uses,
+    /// and failing the same ways.
+    pub fn unit(&self, to: &Peer) -> UnitClient {
+        self.grpc(to).unit
+    }
+
+    /// The gRPC clients of `to`, made once per node id and address.
+    fn grpc(&self, to: &Peer) -> GrpcClient {
         let mut clients = lock(&self.clients);
         if let Some(open) = clients.get(&to.node)
             && open.address == to.address
         {
-            return open.consensus.clone();
+            return open.clone();
         }
 
         let connector = self.connector.clone();
@@ -640,54 +688,52 @@ impl Peers {
             .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
             .lazy_with_connector(opener, self.authority.clone())
             .shared(CALLS_WAITING);
-        let consensus = ConsensusServiceClient::new(
-            connection,
-            ClientConfig::new(self.authority.clone()).with_protocol(Protocol::Grpc),
-        );
-        clients.insert(
-            to.node,
-            GrpcClient {
-                address: to.address,
-                consensus: consensus.clone(),
-            },
-        );
-        consensus
+        let config = ClientConfig::new(self.authority.clone()).with_protocol(Protocol::Grpc);
+        let open = GrpcClient {
+            address: to.address,
+            consensus: ConsensusServiceClient::new(connection.clone(), config.clone()),
+            unit: UnitServiceClient::new(connection, config),
+        };
+        clients.insert(to.node, open.clone());
+        open
     }
 
     /// Passes `request` on to `path` on the machine `to`, with its method, headers and body, and
     /// returns that machine's response as it arrives, whatever its status. Both bodies stream.
-    /// The headers that belong to one connection are removed from the request before it is sent
-    /// and from the response before it is returned. `limit` bounds the time until the response's
-    /// status and headers arrive.
+    /// The request's headers are sent as they are: the caller removes those that belong to the
+    /// connection the request came on before it adds any of its own, which that connection's
+    /// `connection` header could otherwise name. Those of the response are removed before it is
+    /// returned. `limit` bounds the time until the response's status and headers arrive.
     ///
     /// # Errors
     ///
     /// `Unreachable` if it cannot connect, the connection breaks or `limit` passes before the
     /// response begins; `WrongMachine` if the machine at the address is not `to.node`; `Encode`
     /// if `path` does not make a URI.
-    pub async fn forward(
+    pub async fn forward<B>(
         &self,
         to: &Peer,
         path: &str,
-        request: Request<Incoming>,
+        request: Request<B>,
         limit: Duration,
-    ) -> Result<Response<ResponseBody>, TransportError> {
+    ) -> Result<Response<ResponseBody>, TransportError>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BodyError>,
+    {
         let (mut parts, body) = request.into_parts();
         parts.uri = format!("https://{SERVER_NAME}{path}").parse().map_err(
             |error: hyper::http::uri::InvalidUri| TransportError::Encode(error.to_string()),
         )?;
-        strip_hop_by_hop(&mut parts.headers);
-        let request = Request::from_parts(parts, body.map_err(BodyError::from).boxed_unsync());
+        let request = Request::from_parts(parts, body.map_err(Into::into).boxed_unsync());
         let exchange = async {
             let mut sender = self.connection(to).await?;
-            sender.send_request(request).await.map_err(|error| {
-                // A request whose own body failed breaks only its stream, not the connection.
-                if sender.is_closed() {
-                    self.forget(to);
-                }
-
-                unreachable(to, &error)
-            })
+            // A request whose own body failed breaks only its stream, not the connection; one on
+            // a connection that broke finds it closed, and the next request opens another.
+            sender
+                .send_request(request)
+                .await
+                .map_err(|error| unreachable(to, &error))
         };
         let response = tokio::time::timeout(limit, exchange)
             .await
@@ -706,9 +752,15 @@ impl Peers {
         ))
     }
 
-    /// The open forwarding connection to `to`, or a new one opened through [`dial`].
+    /// The forwarding connection to `to`: the open one, or a new one opened through [`dial`]. A
+    /// peer has one place for its connection, and a request that finds it empty, or holding a
+    /// connection that closed or leads to another address, holds the place while it dials, so the
+    /// requests that come meanwhile wait for that connection and use it. Only requests for the
+    /// same peer wait. A connection that has closed is replaced here, by the next request.
     async fn connection(&self, to: &Peer) -> Result<SendRequest<OutgoingBody>, TransportError> {
-        if let Some(open) = lock(&self.connections).get(&to.node)
+        let place = Arc::clone(lock(&self.connections).entry(to.node).or_default());
+        let mut held = place.lock().await;
+        if let Some(open) = held.as_ref()
             && open.address == to.address
             && !open.sender.is_closed()
         {
@@ -720,6 +772,7 @@ impl Peers {
             .timer(TokioTimer::new())
             .keep_alive_interval(KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+            .max_header_list_size(MAX_HEADER_LIST)
             .handshake(tls)
             .await
             .map_err(|error| unreachable(to, &error))?;
@@ -730,25 +783,11 @@ impl Peers {
                 tracing::debug!(node, %error, "connection to another machine ended");
             }
         });
-        lock(&self.connections).insert(
-            to.node,
-            Connection {
-                address: to.address,
-                sender: sender.clone(),
-            },
-        );
+        *held = Some(Connection {
+            address: to.address,
+            sender: sender.clone(),
+        });
         Ok(sender)
-    }
-
-    /// Drops the forwarding connection to `to`, so the next call opens a new one.
-    fn forget(&self, to: &Peer) {
-        let mut connections = lock(&self.connections);
-        if connections
-            .get(&to.node)
-            .is_some_and(|open| open.address == to.address)
-        {
-            connections.remove(&to.node);
-        }
     }
 }
 

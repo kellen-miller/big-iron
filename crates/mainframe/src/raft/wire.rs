@@ -25,7 +25,7 @@ use proto::__buffa::oneof::{append_entries_response as answer, entry as payload}
 
 use super::TypeConfig;
 use crate::state::{Command, MachineInfo, State};
-use crate::wire::{WireError, WireFault, ascending, node_set, present};
+use crate::wire::{WireError, WireFault, ascending, ascending_set, present};
 
 /// An openraft value of [`TypeConfig`] and the protobuf message it travels as. Neither is this
 /// crate's type, so Rust's orphan rule forbids `From` and `TryFrom` between them; this trait is
@@ -140,7 +140,7 @@ impl RaftMessage for MembershipOf<TypeConfig> {
         let configs = message
             .configs
             .into_iter()
-            .map(|config| node_set("Membership.configs", config.nodes))
+            .map(|config| ascending_set("Membership.configs", config.nodes))
             .collect::<Result<Vec<_>, WireError>>()?;
         let nodes = message
             .nodes
